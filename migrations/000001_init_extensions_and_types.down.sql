@@ -1,0 +1,12 @@
+DROP FUNCTION IF EXISTS update_timestamp_column() CASCADE;
+DROP TYPE IF EXISTS ledger_entry_type_enum CASCADE;
+DROP TYPE IF EXISTS payment_gateway_status_enum CASCADE;
+DROP TYPE IF EXISTS ambulance_operational_status_enum CASCADE;
+DROP TYPE IF EXISTS ambulance_request_status_enum CASCADE;
+DROP TYPE IF EXISTS consultation_status_enum CASCADE;
+DROP TYPE IF EXISTS booking_status_enum CASCADE;
+DROP TYPE IF EXISTS gender_enum CASCADE;
+DROP TYPE IF EXISTS user_role_enum CASCADE;
+DROP EXTENSION IF EXISTS "postgis" CASCADE;
+DROP EXTENSION IF EXISTS "btree_gist" CASCADE;
+DROP EXTENSION IF EXISTS "uuid-ossp" CASCADE;
