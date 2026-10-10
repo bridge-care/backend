@@ -104,3 +104,10 @@ Pemeriksaan cakupan pengujian dijalankan melalui baris perintah:
 go test -v -race -coverprofile=coverage.out ./...
 go tool cover -func=coverage.out
 ```
+
+### 7. Kewajiban Pembaruan Berkelanjutan CLI Cheatsheet
+
+Agent wajib secara konsisten memeriksa dan memperbarui berkas `docs/CLI_CHEATSHEET.md` secara paralel setiap kali terdapat:
+1. Penambahan perintah CLI baru (seperti eksekusi biner API, worker, seeder, maupun tools pengembangan seperti Air).
+2. Perubahan flag runtime atau sintaksis perintah pengujian dan kompilasi.
+3. Penyesuaian atau penambahan instruksi operasional kontainer Docker.

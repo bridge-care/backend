@@ -11,3 +11,16 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 - Standarisasi UUID global dan peniadaan kolom ID pada tabel pivoting `provider_services` berbasis Composite Primary Key.
 - Master tabel `service_catalogs` untuk katalog tindakan medis home care.
 - Berkas panduan operasional agen pada `.agents/AGENTS.md`.
+- Inisialisasi modul Go `github.com/bridge-care/backend` dan manifest dependensi `go.mod`.
+- Berkas migrasi DDL SQL di `migrations/` (`000001` hingga `000005`) dengan PostGIS dan exclusion constraints.
+- Paket platform internal untuk konfigurasi, pool basis data, klien Redis, middleware autentikasi, dan standardisasi JSON.
+- Domain logika bisnis modular: `auth`, `booking`, `consultation`, `ambulance`, dan `payment`.
+- Gateway WebSocket dengan verifikasi tiket atomik via script Lua Redis dan relai WebRTC.
+- Alokasi armada ambulans terdekat dengan kueri atomik `SELECT ... FOR UPDATE SKIP LOCKED`.
+- Pemrosesan webhook pembayaran Midtrans dengan verifikasi SHA-512 dan tabel idempotensi.
+- Skrip inisiasi data awal di `cmd/seed/main.go` untuk akun nakes, admin, pasien, armada, dan katalog tindakan.
+- Entrypoint server HTTP API pada `cmd/api/main.go` dan background worker pada `cmd/worker/main.go`.
+- Berkas kompilasi kontainer `Dockerfile` multi-stage build.
+- Rangkaian pengujian unit pada seluruh paket domain dan platform.
+- Dokumen panduan referensi CLI operasional backend pada `docs/CLI_CHEATSHEET.md`.
+- Konfigurasi live reload kontainer via Air pada `.air.toml` dan target dev `Dockerfile`.
