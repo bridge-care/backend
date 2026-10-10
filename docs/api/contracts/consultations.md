@@ -1,0 +1,228 @@
+# Kontrak API & Protokol WebSocket: Telekonsultasi
+
+## 1. POST /api/v1/consultations
+Menginisiasi pesanan sesi telekonsultasi dokter berbayar dan menerbitkan token Snap pembayaran.
+
+Request Headers:
+```text
+Content-Type: application/json
+Authorization: Bearer <access_token>
+```
+
+Request Payload:
+```json
+{
+  "doctor_id": "b1eebc99-9c0b-4ef8-bb6d-6bb9bd380a22",
+  "scheduled_start": "2026-10-10T10:00:00Z"
+}
+```
+
+Response (201 Created):
+```json
+{
+  "success": true,
+  "data": {
+    "consultation_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "consultation_code": "TC-20261010-0012",
+    "status": "PENDING_PAYMENT",
+    "price": 150000.00,
+    "payment_details": {
+      "order_id": "ORDER-TC-20261010-0012",
+      "snap_token": "midtrans-token-consult-1122",
+      "redirect_url": "https://app.midtrans.com/snap/v2/vtweb/consult-1122"
+    }
+  },
+  "meta": {
+    "timestamp": "2026-10-10T08:19:55Z",
+    "request_id": "req-tc-create-01"
+  }
+}
+```
+
+---
+
+## 2. GET /api/v1/consultations/{id}
+Mengambil status detail dan metadata sesi telekonsultasi.
+
+Request Headers:
+```text
+Authorization: Bearer <access_token>
+```
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "data": {
+    "id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "consultation_code": "TC-20261010-0012",
+    "status": "PAID_WAITING_DOCTOR",
+    "max_duration_seconds": 1800,
+    "doctor": {
+      "id": "b1eebc99-9c0b-4ef8-bb6d-6bb9bd380a22",
+      "name": "Dr. Handoko, Sp.PD"
+    },
+    "patient": {
+      "id": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+      "name": "Sarah Santoso"
+    }
+  },
+  "meta": {
+    "timestamp": "2026-10-10T08:25:00Z",
+    "request_id": "req-tc-get-01"
+  }
+}
+```
+
+---
+
+## 3. GET /api/v1/consultations/{id}/messages
+Mengambil riwayat percakapan teks sesi telekonsultasi.
+
+Query Parameters:
+- `page`: Nomor halaman.
+- `limit`: Jumlah pesan (maksimal 50).
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": "f1eebc99-9c0b-4ef8-bb6d-6bb9bd380a77",
+      "sender_id": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+      "message_type": "TEXT",
+      "content": "Selamat pagi dokter, tensi saya 140/90.",
+      "sent_at": "2026-10-10T08:26:00Z"
+    }
+  ],
+  "meta": {
+    "page": 1,
+    "limit": 50,
+    "total_records": 1,
+    "total_pages": 1,
+    "timestamp": "2026-10-10T08:26:05Z",
+    "request_id": "req-tc-msg-01"
+  }
+}
+```
+
+---
+
+## 4. POST /api/v1/consultations/{id}/summary
+Dokter mengisi resume medis dan e-preskripsi setelah konsultasi berakhir.
+
+Request Headers:
+```text
+Content-Type: application/json
+Authorization: Bearer <access_token>
+```
+
+Request Payload:
+```json
+{
+  "medical_summary": "Hipertensi derajat 1. Pasien disarankan istirahat dan diet rendah garam.",
+  "prescription_data": {
+    "medicines": [
+      {
+        "name": "Amlodipine 5mg",
+        "dosage": "1x1 tablet pagi",
+        "quantity": 10
+      }
+    ]
+  }
+}
+```
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "data": {
+    "consultation_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "status": "SUMMARY_FILED",
+    "filed_at": "2026-10-10T08:55:00Z"
+  },
+  "meta": {
+    "timestamp": "2026-10-10T08:55:01Z",
+    "request_id": "req-tc-sum-01"
+  }
+}
+```
+
+---
+
+## 5. POST /api/v1/consultations/{id}/ws-ticket
+Menerbitkan tiket sekali pakai berumur pendek (30 detik) untuk handshake WebSocket.
+
+Request Headers:
+```text
+Authorization: Bearer <access_token>
+```
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "data": {
+    "ticket": "9f8e7d6c5b4a3a2b1c0d9e8f7a6b5c4d3e2f1a0b",
+    "ws_endpoint": "wss://api.bridgecare.id/ws/consultations",
+    "expires_in_seconds": 30
+  },
+  "meta": {
+    "timestamp": "2026-10-10T08:19:55Z",
+    "request_id": "req-04"
+  }
+}
+```
+
+---
+
+## 6. Protokol WebSocket: /ws/consultations?ticket={ticket_token}
+
+Handshake:
+```text
+GET /ws/consultations?ticket=9f8e7d6c5b4a3a2b1c0d9e8f7a6b5c4d3e2f1a0b HTTP/1.1
+Host: api.bridgecare.id
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Version: 13
+```
+
+Event: SEND_MESSAGE (Client ke Server):
+```json
+{
+  "event": "SEND_MESSAGE",
+  "data": {
+    "consultation_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "content": "Halo dokter, gejala pusing sudah berlangsung 2 hari.",
+    "message_type": "TEXT"
+  }
+}
+```
+
+Event: WEBRTC_SIGNAL (Pertukaran Sinyal SDP/ICE):
+```json
+{
+  "event": "WEBRTC_SIGNAL",
+  "data": {
+    "consultation_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "type": "OFFER",
+    "sdp": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1..."
+  }
+}
+```
+
+Event: SESSION_TERMINATED (Server ke Client):
+```json
+{
+  "event": "SESSION_TERMINATED",
+  "data": {
+    "consultation_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "reason": "MAX_DURATION_REACHED",
+    "message": "Batas durasi 30 menit telah berakhir. Sesi ditutup."
+  }
+}
+```
+Penutupan frame oleh server menggunakan kode RFC 6455: `1000 Normal Closure`.
