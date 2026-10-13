@@ -111,3 +111,23 @@ Agent wajib secara konsisten memeriksa dan memperbarui berkas `docs/CLI_CHEATSHE
 1. Penambahan perintah CLI baru (seperti eksekusi biner API, worker, seeder, maupun tools pengembangan seperti Air).
 2. Perubahan flag runtime atau sintaksis perintah pengujian dan kompilasi.
 3. Penyesuaian atau penambahan instruksi operasional kontainer Docker.
+
+### 8. Protokol Linter & Formatter Pra-Commit
+
+Agent WAJIB menjalankan verifikasi dan perapian kode sebelum meminta persetujuan commit:
+
+1. Perapian Sintaksis Idiomatis Go:
+```bash
+gofmt -s -w .
+```
+
+2. Analisis Statis Bawaan Go:
+```bash
+go vet ./...
+```
+
+3. Analisis Kualitas dan Keamanan Kode:
+```bash
+golangci-lint run
+```
+Seluruh temuan linter wajib diselesaikan sebelum pengajuan status selesai.

@@ -1,8 +1,9 @@
-FROM golang:1.23-alpine AS dev
+FROM golang:alpine AS dev
 
 WORKDIR /app
 
 RUN apk add --no-cache git ca-certificates tzdata
+ENV GOPROXY=https://proxy.golang.org,direct
 RUN go install github.com/air-verse/air@latest
 
 COPY go.mod go.sum ./
@@ -14,7 +15,7 @@ EXPOSE 8080
 
 CMD ["air", "-c", ".air.toml"]
 
-FROM golang:1.23-alpine AS builder
+FROM golang:alpine AS builder
 
 WORKDIR /src
 

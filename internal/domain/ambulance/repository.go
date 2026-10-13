@@ -12,7 +12,7 @@ import (
 )
 
 var (
-	ErrRequestNotFound = errors.New("ambulance request not found")
+	ErrRequestNotFound  = errors.New("ambulance request not found")
 	ErrNoFleetAvailable = errors.New("no available ambulance fleet in service area")
 	ErrFleetNotFound    = errors.New("ambulance fleet not found")
 )

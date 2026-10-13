@@ -24,3 +24,9 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 - Rangkaian pengujian unit pada seluruh paket domain dan platform.
 - Dokumen panduan referensi CLI operasional backend pada `docs/CLI_CHEATSHEET.md`.
 - Konfigurasi live reload kontainer via Air pada `.air.toml` dan target dev `Dockerfile`.
+- Berkas konfigurasi linter statis `.golangci.yml` untuk analisis kualitas dan keamanan kode.
+- Panduan eksekusi pemformatan kode dan analisis statis pada Seksi 6 `docs/CLI_CHEATSHEET.md`.
+
+### Diperbaiki
+- Penyesuaian base image dev `Dockerfile` ke `golang:alpine` dan penambahan `ENV GOPROXY` guna menjamin kompatibilitas kompilasi Air versi terbaru.
+
