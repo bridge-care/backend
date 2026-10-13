@@ -119,3 +119,23 @@ docker compose exec backend go test -v -cover ./...
 ```bash
 docker compose logs -f backend
 ```
+
+---
+
+## 6. Analisis Kode Statis & Pemformatan (Linting & Formatting)
+
+### A. Pemformatan Kode Otomatis (gofmt & goimports)
+```bash
+gofmt -s -w .
+```
+
+### B. Analisis Kode Statis Bawaan (go vet)
+```bash
+go vet ./...
+```
+
+### C. Analisis Kualitas & Keamanan Kode Lanjutan (golangci-lint)
+```bash
+golangci-lint run
+```
+

@@ -17,3 +17,16 @@
 - **Konteks:** Mencegah manipulasi ID sekuensial (ID enumeration attacks) dan menghindari redundansi kolom `id` pada tabel junction many-to-many.
 - **Keputusan:** Seluruh entitas independen wajib menggunakan tipe data `UUID` (`uuid_generate_v4()`). Seluruh tabel pivoting (seperti `provider_services`) dilarang menggunakan kolom `id`, melainkan wajib murni menggunakan Composite Primary Key dari foreign key terkait.
 - **Konsekuensi:** Kunci relasional lebih aman dari manipulasi tebakan numerik, dan tabel perantara murni mencerminkan pemetaan relasi data.
+
+## ADR-B04: Penggunaan Base Image golang:alpine untuk Kompatibilitas Air
+- **Status:** Diterima
+- **Konteks:** Air versi terbaru memerlukan toolchain Go modern yang tidak tersedia pada base image lama `golang:1.23-alpine`.
+- **Keputusan:** Mengadopsi base image `golang:alpine` dengan konfigurasi `ENV GOPROXY=https://proxy.golang.org,direct` serta instalasi `air@latest`.
+- **Konsekuensi:** Kompilasi live reload pada kontainer dev berjalan lancar tanpa kendala dependensi toolchain compiler.
+
+## ADR-B05: Penerapan Linter Statis golangci-lint dan Formatter gofmt
+- **Status:** Diterima
+- **Konteks:** Menjaga standarisasi gaya penulisan Go, mencegah error runtime tersembunyi, dan memastikan kepatuhan aturan keamanan kode.
+- **Keputusan:** Menetapkan konfigurasi `.golangci.yml` dengan linters `govet`, `errcheck`, `staticcheck`, `unused`, `ineffassign`, `gosec`, dan `misspell`, serta mewajibkan eksekusi `gofmt -s -w` sebelum pengajuan commit.
+- **Konsekuensi:** Seluruh basis kode Go terstandarisasi seragam dan terverifikasi secara statis sebelum masuk ke tahap integrasi.
+
