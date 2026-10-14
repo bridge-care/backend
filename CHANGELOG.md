@@ -29,4 +29,10 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 
 ### Diperbaiki
 - Penyesuaian base image dev `Dockerfile` ke `golang:alpine` dan penambahan `ENV GOPROXY` guna menjamin kompatibilitas kompilasi Air versi terbaru.
+- Penyelarasan formula kunci Redis soft-lock reservasi paramedis ke format standar `lock:slot:{provider_id}:{slot_epoch}`.
+- Penambahan Redis mutex atomik berumur 30 detik pada alur pemrosesan webhook Midtrans.
+- Penegakan validasi kesesuaian nilai nominal tagihan `gross_amount` terhadap `total_amount` entitas pesanan.
+- Otomasi pelepasan kunci slot Redis saat pesanan terkonfirmasi settlement dan integrasi transaksi Snap token riil.
+- Pengalihan status pesanan ke `REQUIRES_REFUND` dan pencatatan ledger debit kompensasi saat terjadi pelanggaran GiST constraint.
+- Penambahan pengujian konkurensi 100 request simultan pada slot identik dengan verifikasi tepat 1 keberhasilan dan 99 penolakan konflik jadwal.
 

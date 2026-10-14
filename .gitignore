@@ -6,5 +6,12 @@
 bin/
 tmp/
 vendor/
-*.env
-!*.env.example
+.env
+.env.*
+*.local
+!.env.example
+!.env.testing
+credentials/*
+!credentials/**/.gitkeep
+uploads/*
+!uploads/**/.gitkeep
