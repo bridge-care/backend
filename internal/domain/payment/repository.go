@@ -23,6 +23,8 @@ type Repository interface {
 	RecordWebhookEvent(ctx context.Context, orderID string, status string, payloadHash string, rawPayload []byte) error
 	RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount float64, balanceAfter float64, reasonCode string, desc string) error
 	ConfirmTargetEntity(ctx context.Context, p *Payment) error
+	MarkTargetRequiresRefund(ctx context.Context, p *Payment) error
+	GetBookingSlotInfo(ctx context.Context, bookingID uuid.UUID) (uuid.UUID, time.Time, error)
 }
 
 type postgresRepository struct {
@@ -179,4 +181,35 @@ func (r *postgresRepository) ConfirmTargetEntity(ctx context.Context, p *Payment
 		}
 	}
 	return nil
+}
+
+func (r *postgresRepository) MarkTargetRequiresRefund(ctx context.Context, p *Payment) error {
+	if p.BookingID != nil {
+		query := `UPDATE home_care_bookings SET status = 'REQUIRES_REFUND', updated_at = CURRENT_TIMESTAMP WHERE id = $1`
+		if _, err := r.pool.Exec(ctx, query, *p.BookingID); err != nil {
+			return fmt.Errorf("mark booking requires refund error: %w", err)
+		}
+	} else if p.ConsultationID != nil {
+		query := `UPDATE consultations SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`
+		if _, err := r.pool.Exec(ctx, query, *p.ConsultationID); err != nil {
+			return fmt.Errorf("mark consultation cancelled error: %w", err)
+		}
+	} else if p.AmbulanceRequestID != nil {
+		query := `UPDATE ambulance_requests SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`
+		if _, err := r.pool.Exec(ctx, query, *p.AmbulanceRequestID); err != nil {
+			return fmt.Errorf("mark ambulance request cancelled error: %w", err)
+		}
+	}
+	return nil
+}
+
+func (r *postgresRepository) GetBookingSlotInfo(ctx context.Context, bookingID uuid.UUID) (uuid.UUID, time.Time, error) {
+	query := `SELECT healthcare_provider_id, lower(booking_period) FROM home_care_bookings WHERE id = $1`
+	var providerID uuid.UUID
+	var startTime time.Time
+	err := r.pool.QueryRow(ctx, query, bookingID).Scan(&providerID, &startTime)
+	if err != nil {
+		return uuid.Nil, time.Time{}, fmt.Errorf("get booking slot info error: %w", err)
+	}
+	return providerID, startTime, nil
 }

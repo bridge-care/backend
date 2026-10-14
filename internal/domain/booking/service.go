@@ -9,6 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/bridge-care/backend/internal/domain/payment"
 )
 
 var (
@@ -25,14 +27,16 @@ type Service interface {
 }
 
 type bookingService struct {
-	repo  Repository
-	redis *redis.Client
+	repo           Repository
+	redis          *redis.Client
+	paymentService payment.Service
 }
 
-func NewService(repo Repository, redisClient *redis.Client) Service {
+func NewService(repo Repository, redisClient *redis.Client, paymentService payment.Service) Service {
 	return &bookingService{
-		repo:  repo,
-		redis: redisClient,
+		repo:           repo,
+		redis:          redisClient,
+		paymentService: paymentService,
 	}
 }
 
@@ -54,13 +58,16 @@ func (s *bookingService) CreateBooking(ctx context.Context, patientID uuid.UUID,
 		return nil, err
 	}
 
-	lockKey := fmt.Sprintf("lock:provider:%s:%d:%d", req.HealthcareProviderID, req.StartTime.Unix(), req.EndTime.Unix())
-	acquired, err := s.redis.SetNX(ctx, lockKey, patientID.String(), 15*time.Minute).Result()
-	if err != nil {
-		return nil, fmt.Errorf("redis lock check error: %w", err)
-	}
-	if !acquired {
-		return nil, ErrSlotAlreadyLocked
+	slotEpoch := req.StartTime.Unix()
+	lockKey := fmt.Sprintf("lock:slot:%s:%d", req.HealthcareProviderID, slotEpoch)
+	if s.redis != nil {
+		acquired, err := s.redis.SetNX(ctx, lockKey, patientID.String(), 15*time.Minute).Result()
+		if err != nil {
+			return nil, fmt.Errorf("redis lock check error: %w", err)
+		}
+		if !acquired {
+			return nil, ErrSlotAlreadyLocked
+		}
 	}
 
 	durationHours := math.Ceil(req.EndTime.Sub(req.StartTime).Hours())
@@ -93,8 +100,26 @@ func (s *bookingService) CreateBooking(ctx context.Context, patientID uuid.UUID,
 	}
 
 	if err := s.repo.CreateBooking(ctx, b); err != nil {
-		s.redis.Del(ctx, lockKey)
+		if s.redis != nil {
+			s.redis.Del(ctx, lockKey)
+		}
 		return nil, err
+	}
+
+	snapToken := "snap-token-" + bookingID.String()[:8]
+	redirectURL := "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + bookingID.String()[:8]
+
+	if s.paymentService != nil {
+		snapReq := &payment.CreateSnapTokenRequest{
+			OrderID:     orderID,
+			BookingID:   &bookingID,
+			GrossAmount: totalPrice,
+		}
+		snapResp, err := s.paymentService.CreateSnapTransaction(ctx, snapReq)
+		if err == nil && snapResp != nil {
+			snapToken = snapResp.Token
+			redirectURL = snapResp.RedirectURL
+		}
 	}
 
 	lockExpiresAt := now.Add(15 * time.Minute)
@@ -107,8 +132,8 @@ func (s *bookingService) CreateBooking(ctx context.Context, patientID uuid.UUID,
 		LockExpiresAt: lockExpiresAt,
 		PaymentDetails: BookingPaymentDetails{
 			OrderID:     orderID,
-			SnapToken:   "snap-token-" + bookingID.String()[:8],
-			RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + bookingID.String()[:8],
+			SnapToken:   snapToken,
+			RedirectURL: redirectURL,
 		},
 	}, nil
 }

@@ -57,8 +57,12 @@ func main() {
 	authService := auth.NewService(authRepo, cfg)
 	authHandler := auth.NewHandler(authService)
 
+	paymentRepo := payment.NewRepository(pgPool)
+	paymentService := payment.NewService(paymentRepo, cfg, redisClient)
+	paymentHandler := payment.NewHandler(paymentService)
+
 	bookingRepo := booking.NewRepository(pgPool)
-	bookingService := booking.NewService(bookingRepo, redisClient)
+	bookingService := booking.NewService(bookingRepo, redisClient, paymentService)
 	bookingHandler := booking.NewHandler(bookingService)
 
 	consultationRepo := consultation.NewRepository(pgPool)
@@ -70,10 +74,6 @@ func main() {
 	ambulanceRepo := ambulance.NewRepository(pgPool)
 	ambulanceService := ambulance.NewService(ambulanceRepo)
 	ambulanceHandler := ambulance.NewHandler(ambulanceService)
-
-	paymentRepo := payment.NewRepository(pgPool)
-	paymentService := payment.NewService(paymentRepo, cfg)
-	paymentHandler := payment.NewHandler(paymentService)
 
 	r := chi.NewRouter()
 

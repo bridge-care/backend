@@ -6,18 +6,23 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"strconv"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/midtrans/midtrans-go"
 	"github.com/midtrans/midtrans-go/snap"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/bridge-care/backend/internal/platform/config"
 )
 
 var (
-	ErrInvalidSignature = errors.New("invalid midtrans webhook signature")
+	ErrInvalidSignature    = errors.New("invalid midtrans webhook signature")
+	ErrGrossAmountMismatch = errors.New("gross_amount mismatch with order total_amount")
+	ErrWebhookLockAcquire  = errors.New("concurrent webhook processing in progress")
 )
 
 type Service interface {
@@ -29,12 +34,14 @@ type Service interface {
 type paymentService struct {
 	repo   Repository
 	config *config.Config
+	redis  *redis.Client
 }
 
-func NewService(repo Repository, cfg *config.Config) Service {
+func NewService(repo Repository, cfg *config.Config, redisClient *redis.Client) Service {
 	return &paymentService{
 		repo:   repo,
 		config: cfg,
+		redis:  redisClient,
 	}
 }
 
@@ -46,6 +53,18 @@ func (s *paymentService) verifySignature(orderID, statusCode, grossAmount, signa
 }
 
 func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWebhookPayload) (*WebhookProcessingResult, error) {
+	if s.redis != nil {
+		mutexKey := fmt.Sprintf("lock:webhook:%s", payload.OrderID)
+		acquired, err := s.redis.SetNX(ctx, mutexKey, "1", 30*time.Second).Result()
+		if err != nil {
+			return nil, fmt.Errorf("failed to acquire webhook mutex: %w", err)
+		}
+		if !acquired {
+			return nil, ErrWebhookLockAcquire
+		}
+		defer s.redis.Del(ctx, mutexKey)
+	}
+
 	if s.config.MidtransServerKey != "" {
 		if !s.verifySignature(payload.OrderID, payload.StatusCode, payload.GrossAmount, payload.SignatureKey) {
 			return nil, ErrInvalidSignature
@@ -79,7 +98,7 @@ func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWe
 				GrossAmount:       amount,
 				Currency:          payload.Currency,
 				PaymentType:       &payload.PaymentType,
-				TransactionStatus: payload.TransactionStatus,
+				TransactionStatus: "PENDING",
 				ExpiryTime:        now.Add(24 * time.Hour),
 				CreatedAt:         now,
 				UpdatedAt:         now,
@@ -90,14 +109,22 @@ func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWe
 		}
 	}
 
+	amount, err := strconv.ParseFloat(payload.GrossAmount, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid gross_amount format: %w", err)
+	}
+	if p.GrossAmount > 0 && math.Abs(amount-p.GrossAmount) > 0.01 {
+		return nil, ErrGrossAmountMismatch
+	}
+
 	now := time.Now()
-	amount, _ := strconv.ParseFloat(payload.GrossAmount, 64)
 
 	if payload.TransactionStatus == "settlement" || payload.TransactionStatus == "capture" {
 		if err := s.repo.ConfirmTargetEntity(ctx, p); err != nil {
+			_ = s.repo.MarkTargetRequiresRefund(ctx, p)
 			_ = s.repo.RecordLedgerEntry(ctx, &p.ID, p.OrderID, "DEBIT", amount, 0.0, "REFUND_PENDING", "Slot conflict during late settlement compensation")
 			_ = s.repo.RecordWebhookEvent(ctx, payload.OrderID, payload.TransactionStatus, payloadHash, payloadBytes)
-			_ = s.repo.UpdatePaymentStatus(ctx, p.OrderID, "REQUIRES_REFUND", payload.PaymentType, &now)
+			_ = s.repo.UpdatePaymentStatus(ctx, p.OrderID, "REFUND", payload.PaymentType, &now)
 
 			return &WebhookProcessingResult{
 				OrderID: payload.OrderID,
@@ -111,6 +138,13 @@ func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWe
 		_ = s.repo.RecordLedgerEntry(ctx, &p.ID, p.OrderID, "CREDIT", amount, amount, "PAYMENT_SETTLEMENT", "Payment verified via webhook")
 		_ = s.repo.RecordWebhookEvent(ctx, payload.OrderID, payload.TransactionStatus, payloadHash, payloadBytes)
 
+		if p.BookingID != nil && s.redis != nil {
+			if providerID, startTime, err := s.repo.GetBookingSlotInfo(ctx, *p.BookingID); err == nil {
+				slotKey := fmt.Sprintf("lock:slot:%s:%d", providerID, startTime.Unix())
+				_ = s.redis.Del(ctx, slotKey)
+			}
+		}
+
 		return &WebhookProcessingResult{
 			OrderID: payload.OrderID,
 			Action:  "MUTATION_APPLIED",
@@ -118,7 +152,20 @@ func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWe
 		}, nil
 	}
 
-	_ = s.repo.UpdatePaymentStatus(ctx, p.OrderID, payload.TransactionStatus, payload.PaymentType, nil)
+	statusMap := map[string]string{
+		"pending":    "PENDING",
+		"deny":       "DENY",
+		"cancel":     "CANCEL",
+		"expire":     "EXPIRE",
+		"refund":     "REFUND",
+		"chargeback": "CHARGEBACK",
+	}
+	dbStatus := "PENDING"
+	if mapped, ok := statusMap[payload.TransactionStatus]; ok {
+		dbStatus = mapped
+	}
+
+	_ = s.repo.UpdatePaymentStatus(ctx, p.OrderID, dbStatus, payload.PaymentType, nil)
 	_ = s.repo.RecordWebhookEvent(ctx, payload.OrderID, payload.TransactionStatus, payloadHash, payloadBytes)
 
 	return &WebhookProcessingResult{
@@ -129,6 +176,21 @@ func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWe
 }
 
 func (s *paymentService) CreateSnapTransaction(ctx context.Context, req *CreateSnapTokenRequest) (*CreateSnapTokenResponse, error) {
+	now := time.Now()
+	p := &Payment{
+		ID:                 uuid.New(),
+		OrderID:            req.OrderID,
+		BookingID:          req.BookingID,
+		ConsultationID:     req.ConsultationID,
+		AmbulanceRequestID: req.AmbulanceRequestID,
+		GrossAmount:        req.GrossAmount,
+		Currency:           "IDR",
+		TransactionStatus:  "PENDING",
+		ExpiryTime:         now.Add(15 * time.Minute),
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+
 	if s.config.MidtransServerKey != "" {
 		snapClient := snap.Client{}
 		env := midtrans.Sandbox
@@ -151,6 +213,9 @@ func (s *paymentService) CreateSnapTransaction(ctx context.Context, req *CreateS
 
 		snapResp, err := snapClient.CreateTransaction(snapReq)
 		if err == nil && snapResp != nil {
+			p.PaymentToken = &snapResp.Token
+			p.RedirectURL = &snapResp.RedirectURL
+			_ = s.repo.CreatePayment(ctx, p)
 			return &CreateSnapTokenResponse{
 				OrderID:     req.OrderID,
 				Token:       snapResp.Token,
@@ -161,6 +226,9 @@ func (s *paymentService) CreateSnapTransaction(ctx context.Context, req *CreateS
 
 	token := "snap-token-mock-" + req.OrderID
 	redirectURL := "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + req.OrderID
+	p.PaymentToken = &token
+	p.RedirectURL = &redirectURL
+	_ = s.repo.CreatePayment(ctx, p)
 	return &CreateSnapTokenResponse{
 		OrderID:     req.OrderID,
 		Token:       token,

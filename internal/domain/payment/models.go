@@ -44,9 +44,12 @@ type WebhookProcessingResult struct {
 }
 
 type CreateSnapTokenRequest struct {
-	OrderID     string  `json:"order_id"`
-	GrossAmount float64 `json:"gross_amount"`
-	Customer    struct {
+	OrderID            string     `json:"order_id"`
+	BookingID          *uuid.UUID `json:"booking_id,omitempty"`
+	ConsultationID     *uuid.UUID `json:"consultation_id,omitempty"`
+	AmbulanceRequestID *uuid.UUID `json:"ambulance_request_id,omitempty"`
+	GrossAmount        float64    `json:"gross_amount"`
+	Customer           struct {
 		FullName string `json:"full_name"`
 		Email    string `json:"email"`
 		Phone    string `json:"phone"`
