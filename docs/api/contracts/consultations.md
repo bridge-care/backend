@@ -214,6 +214,30 @@ Event: WEBRTC_SIGNAL (Pertukaran Sinyal SDP/ICE):
 }
 ```
 
+Event: SESSION_ENGAGED (Server ke Client):
+```json
+{
+  "event": "SESSION_ENGAGED",
+  "data": {
+    "consultation_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "max_duration_seconds": 1800,
+    "started_at": "2026-10-10T08:25:00Z"
+  }
+}
+```
+
+Event: SESSION_WARNING (Server ke Client):
+```json
+{
+  "event": "SESSION_WARNING",
+  "data": {
+    "consultation_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "remaining_seconds": 60,
+    "message": "Sesi telekonsultasi akan berakhir dalam 60 detik."
+  }
+}
+```
+
 Event: SESSION_TERMINATED (Server ke Client):
 ```json
 {
@@ -226,3 +250,50 @@ Event: SESSION_TERMINATED (Server ke Client):
 }
 ```
 Penutupan frame oleh server menggunakan kode RFC 6455: `1000 Normal Closure`.
+
+---
+
+## 7. GET /api/v1/consultations
+Mengambil daftar antrean dan riwayat sesi telekonsultasi pengguna aktif (pasien atau dokter).
+
+Request Headers:
+```text
+Authorization: Bearer <access_token>
+```
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+      "consultation_code": "TC-20261010-0012",
+      "status": "PAID_WAITING_DOCTOR",
+      "max_duration_seconds": 1800,
+      "price": 150000.00
+    }
+  ]
+}
+```
+
+---
+
+## 8. GET /api/v1/consultations/ice-servers
+Menyajikan konfigurasi STUN/TURN ICE servers secara dinamis untuk koneksi WebRTC.
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "urls": [
+        "stun:stun.l.google.com:19302",
+        "stun:stun1.l.google.com:19302"
+      ]
+    }
+  ]
+}
+```
+

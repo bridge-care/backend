@@ -67,3 +67,9 @@ type WSMessage struct {
 	Event string `json:"event"`
 	Data  any    `json:"data"`
 }
+
+type ICEServerConfig struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
+}

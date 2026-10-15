@@ -3,6 +3,7 @@ package consultation
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -29,6 +30,27 @@ func (m *mockConsultationRepo) UpdateConsultationStatus(ctx context.Context, id 
 		c.Status = status
 	}
 	return nil
+}
+
+func (m *mockConsultationRepo) StartConsultationSession(ctx context.Context, id uuid.UUID) error {
+	if c, ok := m.consultations[id]; ok {
+		now := time.Now()
+		c.ActualStartedAt = &now
+		c.Status = "ACTIVE"
+	}
+	return nil
+}
+
+func (m *mockConsultationRepo) ListConsultationsByUser(ctx context.Context, userID uuid.UUID, role string) ([]Consultation, error) {
+	var list []Consultation
+	for _, c := range m.consultations {
+		if role == "DOCTOR" && c.DoctorID == userID {
+			list = append(list, *c)
+		} else if role != "DOCTOR" && c.PatientID == userID {
+			list = append(list, *c)
+		}
+	}
+	return list, nil
 }
 
 func (m *mockConsultationRepo) SaveMessage(ctx context.Context, msg *Message) error {
@@ -106,5 +128,47 @@ func TestSaveAndListMessages(t *testing.T) {
 	messages, err := svc.ListMessages(context.Background(), consultationID, 10)
 	if err != nil || len(messages) != 1 {
 		t.Fatalf("expected 1 message, got %d", len(messages))
+	}
+}
+
+func TestGetICEServers(t *testing.T) {
+	repo := &mockConsultationRepo{
+		consultations: make(map[uuid.UUID]*Consultation),
+	}
+	svc := NewService(repo, nil)
+
+	servers, err := svc.GetICEServers(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(servers) == 0 {
+		t.Fatalf("expected non-empty ice servers")
+	}
+}
+
+func TestListUserConsultations(t *testing.T) {
+	patientID := uuid.New()
+	doctorID := uuid.New()
+	cID := uuid.New()
+	repo := &mockConsultationRepo{
+		consultations: map[uuid.UUID]*Consultation{
+			cID: {
+				ID:        cID,
+				PatientID: patientID,
+				DoctorID:  doctorID,
+				Status:    "PAID_WAITING_DOCTOR",
+			},
+		},
+	}
+	svc := NewService(repo, nil)
+
+	pList, err := svc.ListUserConsultations(context.Background(), patientID, "PATIENT")
+	if err != nil || len(pList) != 1 {
+		t.Fatalf("expected 1 consultation for patient, got %d", len(pList))
+	}
+
+	dList, err := svc.ListUserConsultations(context.Background(), doctorID, "DOCTOR")
+	if err != nil || len(dList) != 1 {
+		t.Fatalf("expected 1 consultation for doctor, got %d", len(dList))
 	}
 }

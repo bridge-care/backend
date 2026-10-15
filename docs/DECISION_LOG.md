@@ -42,5 +42,15 @@
   6. Penyajian dokumentasi OpenAPI Swagger via `http-swagger` pada rute `/swagger/*`.
 - **Konsekuensi:** Platform memiliki kesiapan fondasi operasional dan keamanan data untuk menopang seluruh modul klinis dan operasional.
 
+## ADR-B07: Aktivasi Sesi Telekonsultasi Berbasis Kehadiran Ganda dan SLA Ruang Tunggu
+- **Status:** Diterima
+- **Konteks:** Menghindari sengketa durasi konsultasi berkurang saat pasien masuk sendirian menunggu dokter, serta mencegah penundaan kehadiran dokter tanpa batas waktu.
+- **Keputusan:**
+  1. Status sesi diawali `PAID_WAITING_DOCTOR` saat pasien masuk ke ruangan telekonsultasi.
+  2. Timestamp `actual_started_at = NOW()` dan mutasi ke status `ACTIVE` baru dicatat saat dokter dan pasien sama-sama terdeteksi aktif pada ruangan WebSocket.
+  3. Worker memantau batas tunggu dokter maksimal 10 menit dari jadwal/pembayaran. Jika dokter tidak hadir, status dimutasi menjadi `EXPIRED` dengan rekomendasi pengembalian dana `REQUIRES_REFUND`.
+  4. Durasi 1.800 detik (30 menit) dihitung secara continuous dari `actual_started_at` dengan sinyal `SESSION_WARNING` pada sisa 60 detik dan pemutusan frame RFC 6455 kode 1000 saat batas waktu tercapai.
+- **Konsekuensi:** State machine konsultasi dokter dan pasien tersinkronisasi secara presisi, hak durasi pasien terproteksi penuh, dan background worker memiliki SLA jelas untuk pembatalan otomatis.
+
 
 

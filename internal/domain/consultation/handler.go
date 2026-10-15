@@ -29,6 +29,8 @@ func (h *Handler) RegisterRoutes(r chi.Router, authMiddleware func(http.Handler)
 
 	r.Group(func(r chi.Router) {
 		r.Use(authMiddleware)
+		r.Get("/api/v1/consultations", h.ListConsultations)
+		r.Get("/api/v1/consultations/ice-servers", h.GetICEServers)
 		r.Post("/api/v1/consultations", h.CreateConsultation)
 		r.Get("/api/v1/consultations/{id}", h.GetConsultation)
 		r.Get("/api/v1/consultations/{id}/messages", h.ListMessages)
@@ -131,6 +133,38 @@ func (h *Handler) FileSummary(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) ListConsultations(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetUserClaims(r.Context())
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing user authentication", nil)
+		return
+	}
+
+	userID, err := uuid.Parse(claims.UserID)
+	if err != nil {
+		response.Error(w, http.StatusBadRequest, "INVALID_USER_ID", "Invalid user ID format", nil)
+		return
+	}
+
+	list, err := h.service.ListUserConsultations(r.Context(), userID, claims.Role)
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve consultations", nil)
+		return
+	}
+
+	response.Success(w, http.StatusOK, "Consultations retrieved successfully", list)
+}
+
+func (h *Handler) GetICEServers(w http.ResponseWriter, r *http.Request) {
+	servers, err := h.service.GetICEServers(r.Context())
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve ICE servers", nil)
+		return
+	}
+
+	response.Success(w, http.StatusOK, "ICE servers retrieved successfully", servers)
+}
+
 func (h *Handler) GenerateWSTicket(w http.ResponseWriter, r *http.Request) {
 	claims, ok := middleware.GetUserClaims(r.Context())
 	if !ok {
@@ -151,7 +185,18 @@ func (h *Handler) GenerateWSTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.service.GenerateWSTicket(r.Context(), userID, consultationID)
+	c, err := h.service.GetConsultation(r.Context(), consultationID)
+	if err != nil {
+		response.Error(w, http.StatusNotFound, "NOT_FOUND", "Consultation not found", nil)
+		return
+	}
+
+	if claims.Role != "ADMIN" && c.PatientID != userID && c.DoctorID != userID {
+		response.Error(w, http.StatusForbidden, "FORBIDDEN", "User not authorized for this consultation", nil)
+		return
+	}
+
+	res, err := h.service.GenerateWSTicketWithRole(r.Context(), userID, claims.Role, consultationID)
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to generate websocket ticket", nil)
 		return
