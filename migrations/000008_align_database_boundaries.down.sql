@@ -1,0 +1,14 @@
+DROP INDEX IF EXISTS idx_users_email_auth;
+DROP INDEX IF EXISTS idx_providers_verified;
+DROP INDEX IF EXISTS idx_services_active;
+DROP INDEX IF EXISTS idx_bookings_patient_status_created;
+DROP INDEX IF EXISTS idx_bookings_provider_status;
+DROP INDEX IF EXISTS idx_consultations_patient_status;
+DROP INDEX IF EXISTS idx_consultations_doctor_status;
+DROP INDEX IF EXISTS idx_messages_consultation_cursor;
+DROP INDEX IF EXISTS idx_ambulance_fleets_available;
+DROP INDEX IF EXISTS idx_requests_searching;
+DROP INDEX IF EXISTS idx_payments_order_status;
+DROP INDEX IF EXISTS idx_ledger_order_cursor;
+DROP INDEX IF EXISTS idx_audit_logs_cursor;
+DROP INDEX IF EXISTS idx_notification_logs_cursor;

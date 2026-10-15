@@ -2,56 +2,79 @@ package main
 
 import (
 	"context"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	httpSwagger "github.com/swaggo/http-swagger/v2"
 
 	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
 	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/notification"
 	"github.com/bridge-care/backend/internal/platform/redis"
 	"github.com/bridge-care/backend/internal/platform/response"
+	"github.com/bridge-care/backend/internal/platform/storage"
 )
 
 func main() {
 	cfg := config.Load()
+	logger.Setup(cfg.AppEnv)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	pgPool, err := database.NewPostgresPool(ctx, cfg.DatabaseURL)
 	if err != nil {
-		log.Printf("warning: postgres pool initialization failed: %v", err)
+		logger.Warn("postgres pool initialization failed", "error", err.Error())
 	} else {
 		defer pgPool.Close()
-		log.Printf("postgres connection pool initialized successfully")
+		logger.Info("postgres connection pool initialized successfully")
 
 		if err := database.RunMigrations(ctx, pgPool, "migrations"); err != nil {
-			log.Printf("notice: database migrations execution skipped or errored: %v", err)
+			logger.Warn("database migrations execution skipped or errored", "error", err.Error())
 		} else {
-			log.Printf("database migrations applied successfully")
+			logger.Info("database migrations applied successfully")
 		}
 	}
 
 	redisClient, err := redis.NewRedisClient(ctx, cfg.RedisURL)
 	if err != nil {
-		log.Printf("warning: redis client initialization failed: %v", err)
+		logger.Warn("redis client initialization failed", "error", err.Error())
 	} else {
 		defer redisClient.Close()
-		log.Printf("redis client initialized successfully")
+		logger.Info("redis client initialized successfully")
 	}
+
+	auditService := audit.NewAuditService(pgPool)
+
+	notifCfg := notification.Config{
+		FirebaseCredentialsFile: cfg.FirebaseCredentialsFile,
+		SMTPHost:                cfg.SMTPHost,
+		SMTPPort:                cfg.SMTPPort,
+		SMTPUser:                cfg.SMTPUser,
+		SMTPPassword:            cfg.SMTPPassword,
+		SMTPFromEmail:           cfg.SMTPFromEmail,
+		SMTPFromName:            cfg.SMTPFromName,
+	}
+	notifService := notification.NewNotificationService(ctx, notifCfg, pgPool)
+	_ = notifService
+
+	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/uploads", 5*1024*1024)
+	storageHandler := storage.NewHandler(fileStorage)
 
 	authRepo := auth.NewRepository(pgPool)
 	authService := auth.NewService(authRepo, cfg)
@@ -77,13 +100,14 @@ func main() {
 
 	r := chi.NewRouter()
 
+	r.Use(middleware.RequestID)
 	r.Use(middleware.Logger)
 	r.Use(chimiddleware.Recoverer)
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   cfg.AllowedOrigins,
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
-		ExposedHeaders:   []string{"Link", "Set-Cookie"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "X-Request-ID"},
+		ExposedHeaders:   []string{"Link", "Set-Cookie", "X-Request-ID"},
 		AllowCredentials: true,
 		MaxAge:           300,
 	}))
@@ -105,6 +129,14 @@ func main() {
 		})
 	})
 
+	r.Get("/swagger/doc.json", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "docs/swagger/swagger.json")
+	})
+	r.Get("/swagger", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/swagger/index.html", http.StatusMovedPermanently)
+	})
+	r.Get("/swagger/*", httpSwagger.Handler(httpSwagger.URL("/swagger/doc.json")))
+
 	authMiddleware := middleware.Authenticate(cfg.JWTSecret)
 
 	authHandler.RegisterRoutes(r, authMiddleware)
@@ -112,6 +144,31 @@ func main() {
 	consultationHandler.RegisterRoutes(r, authMiddleware)
 	ambulanceHandler.RegisterRoutes(r, authMiddleware)
 	paymentHandler.RegisterRoutes(r, authMiddleware)
+	storageHandler.RegisterRoutes(r, authMiddleware)
+
+	r.Route("/api/v1/admin/audit-logs", func(sub chi.Router) {
+		sub.Use(authMiddleware, middleware.RequireRole("ADMIN"))
+		sub.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			limit := 50
+			offset := 0
+			if val := r.URL.Query().Get("limit"); val != "" {
+				if parsed, err := strconv.Atoi(val); err == nil && parsed > 0 {
+					limit = parsed
+				}
+			}
+			if val := r.URL.Query().Get("offset"); val != "" {
+				if parsed, err := strconv.Atoi(val); err == nil && parsed >= 0 {
+					offset = parsed
+				}
+			}
+			records, err := auditService.List(r.Context(), limit, offset)
+			if err != nil {
+				response.Error(w, http.StatusInternalServerError, "AUDIT_QUERY_FAILED", err.Error(), nil)
+				return
+			}
+			response.Success(w, http.StatusOK, "Audit logs retrieved", records)
+		})
+	})
 
 	server := &http.Server{
 		Addr:         ":" + cfg.HTTPPort,
@@ -125,21 +182,21 @@ func main() {
 	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		log.Printf("bridge care HTTP server listening on port %s", cfg.HTTPPort)
+		logger.Info("bridge care HTTP server listening", "port", cfg.HTTPPort)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("listen and serve error: %v", err)
+			logger.Error("listen and serve error", "error", err.Error())
 		}
 	}()
 
 	<-stopChan
-	log.Printf("shutting down bridge care HTTP server...")
+	logger.Info("shutting down bridge care HTTP server...")
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Fatalf("server forced to shutdown: %v", err)
+		logger.Error("server forced to shutdown", "error", err.Error())
 	}
 
-	log.Printf("bridge care HTTP server exited gracefully")
+	logger.Info("bridge care HTTP server exited gracefully")
 }

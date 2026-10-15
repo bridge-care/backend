@@ -26,6 +26,13 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 - Konfigurasi live reload kontainer via Air pada `.air.toml` dan target dev `Dockerfile`.
 - Berkas konfigurasi linter statis `.golangci.yml` untuk analisis kualitas dan keamanan kode.
 - Panduan eksekusi pemformatan kode dan analisis statis pada Seksi 6 `docs/CLI_CHEATSHEET.md`.
+- Modul pencatatan log terstruktur berbasis `log/slog` JSON dengan propagasi korelasi `X-Request-ID`.
+- Migrasi `000006_create_audit_logs` dan layanan jejak audit naratif berorientasi bahasa bisnis operasional.
+- Modul otorisasi granular mencakup matriks RBAC permissions dan evaluator kepemilikan data ABAC.
+- Migrasi `000007_create_notification_tables` dan layanan notifikasi terpadu untuk FCM Push dan Transactional Email SMTP Gmail.
+- Modul penyimpanan berkas lokal multipart dokumen kredensial medis STR/SIP dengan validasi MIME magic bytes.
+- Spesifikasi OpenAPI Swagger 2.0 dan penyajian antarmuka interaktif pada rute `/swagger/*`.
+
 
 ### Diperbaiki
 - Penyesuaian base image dev `Dockerfile` ke `golang:alpine` dan penambahan `ENV GOPROXY` guna menjamin kompatibilitas kompilasi Air versi terbaru.
@@ -35,4 +42,6 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 - Otomasi pelepasan kunci slot Redis saat pesanan terkonfirmasi settlement dan integrasi transaksi Snap token riil.
 - Pengalihan status pesanan ke `REQUIRES_REFUND` dan pencatatan ledger debit kompensasi saat terjadi pelanggaran GiST constraint.
 - Penambahan pengujian konkurensi 100 request simultan pada slot identik dengan verifikasi tepat 1 keberhasilan dan 99 penolakan konflik jadwal.
+- Migrasi `000008_align_database_boundaries` untuk penegakan batas fisik alokasi karakter, peniadaan `VARCHAR(255)` generik, penambahan indeks komposit, indeks parsial aktif, covering index autentikasi, dan indeks kursor Keyset Pagination.
+
 

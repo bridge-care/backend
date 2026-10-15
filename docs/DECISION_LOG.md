@@ -30,3 +30,17 @@
 - **Keputusan:** Menetapkan konfigurasi `.golangci.yml` dengan linters `govet`, `errcheck`, `staticcheck`, `unused`, `ineffassign`, `gosec`, dan `misspell`, serta mewajibkan eksekusi `gofmt -s -w` sebelum pengajuan commit.
 - **Konsekuensi:** Seluruh basis kode Go terstandarisasi seragam dan terverifikasi secara statis sebelum masuk ke tahap integrasi.
 
+## ADR-B06: Fondasi Rekayasa Perangkat Lunak Lanjutan
+- **Status:** Diterima
+- **Konteks:** Kebutuhan otorisasi granular, observabilitas terstruktur, jejak audit ramah pengguna, pengiriman notifikasi FCM & Email, penyimpanan berkas kredensial nakes, dan dokumentasi OpenAPI.
+- **Keputusan:**
+  1. Otorisasi ganda: RBAC berbasis perizinan eksplisit dan ABAC berbasis kepemilikan data serta status verifikasi nakes.
+  2. Pencatatan log terstruktur JSON via `log/slog` dengan pelacakan korelasi `X-Request-ID`.
+  3. Jejak audit naratif bisnis non-teknis pada tabel `audit_logs`.
+  4. Infrastruktur notifikasi terpadu untuk FCM Push dan Transactional Email SMTP Gmail.
+  5. Penyimpanan berkas lokal pada volume Docker dengan validasi MIME magic bytes.
+  6. Penyajian dokumentasi OpenAPI Swagger via `http-swagger` pada rute `/swagger/*`.
+- **Konsekuensi:** Platform memiliki kesiapan fondasi operasional dan keamanan data untuk menopang seluruh modul klinis dan operasional.
+
+
+

@@ -7,16 +7,25 @@ import (
 )
 
 type Config struct {
-	HTTPPort               string
-	DatabaseURL            string
-	RedisURL               string
-	JWTSecret              string
-	JWTExpiryMinutes       int
-	RefreshTokenExpiryDays int
-	MidtransServerKey      string
-	MidtransClientKey      string
-	MidtransIsProduction   bool
-	AllowedOrigins         []string
+	AppEnv                  string
+	HTTPPort                string
+	DatabaseURL             string
+	RedisURL                string
+	JWTSecret               string
+	JWTExpiryMinutes        int
+	RefreshTokenExpiryDays  int
+	MidtransServerKey       string
+	MidtransClientKey       string
+	MidtransIsProduction    bool
+	AllowedOrigins          []string
+	FirebaseCredentialsFile string
+	SMTPHost                string
+	SMTPPort                int
+	SMTPUser                string
+	SMTPPassword            string
+	SMTPFromEmail           string
+	SMTPFromName            string
+	UploadsDir              string
 }
 
 func Load() *Config {
@@ -67,16 +76,47 @@ func Load() *Config {
 		isProd = true
 	}
 
+	appEnv := os.Getenv("APP_ENV")
+	if appEnv == "" {
+		appEnv = "development"
+	}
+
+	smtpPort := 587
+	if val := os.Getenv("SMTP_PORT"); val != "" {
+		if parsed, err := strconv.Atoi(val); err == nil {
+			smtpPort = parsed
+		}
+	}
+
+	uploadsDir := os.Getenv("UPLOADS_DIR")
+	if uploadsDir == "" {
+		uploadsDir = "/var/data/uploads"
+	}
+
+	fromName := os.Getenv("SMTP_FROM_NAME")
+	if fromName == "" {
+		fromName = "Bridge Care Platform"
+	}
+
 	return &Config{
-		HTTPPort:               port,
-		DatabaseURL:            dbURL,
-		RedisURL:               redisURL,
-		JWTSecret:              jwtSecret,
-		JWTExpiryMinutes:       jwtMinutes,
-		RefreshTokenExpiryDays: refreshDays,
-		MidtransServerKey:      os.Getenv("MIDTRANS_SERVER_KEY"),
-		MidtransClientKey:      os.Getenv("MIDTRANS_CLIENT_KEY"),
-		MidtransIsProduction:   isProd,
-		AllowedOrigins:         origins,
+		AppEnv:                  appEnv,
+		HTTPPort:                port,
+		DatabaseURL:             dbURL,
+		RedisURL:                redisURL,
+		JWTSecret:               jwtSecret,
+		JWTExpiryMinutes:        jwtMinutes,
+		RefreshTokenExpiryDays:  refreshDays,
+		MidtransServerKey:       os.Getenv("MIDTRANS_SERVER_KEY"),
+		MidtransClientKey:       os.Getenv("MIDTRANS_CLIENT_KEY"),
+		MidtransIsProduction:    isProd,
+		AllowedOrigins:          origins,
+		FirebaseCredentialsFile: os.Getenv("FIREBASE_CREDENTIALS_FILE"),
+		SMTPHost:                os.Getenv("SMTP_HOST"),
+		SMTPPort:                smtpPort,
+		SMTPUser:                os.Getenv("SMTP_USER"),
+		SMTPPassword:            os.Getenv("SMTP_PASSWORD"),
+		SMTPFromEmail:           os.Getenv("SMTP_FROM_EMAIL"),
+		SMTPFromName:            fromName,
+		UploadsDir:              uploadsDir,
 	}
 }
