@@ -134,8 +134,11 @@ gofmt -s -w .
 go vet ./...
 ```
 
-### C. Analisis Kualitas & Keamanan Kode Lanjutan (golangci-lint)
+## 7. Pembuatan Dokumentasi OpenAPI / Swagger
+
+### A. Regenerasi Spesifikasi Swagger
 ```bash
-golangci-lint run
+swag init -g cmd/api/main.go -o docs/swagger
 ```
+
 

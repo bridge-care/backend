@@ -10,6 +10,10 @@ Dokumen ini mendefinisikan visualisasi arsitektur relasional per proses bisnis, 
 1. **Standarisasi UUID Global:** Seluruh identifier entitas independen wajib menggunakan tipe data `UUID` (`DEFAULT uuid_generate_v4()`) guna mengeliminasi kerentanan enumerasi dan manipulasi ID sekuensial.
 2. **Peniadaan Kolom ID pada Tabel Pivoting:** Setiap tabel pivoting (junction table yang menghubungkan relasi many-to-many) dilarang menggunakan kolom surrogate `id`. Kunci primer wajib dibentuk murni dari composite primary key pasangan foreign key yang dihubungkan (`PRIMARY KEY (fk_a, fk_b)`).
 3. **Peniadaan Kolom ID pada Tabel Ekstensi 1-ke-1:** Tabel profil pelengkap entitas (`user_profiles`) menggunakan foreign key induk sebagai kunci primer tunggal (`user_id UUID PRIMARY KEY`) tanpa surrogate `id`.
+4. **Batasan Presisi Tipe Data (Universal Boundaries):** Larangan alokasi generik `VARCHAR(255)`. Alokasi nama dan email maksimal `VARCHAR(100)`, hash sandi `CHAR(60)`, nomor telepon `VARCHAR(20)`, kode transaksi `VARCHAR(30)` hingga `VARCHAR(50)`, durasi sesi `SMALLINT` (2 byte), dan moneter `NUMERIC(12, 2)`.
+5. **Standarisasi Indeksasi Berkinerja Tinggi:** Seluruh Foreign Key terindeks B-Tree eksplisit, urutan komposit wajib ekuivalen sebelum rentang/sortir (`equality first`), pemanfaatan indeks parsial (`WHERE is_active = TRUE`), indeks pelindung otentikasi (`INCLUDE`), dan indeks kursor untuk Keyset Pagination.
+6. **Konsistensi Bahasa Objek Basis Data:** Seluruh nama tabel, kolom, indeks, tipe enum, dan constraint wajib 100% menggunakan Bahasa Inggris baku berformat `snake_case`.
+
 
 ---
 

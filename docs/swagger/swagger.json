@@ -1,0 +1,133 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "Bridge Care Platform API",
+    "description": "Enterprise Modular Monolith API for Home Care, Teleconsultation, and Emergency Dispatch",
+    "version": "1.0.0"
+  },
+  "host": "localhost",
+  "basePath": "/api/v1",
+  "schemes": [
+    "http",
+    "https"
+  ],
+  "consumes": [
+    "application/json",
+    "multipart/form-data"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "System Health Check",
+        "description": "Verifies PostgreSQL and Redis connectivity status",
+        "responses": {
+          "200": {
+            "description": "System operational"
+          }
+        }
+      }
+    },
+    "/auth/register": {
+      "post": {
+        "summary": "User Registration",
+        "parameters": [
+          {
+            "in": "body",
+            "name": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "full_name": { "type": "string" },
+                "email": { "type": "string" },
+                "phone_number": { "type": "string" },
+                "password": { "type": "string" },
+                "role": { "type": "string", "enum": ["PATIENT", "NURSE", "PHYSIOTHERAPIST", "DOCTOR"] }
+              }
+            }
+          }
+        ],
+        "responses": {
+          "201": { "description": "User created" }
+        }
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "summary": "User Login",
+        "parameters": [
+          {
+            "in": "body",
+            "name": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "email": { "type": "string" },
+                "password": { "type": "string" }
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": { "description": "Login successful" }
+        }
+      }
+    },
+    "/bookings/services": {
+      "get": {
+        "summary": "List Service Catalogs",
+        "responses": {
+          "200": { "description": "List of available services" }
+        }
+      }
+    },
+    "/bookings/providers": {
+      "get": {
+        "summary": "List Healthcare Providers",
+        "responses": {
+          "200": { "description": "List of verified providers" }
+        }
+      }
+    },
+    "/bookings": {
+      "post": {
+        "summary": "Create Home Care Booking",
+        "responses": {
+          "201": { "description": "Booking and Midtrans invoice created" }
+        }
+      }
+    },
+    "/payments/midtrans-webhook": {
+      "post": {
+        "summary": "Midtrans Payment Webhook",
+        "responses": {
+          "200": { "description": "Webhook processed" }
+        }
+      }
+    },
+    "/uploads/documents": {
+      "post": {
+        "summary": "Upload STR/SIP Medical Credential Document",
+        "consumes": [
+          "multipart/form-data"
+        ],
+        "parameters": [
+          {
+            "name": "file",
+            "in": "formData",
+            "description": "Medical document (PDF, JPG, PNG maximum 5MB)",
+            "required": true,
+            "type": "file"
+          }
+        ],
+        "responses": {
+          "201": { "description": "Document uploaded successfully" }
+        }
+      }
+    }
+  }
+}
