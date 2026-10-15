@@ -25,6 +25,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/notification"
+	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/platform/redis"
 	"github.com/bridge-care/backend/internal/platform/response"
 	"github.com/bridge-care/backend/internal/platform/storage"
@@ -88,9 +89,11 @@ func main() {
 	bookingService := booking.NewService(bookingRepo, redisClient, paymentService)
 	bookingHandler := booking.NewHandler(bookingService)
 
+	realtimeBroker := realtime.NewBroker(redisClient)
+
 	consultationRepo := consultation.NewRepository(pgPool)
 	consultationService := consultation.NewService(consultationRepo, redisClient)
-	wsHub := consultation.NewHub(consultationService)
+	wsHub := consultation.NewHub(consultationService, realtimeBroker)
 	go wsHub.Run()
 	consultationHandler := consultation.NewHandler(consultationService, wsHub)
 
