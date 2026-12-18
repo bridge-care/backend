@@ -15,39 +15,37 @@ type contextKey string
 
 const UserContextKey contextKey = "auth_user_claims"
 
+type TokenRevocationChecker interface {
+	IsTokenRevoked(ctx context.Context, jti string) (bool, error)
+}
+
 type UserClaims struct {
-	UserID string `json:"user_id"`
-	Email  string `json:"email"`
-	Role   string `json:"role"`
+	UserID     string  `json:"user_id"`
+	ProviderID *string `json:"provider_id,omitempty"`
+	Email      string  `json:"email"`
+	Role       string  `json:"role"`
+	IsVerified bool    `json:"is_verified"`
+	TokenType  string  `json:"token_type,omitempty"`
 	jwt.RegisteredClaims
 }
 
-func Authenticate(jwtSecret string) func(http.Handler) http.Handler {
+func Authenticate(jwtSecret string, revokers ...TokenRevocationChecker) func(http.Handler) http.Handler {
+	var revoker TokenRevocationChecker
+	if len(revokers) > 0 {
+		revoker = revokers[0]
+	}
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			authHeader := r.Header.Get("Authorization")
-			if authHeader == "" {
-				response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing authorization header", nil)
+			tokenStr, code, msg := extractBearerToken(r.Header.Get("Authorization"))
+			if code != "" {
+				response.Error(w, http.StatusUnauthorized, code, msg, nil)
 				return
 			}
 
-			parts := strings.Split(authHeader, " ")
-			if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" {
-				response.Error(w, http.StatusUnauthorized, "INVALID_TOKEN", "Invalid authorization header format", nil)
-				return
-			}
-
-			tokenStr := parts[1]
-			claims := &UserClaims{}
-			token, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-				if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-					return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-				}
-				return []byte(jwtSecret), nil
-			})
-
-			if err != nil || !token.Valid {
-				response.Error(w, http.StatusUnauthorized, "INVALID_TOKEN", "Token is invalid or expired", nil)
+			claims, code, msg := validateAccessToken(r.Context(), tokenStr, jwtSecret, revoker)
+			if code != "" {
+				response.Error(w, http.StatusUnauthorized, code, msg, nil)
 				return
 			}
 
@@ -55,6 +53,40 @@ func Authenticate(jwtSecret string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+func extractBearerToken(authHeader string) (string, string, string) {
+	if authHeader == "" {
+		return "", "UNAUTHORIZED", "Missing authorization header"
+	}
+	parts := strings.SplitN(authHeader, " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") || strings.TrimSpace(parts[1]) == "" {
+		return "", "INVALID_TOKEN", "Invalid authorization header format"
+	}
+	return strings.TrimSpace(parts[1]), "", ""
+}
+
+func validateAccessToken(ctx context.Context, tokenStr string, jwtSecret string, revoker TokenRevocationChecker) (*UserClaims, string, string) {
+	claims := &UserClaims{}
+	token, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+		}
+		return []byte(jwtSecret), nil
+	})
+	if err != nil || !token.Valid {
+		return nil, "INVALID_TOKEN", "Token is invalid or expired"
+	}
+	if claims.TokenType != "" && claims.TokenType != "access" {
+		return nil, "INVALID_TOKEN", "Invalid access token type"
+	}
+	if revoker != nil && claims.ID != "" {
+		revoked, checkErr := revoker.IsTokenRevoked(ctx, claims.ID)
+		if checkErr != nil || revoked {
+			return nil, "TOKEN_REVOKED", "Token has been revoked"
+		}
+	}
+	return claims, "", ""
 }
 
 func RequireRole(allowedRoles ...string) func(http.Handler) http.Handler {

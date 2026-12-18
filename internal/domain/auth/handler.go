@@ -2,7 +2,9 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -12,16 +14,21 @@ import (
 )
 
 type Handler struct {
-	service Service
+	service      *Service
+	secureCookie bool
 }
 
-func NewHandler(service Service) *Handler {
-	return &Handler{service: service}
+func NewHandler(service *Service, secureCookie bool) *Handler {
+	return &Handler{
+		service:      service,
+		secureCookie: secureCookie,
+	}
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router, authMiddleware func(http.Handler) http.Handler) {
 	r.Route("/api/v1/auth", func(r chi.Router) {
-		r.Post("/register", h.Register)
+		r.Post("/register/patient", h.RegisterPatient)
+		r.Post("/register/provider", h.RegisterProvider)
 		r.Post("/login", h.Login)
 		r.Post("/refresh", h.Refresh)
 		r.Post("/logout", h.Logout)
@@ -29,39 +36,37 @@ func (h *Handler) RegisterRoutes(r chi.Router, authMiddleware func(http.Handler)
 		r.Group(func(r chi.Router) {
 			r.Use(authMiddleware)
 			r.Get("/me", h.GetMe)
+			r.Put("/profile", h.UpdateProfile)
 		})
 	})
 }
 
-func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
-	var req RegisterRequest
+func (h *Handler) RegisterPatient(w http.ResponseWriter, r *http.Request) {
+	var req RegisterPatientRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		response.Error(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid request body", nil)
 		return
 	}
-
-	if req.Email == "" || req.Password == "" || req.FullName == "" || req.Role == "" {
-		response.Error(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Required fields are missing", nil)
-		return
-	}
-
-	user, err := h.service.Register(r.Context(), &req)
+	res, err := h.service.RegisterPatient(r.Context(), &req)
 	if err != nil {
-		if err == ErrUserAlreadyExists {
-			response.Error(w, http.StatusConflict, "CONFLICT", err.Error(), nil)
-			return
-		}
-		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to register user", nil)
+		handleRegisterError(w, err)
 		return
 	}
+	response.Success(w, http.StatusCreated, "Patient registered successfully", res)
+}
 
-	response.Success(w, http.StatusCreated, "User registered successfully", map[string]any{
-		"user_id":    user.ID,
-		"email":      user.Email,
-		"full_name":  user.FullName,
-		"role":       user.Role,
-		"created_at": user.CreatedAt,
-	})
+func (h *Handler) RegisterProvider(w http.ResponseWriter, r *http.Request) {
+	var req RegisterProviderRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		response.Error(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid request body", nil)
+		return
+	}
+	res, err := h.service.RegisterProvider(r.Context(), &req)
+	if err != nil {
+		handleRegisterError(w, err)
+		return
+	}
+	response.Success(w, http.StatusCreated, "Healthcare provider registered successfully", res)
 }
 
 func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
@@ -73,28 +78,10 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 
 	loginResp, refreshToken, err := h.service.Login(r.Context(), &req)
 	if err != nil {
-		if err == ErrInvalidCredentials {
-			response.Error(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid email or password", nil)
-			return
-		}
-		if err == ErrInactiveUser {
-			response.Error(w, http.StatusForbidden, "INACTIVE_ACCOUNT", "Account is inactive", nil)
-			return
-		}
-		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to login", nil)
+		handleLoginError(w, err)
 		return
 	}
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     "refresh_token",
-		Value:    refreshToken,
-		Path:     "/api/v1/auth",
-		HttpOnly: true,
-		Secure:   r.TLS != nil,
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   7 * 24 * 3600,
-	})
-
+	h.setRefreshCookie(w, refreshToken, 7*24*3600)
 	response.Success(w, http.StatusOK, "Login successful", loginResp)
 }
 
@@ -105,26 +92,28 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	refreshResp, err := h.service.RefreshToken(r.Context(), cookie.Value)
+	refreshResp, newRefreshToken, err := h.service.RefreshToken(r.Context(), cookie.Value)
 	if err != nil {
 		response.Error(w, http.StatusUnauthorized, "INVALID_REFRESH_TOKEN", err.Error(), nil)
 		return
 	}
-
+	h.setRefreshCookie(w, newRefreshToken, 7*24*3600)
 	response.Success(w, http.StatusOK, "Token refreshed successfully", refreshResp)
 }
 
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     "refresh_token",
-		Value:    "",
-		Path:     "/api/v1/auth",
-		HttpOnly: true,
-		Secure:   r.TLS != nil,
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   -1,
-	})
+	accessToken := extractOptionalBearer(r.Header.Get("Authorization"))
+	var refreshToken string
+	if cookie, err := r.Cookie("refresh_token"); err == nil {
+		refreshToken = cookie.Value
+	}
 
+	if err := h.service.Logout(r.Context(), accessToken, refreshToken); err != nil {
+		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to revoke session", nil)
+		return
+	}
+
+	h.setRefreshCookie(w, "", -1)
 	response.Success(w, http.StatusOK, "Logout successful", nil)
 }
 
@@ -134,18 +123,94 @@ func (h *Handler) GetMe(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "User claims not found in context", nil)
 		return
 	}
-
 	userUUID, err := uuid.Parse(claims.UserID)
 	if err != nil {
 		response.Error(w, http.StatusBadRequest, "INVALID_USER_ID", "Invalid user ID", nil)
 		return
 	}
 
-	user, err := h.service.GetMe(r.Context(), userUUID)
+	me, err := h.service.GetMe(r.Context(), userUUID)
 	if err != nil {
 		response.Error(w, http.StatusNotFound, "USER_NOT_FOUND", "User not found", nil)
 		return
 	}
+	response.Success(w, http.StatusOK, "User details retrieved successfully", me)
+}
 
-	response.Success(w, http.StatusOK, "User details retrieved successfully", user)
+func (h *Handler) UpdateProfile(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetUserClaims(r.Context())
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "User claims not found in context", nil)
+		return
+	}
+
+	var req UpdateProfileRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		response.Error(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid request body", nil)
+		return
+	}
+
+	me, err := h.service.UpdateProfile(r.Context(), claims, &req)
+	if err != nil {
+		handleProfileUpdateError(w, err)
+		return
+	}
+	response.Success(w, http.StatusOK, "Profile updated successfully", me)
+}
+
+func (h *Handler) setRefreshCookie(w http.ResponseWriter, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "refresh_token",
+		Value:    value,
+		Path:     "/api/v1/auth",
+		HttpOnly: true,
+		Secure:   h.secureCookie,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   maxAge,
+	})
+}
+
+func extractOptionalBearer(authHeader string) string {
+	parts := strings.SplitN(authHeader, " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") {
+		return ""
+	}
+	return strings.TrimSpace(parts[1])
+}
+
+func handleRegisterError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrAdminRegistrationForbidden):
+		response.Error(w, http.StatusForbidden, "FORBIDDEN", err.Error(), nil)
+	case errors.Is(err, ErrValidation), errors.Is(err, ErrInvalidProviderRole):
+		response.Error(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", err.Error(), nil)
+	case errors.Is(err, ErrUserAlreadyExists):
+		response.Error(w, http.StatusConflict, "CONFLICT", err.Error(), nil)
+	default:
+		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to register user", nil)
+	}
+}
+
+func handleLoginError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidCredentials):
+		response.Error(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid email or password", nil)
+	case errors.Is(err, ErrInactiveUser):
+		response.Error(w, http.StatusForbidden, "INACTIVE_ACCOUNT", "Account is inactive", nil)
+	default:
+		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to login", nil)
+	}
+}
+
+func handleProfileUpdateError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrValidation):
+		response.Error(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", err.Error(), nil)
+	case errors.Is(err, ErrUserAlreadyExists):
+		response.Error(w, http.StatusConflict, "CONFLICT", err.Error(), nil)
+	case errors.Is(err, ErrUserNotFound):
+		response.Error(w, http.StatusNotFound, "USER_NOT_FOUND", "User not found", nil)
+	default:
+		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to update profile", nil)
+	}
 }

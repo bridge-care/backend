@@ -36,6 +36,7 @@ import (
 
 type domainHandlers struct {
 	auth         *auth.Handler
+	authChecker  middleware.TokenRevocationChecker
 	booking      *booking.Handler
 	consultation *consultation.Handler
 	ambulance    *ambulance.Handler
@@ -103,7 +104,7 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	}, pgPool)
 
 	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/uploads", 5*1024*1024)
-	authService := auth.NewService(auth.NewRepository(pgPool), cfg)
+	authService := auth.NewService(auth.NewRepository(pgPool), cfg, redisClient)
 	paymentService := payment.NewService(payment.NewRepository(pgPool), cfg, redisClient)
 	bookingService := booking.NewService(booking.NewRepository(pgPool), redisClient, paymentService)
 	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient)
@@ -112,7 +113,8 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool))
 
 	return &domainHandlers{
-		auth:         auth.NewHandler(authService),
+		auth:         auth.NewHandler(authService, cfg.AppEnv == "production"),
+		authChecker:  authService,
 		booking:      booking.NewHandler(bookingService),
 		consultation: consultation.NewHandler(consultationService, wsHub),
 		ambulance:    ambulance.NewHandler(ambulanceService),
@@ -142,7 +144,7 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	))
 	registerSwaggerRoutes(r)
 
-	authMiddleware := middleware.Authenticate(cfg.JWTSecret)
+	authMiddleware := middleware.Authenticate(cfg.JWTSecret, h.authChecker)
 	h.auth.RegisterRoutes(r, authMiddleware)
 	h.booking.RegisterRoutes(r, authMiddleware)
 	h.consultation.RegisterRoutes(r, authMiddleware)
