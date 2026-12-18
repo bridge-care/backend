@@ -2,118 +2,388 @@ package ambulance
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
+
+	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/authz"
+	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/realtime"
 )
 
 var (
 	ErrOutOfServiceArea = errors.New("coordinates provided are outside the operational bounding box")
+	ErrValidation       = errors.New("invalid ambulance request parameters")
+	ErrInvalidWSTicket  = errors.New("invalid or expired ambulance websocket ticket")
 )
 
-type Service interface {
-	CreateRequest(ctx context.Context, patientID uuid.UUID, req *CreateAmbulanceRequest) (*CreateAmbulanceResponse, error)
-	GetRequest(ctx context.Context, id uuid.UUID) (*Request, *AssignedFleetDetails, error)
-	SubmitDriverLocation(ctx context.Context, driverID uuid.UUID, lat float64, lon float64) error
-	UpdateStatus(ctx context.Context, id uuid.UUID, status string) error
+type PaymentInitiator interface {
+	CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error)
 }
 
-type ambulanceService struct {
-	repo Repository
+type Service struct {
+	repo             *Repository
+	redis            *redis.Client
+	paymentInitiator PaymentInitiator
+	broker           realtime.Broker
+	cfg              *config.Config
 }
 
-func NewService(repo Repository) Service {
-	return &ambulanceService{repo: repo}
-}
-
-func (s *ambulanceService) isWithinOperationalArea(lat float64, lon float64) bool {
-	return lat >= -6.40 && lat <= -6.05 && lon >= 106.60 && lon <= 107.05
-}
-
-func (s *ambulanceService) CreateRequest(ctx context.Context, patientID uuid.UUID, req *CreateAmbulanceRequest) (*CreateAmbulanceResponse, error) {
-	if !s.isWithinOperationalArea(req.PickupLatitude, req.PickupLongitude) {
-		return nil, ErrOutOfServiceArea
+func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator PaymentInitiator, broker realtime.Broker, cfg *config.Config) *Service {
+	if broker == nil && redisClient != nil {
+		broker = realtime.NewBroker(redisClient)
 	}
+	return &Service{
+		repo:             repo,
+		redis:            redisClient,
+		paymentInitiator: paymentInitiator,
+		broker:           broker,
+		cfg:              cfg,
+	}
+}
 
-	fleet, driverName, driverPhone, err := s.repo.FindAndLockNearestFleet(ctx, req.PickupLongitude, req.PickupLatitude)
-	if err != nil && !errors.Is(err, ErrNoFleetAvailable) {
+func (s *Service) ValidateCoverageFallback(lat, lon float64) bool {
+	return PointInPolygon(lat, lon, DefaultDKIPolygon())
+}
+
+func (s *Service) CreateRequest(ctx context.Context, patientID uuid.UUID, req *CreateAmbulanceRequest) (*CreateAmbulanceResponse, error) {
+	if strings.TrimSpace(req.PickupAddress) == "" {
+		return nil, fmt.Errorf("%w: pickup_address is required", ErrValidation)
+	}
+	if _, err := s.repo.FindCoverageArea(ctx, req.PickupLongitude, req.PickupLatitude); err != nil {
 		return nil, err
 	}
 
-	now := time.Now()
+	now := time.Now().UTC()
 	requestID := uuid.New()
 	code := fmt.Sprintf("AMB-%s-%s", now.Format("20060102"), requestID.String()[:8])
 
-	status := "FLEET_ASSIGNED"
-	var assignedFleetID *uuid.UUID
-	var assignedDetails *AssignedFleetDetails
-
-	if errors.Is(err, ErrNoFleetAvailable) {
-		status = "NO_FLEET_AVAILABLE"
-	} else if fleet != nil {
-		assignedFleetID = &fleet.ID
-		fLat := 0.0
-		fLon := 0.0
-		if fleet.Latitude != nil {
-			fLat = *fleet.Latitude
-		}
-		if fleet.Longitude != nil {
-			fLon = *fleet.Longitude
-		}
-
-		assignedDetails = &AssignedFleetDetails{
-			FleetID:                 fleet.ID,
-			VehiclePlateNumber:      fleet.VehiclePlateNumber,
-			DriverName:              driverName,
-			DriverPhone:             driverPhone,
-			CurrentLatitude:         fLat,
-			CurrentLongitude:        fLon,
-			EstimatedArrivalMinutes: 8,
-		}
+	var destName *string
+	if strings.TrimSpace(req.DestinationHospitalName) != "" {
+		trimmed := strings.TrimSpace(req.DestinationHospitalName)
+		destName = &trimmed
 	}
-
-	distKM := 5.0
 	r := &Request{
 		ID:                      requestID,
 		RequestCode:             code,
 		PatientID:               patientID,
-		AssignedFleetID:         assignedFleetID,
-		PickupAddress:           req.PickupAddress,
+		PickupAddress:           strings.TrimSpace(req.PickupAddress),
 		PickupLatitude:          req.PickupLatitude,
 		PickupLongitude:         req.PickupLongitude,
-		DestinationHospitalName: &req.DestinationHospitalName,
-		Status:                  status,
-		EstimatedDistanceKM:     &distKM,
+		DestinationHospitalName: destName,
+		DestinationLatitude:     req.DestinationLatitude,
+		DestinationLongitude:    req.DestinationLongitude,
+		Status:                  "SEARCHING_FLEET",
+		TotalFare:               decimal.Zero,
 		CreatedAt:               now,
 		UpdatedAt:               now,
 	}
 
-	if err := s.repo.CreateRequest(ctx, r); err != nil {
+	assignedDetails, err := s.repo.DispatchAndCreateRequestTx(ctx, r)
+	if err != nil {
 		return nil, err
 	}
+
+	s.publishRadarEvent(ctx, "DISPATCH_CREATED", map[string]any{
+		"request_id":   r.ID.String(),
+		"request_code": r.RequestCode,
+		"status":       r.Status,
+		"fleet":        assignedDetails,
+	})
 
 	return &CreateAmbulanceResponse{
 		RequestID:     requestID,
 		RequestCode:   code,
-		Status:        status,
+		Status:        r.Status,
 		AssignedFleet: assignedDetails,
 	}, nil
 }
 
-func (s *ambulanceService) GetRequest(ctx context.Context, id uuid.UUID) (*Request, *AssignedFleetDetails, error) {
-	return s.repo.GetRequestByID(ctx, id)
-}
-
-func (s *ambulanceService) SubmitDriverLocation(ctx context.Context, driverID uuid.UUID, lat float64, lon float64) error {
-	fleet, err := s.repo.GetFleetByDriverID(ctx, driverID)
-	if err != nil {
-		return err
+func (s *Service) ListFleets(ctx context.Context, sub authz.Subject) ([]FleetStatusItem, error) {
+	if sub.Role != "DISPATCHER" && sub.Role != "ADMIN" {
+		return nil, authz.ErrAccessDenied
 	}
-	return s.repo.InsertTelemetry(ctx, fleet.ID, lat, lon)
+	return s.repo.ListFleets(ctx)
 }
 
-func (s *ambulanceService) UpdateStatus(ctx context.Context, id uuid.UUID, status string) error {
-	return s.repo.UpdateRequestStatus(ctx, id, status)
+func (s *Service) ListRequests(ctx context.Context, sub authz.Subject, status string, page, limit int) ([]Request, int, error) {
+	page, limit = normalizePagination(page, limit)
+	filter := RequestListFilter{
+		Status: strings.ToUpper(strings.TrimSpace(status)),
+		Page:   page,
+		Limit:  limit,
+	}
+	switch sub.Role {
+	case "ADMIN", "DISPATCHER":
+	case "PATIENT":
+		filter.PatientID = &sub.UserID
+	case "AMBULANCE_DRIVER":
+		filter.DriverID = &sub.UserID
+	default:
+		return nil, 0, authz.ErrAccessDenied
+	}
+	return s.repo.ListRequests(ctx, filter)
+}
+
+func (s *Service) GetRequestAuthorized(ctx context.Context, sub authz.Subject, id uuid.UUID) (*Request, *AssignedFleetDetails, error) {
+	req, details, driverID, err := s.repo.GetRequestByID(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := authorizeRequestRead(sub, req, driverID); err != nil {
+		return nil, nil, err
+	}
+	return req, details, nil
+}
+
+func (s *Service) SubmitDriverLocation(ctx context.Context, sub authz.Subject, lat, lon float64) (time.Time, error) {
+	if sub.Role != "AMBULANCE_DRIVER" {
+		return time.Time{}, authz.ErrAccessDenied
+	}
+	fleet, err := s.repo.GetFleetByDriverID(ctx, sub.UserID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	recordedAt, err := s.repo.InsertTelemetryOnly(ctx, fleet.ID, lat, lon)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	activeReq, _ := s.repo.GetActiveRequestByFleetID(ctx, fleet.ID)
+	s.broadcastTelemetry(ctx, fleet, activeReq, lat, lon, recordedAt)
+	return recordedAt, nil
+}
+
+func (s *Service) broadcastTelemetry(ctx context.Context, fleet *Fleet, activeReq *Request, lat, lon float64, recordedAt time.Time) {
+	if s.broker == nil {
+		return
+	}
+	broadcast := LocationBroadcast{
+		FleetID:    fleet.ID,
+		Latitude:   lat,
+		Longitude:  lon,
+		Status:     fleet.OperationalStatus,
+		RecordedAt: recordedAt,
+	}
+	if activeReq != nil {
+		broadcast.RequestID = &activeReq.ID
+		broadcast.Status = activeReq.Status
+		distKM := HaversineKM(lat, lon, activeReq.PickupLatitude, activeReq.PickupLongitude)
+		if activeReq.Status == "EN_ROUTE_HOSPITAL" && activeReq.DestinationLatitude != nil && activeReq.DestinationLongitude != nil {
+			distKM = HaversineKM(lat, lon, *activeReq.DestinationLatitude, *activeReq.DestinationLongitude)
+		}
+		eta := EstimateETAMinutes(distKM)
+		broadcast.EstimatedArrivalMinutes = &eta
+		_ = s.broker.Publish(ctx, "ambulance:channel:request:"+activeReq.ID.String(), uuid.Nil, "LOCATION_UPDATED", broadcast)
+	}
+	_ = s.broker.Publish(ctx, "ambulance:channel:radar", uuid.Nil, "LOCATION_UPDATED", broadcast)
+}
+
+func (s *Service) UpdateStatus(ctx context.Context, sub authz.Subject, id uuid.UUID, rawNextStatus string) (*UpdateStatusResponse, error) {
+	nextStatus := strings.ToUpper(strings.TrimSpace(rawNextStatus))
+	if nextStatus == "" {
+		return nil, fmt.Errorf("%w: status is required", ErrValidation)
+	}
+	res, err := s.repo.TransitionStatusTx(ctx, id, sub, nextStatus)
+	if err != nil {
+		return nil, err
+	}
+
+	var payDetails *PostServicePayment
+	if nextStatus == "ARRIVED_HOSPITAL" && res.TotalFare.GreaterThan(decimal.Zero) {
+		payDetails, err = s.issuePostServicePayment(ctx, res)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	s.publishStatusUpdate(ctx, res, payDetails)
+	return &UpdateStatusResponse{
+		RequestID:      res.RequestID,
+		PreviousStatus: res.PreviousStatus,
+		CurrentStatus:  res.CurrentStatus,
+		TotalFare:      res.TotalFare,
+		PaymentDetails: payDetails,
+	}, nil
+}
+
+func (s *Service) issuePostServicePayment(ctx context.Context, res *TransitionResult) (*PostServicePayment, error) {
+	orderID := "ORDER-" + res.RequestCode
+	if s.paymentInitiator == nil {
+		return &PostServicePayment{
+			OrderID:     orderID,
+			GrossAmount: res.TotalFare,
+			SnapToken:   "snap-token-" + res.RequestID.String()[:8],
+			RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + res.RequestID.String()[:8],
+		}, nil
+	}
+	contact, err := s.repo.GetCustomerContact(ctx, res.PatientID)
+	if err != nil {
+		return nil, err
+	}
+	snapReq := &payment.CreateSnapTokenRequest{
+		OrderID:            orderID,
+		AmbulanceRequestID: &res.RequestID,
+		GrossAmount:        res.TotalFare,
+	}
+	snapReq.Customer.FullName = contact.FullName
+	snapReq.Customer.Email = contact.Email
+	snapReq.Customer.Phone = contact.Phone
+	resp, err := s.paymentInitiator.CreateSnapTransaction(ctx, snapReq)
+	if err != nil {
+		return nil, fmt.Errorf("create ambulance post-service invoice error: %w", err)
+	}
+	return &PostServicePayment{
+		OrderID:     orderID,
+		GrossAmount: res.TotalFare,
+		SnapToken:   resp.Token,
+		RedirectURL: resp.RedirectURL,
+	}, nil
+}
+
+func (s *Service) publishStatusUpdate(ctx context.Context, res *TransitionResult, pay *PostServicePayment) {
+	if s.broker == nil {
+		return
+	}
+	payload := map[string]any{
+		"request_id":      res.RequestID.String(),
+		"previous_status": res.PreviousStatus,
+		"current_status":  res.CurrentStatus,
+		"total_fare":      res.TotalFare,
+		"payment_details": pay,
+	}
+	_ = s.broker.Publish(ctx, "ambulance:channel:request:"+res.RequestID.String(), uuid.Nil, "STATUS_UPDATED", payload)
+	_ = s.broker.Publish(ctx, "ambulance:channel:radar", uuid.Nil, "STATUS_UPDATED", payload)
+}
+
+func (s *Service) publishRadarEvent(ctx context.Context, event string, payload any) {
+	if s.broker == nil {
+		return
+	}
+	_ = s.broker.Publish(ctx, "ambulance:channel:radar", uuid.Nil, event, payload)
+}
+
+func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, req *AmbulanceWSTicketRequest) (*AmbulanceWSTicketResponse, error) {
+	scope, err := s.resolveWSScope(ctx, sub, req)
+	if err != nil {
+		return nil, err
+	}
+	randomBytes := make([]byte, 20)
+	if _, err := rand.Read(randomBytes); err != nil {
+		return nil, fmt.Errorf("generate ambulance ws ticket error: %w", err)
+	}
+	ticketToken := hex.EncodeToString(randomBytes)
+	key := "ticket:ws:ambulance:" + ticketToken
+	val := fmt.Sprintf("%s|%s|%s", sub.UserID.String(), sub.Role, scope)
+
+	if err := s.redis.Set(ctx, key, val, 30*time.Second).Err(); err != nil {
+		return nil, fmt.Errorf("store ambulance ws ticket error: %w", err)
+	}
+	return &AmbulanceWSTicketResponse{
+		Ticket:           ticketToken,
+		WSEndpoint:       "/ws/ambulance",
+		ExpiresInSeconds: 30,
+		Scope:            scope,
+	}, nil
+}
+
+func (s *Service) resolveWSScope(ctx context.Context, sub authz.Subject, req *AmbulanceWSTicketRequest) (string, error) {
+	var reqID *uuid.UUID
+	if req != nil {
+		reqID = req.RequestID
+	}
+	switch sub.Role {
+	case "DISPATCHER", "ADMIN":
+		if reqID == nil || *reqID == uuid.Nil {
+			return "radar", nil
+		}
+		if _, _, _, err := s.repo.GetRequestByID(ctx, *reqID); err != nil {
+			return "", err
+		}
+		return "request:" + reqID.String(), nil
+	case "PATIENT", "AMBULANCE_DRIVER":
+		if reqID == nil || *reqID == uuid.Nil {
+			return "", fmt.Errorf("%w: request_id is required for this role", ErrValidation)
+		}
+		ambReq, _, driverID, err := s.repo.GetRequestByID(ctx, *reqID)
+		if err != nil {
+			return "", err
+		}
+		if err := authorizeRequestRead(sub, ambReq, driverID); err != nil {
+			return "", err
+		}
+		return "request:" + reqID.String(), nil
+	default:
+		return "", authz.ErrAccessDenied
+	}
+}
+
+func (s *Service) ValidateAndConsumeWSTicket(ctx context.Context, token string) (uuid.UUID, string, string, error) {
+	key := "ticket:ws:ambulance:" + token
+	luaScript := `
+		local val = redis.call('GET', KEYS[1])
+		if val then
+			redis.call('DEL', KEYS[1])
+			return val
+		else
+			return nil
+		end
+	`
+	res, err := s.redis.Eval(ctx, luaScript, []string{key}).Result()
+	if err != nil || res == nil {
+		return uuid.Nil, "", "", ErrInvalidWSTicket
+	}
+	valStr, ok := res.(string)
+	if !ok || valStr == "" {
+		return uuid.Nil, "", "", ErrInvalidWSTicket
+	}
+	parts := strings.SplitN(valStr, "|", 3)
+	if len(parts) != 3 {
+		return uuid.Nil, "", "", ErrInvalidWSTicket
+	}
+	userUUID, err := uuid.Parse(parts[0])
+	if err != nil || parts[1] == "" || parts[2] == "" {
+		return uuid.Nil, "", "", ErrInvalidWSTicket
+	}
+	return userUUID, parts[1], parts[2], nil
+}
+
+func authorizeRequestRead(sub authz.Subject, req *Request, driverID *uuid.UUID) error {
+	switch sub.Role {
+	case "ADMIN", "DISPATCHER":
+		return nil
+	case "PATIENT":
+		if req.PatientID == sub.UserID {
+			return nil
+		}
+		return authz.ErrAccessDenied
+	case "AMBULANCE_DRIVER":
+		if driverID != nil && *driverID == sub.UserID {
+			return nil
+		}
+		return authz.ErrAccessDenied
+	default:
+		return authz.ErrAccessDenied
+	}
+}
+
+func normalizePagination(page, limit int) (int, int) {
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	return page, limit
 }

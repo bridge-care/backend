@@ -112,14 +112,16 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
 	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
 	go wsHub.Run()
-	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool))
+	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
+	ambHub := ambulance.NewHub(ambulanceService, broker, cfg.AllowedOrigins)
+	go ambHub.Run()
 
 	return &domainHandlers{
 		auth:         auth.NewHandler(authService, cfg.AppEnv == "production"),
 		authChecker:  authService,
 		booking:      booking.NewHandler(bookingService),
 		consultation: consultation.NewHandler(consultationService, wsHub),
-		ambulance:    ambulance.NewHandler(ambulanceService),
+		ambulance:    ambulance.NewHandler(ambulanceService, ambHub),
 		payment:      payment.NewHandler(paymentService),
 		storage:      storage.NewHandler(fileStorage),
 		audit:        auditService,

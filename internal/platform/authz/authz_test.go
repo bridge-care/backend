@@ -22,6 +22,12 @@ func TestRBACPermissions(t *testing.T) {
 	if HasPermission("NURSE", PermissionConsultationPrescribe) {
 		t.Fatal("did not expect NURSE to have PermissionConsultationPrescribe")
 	}
+	if !HasPermission("AMBULANCE_DRIVER", PermissionAmbulanceTelemetry) || !HasPermission("AMBULANCE_DRIVER", PermissionAmbulanceMutateStatus) || !HasPermission("AMBULANCE_DRIVER", PermissionAmbulanceReadOwn) {
+		t.Fatal("expected AMBULANCE_DRIVER to have ambulance permissions")
+	}
+	if HasPermission("AMBULANCE_DRIVER", PermissionAmbulanceDispatch) {
+		t.Fatal("did not expect AMBULANCE_DRIVER to have PermissionAmbulanceDispatch")
+	}
 }
 
 func TestABACPatientRead(t *testing.T) {

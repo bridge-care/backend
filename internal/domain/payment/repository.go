@@ -132,7 +132,7 @@ func execPendingConfirmTx(ctx context.Context, tx pgx.Tx, p *Payment) (pgconn.Co
 	case p.ConsultationID != nil:
 		return tx.Exec(ctx, "UPDATE consultations SET status = 'PAID_WAITING_DOCTOR', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'PENDING_PAYMENT'", *p.ConsultationID)
 	case p.AmbulanceRequestID != nil:
-		return tx.Exec(ctx, "UPDATE ambulance_requests SET status = 'FLEET_ASSIGNED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'SEARCHING_FLEET'", *p.AmbulanceRequestID)
+		return tx.Exec(ctx, "UPDATE ambulance_requests SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'ARRIVED_HOSPITAL'", *p.AmbulanceRequestID)
 	default:
 		return pgconn.CommandTag{}, nil
 	}
