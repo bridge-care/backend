@@ -10,10 +10,10 @@ func loadDotEnv() {
 	if err != nil {
 		return
 	}
-	applyDotEnvBytes(data)
+	ApplyDotEnvBytes(data)
 }
 
-func applyDotEnvBytes(data []byte) {
+func ApplyDotEnvBytes(data []byte) {
 	lines := strings.Split(string(data), "\n")
 	for _, rawLine := range lines {
 		key, val, ok := parseDotEnvLine(rawLine)

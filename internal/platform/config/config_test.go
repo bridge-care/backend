@@ -78,7 +78,7 @@ func TestApplyDotEnvBytes(t *testing.T) {
 		"",
 	}, "\r\n")
 
-	applyDotEnvBytes([]byte(raw))
+	ApplyDotEnvBytes([]byte(raw))
 
 	if got := os.Getenv("HTTP_PORT"); got != "28480" {
 		t.Fatalf("expected existing env HTTP_PORT to take precedence, got %s", got)
