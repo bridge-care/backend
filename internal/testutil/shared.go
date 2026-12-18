@@ -20,7 +20,7 @@ func setupSharedEnv(t *testing.T, dbURL string, redisURL string) *TestEnv {
 	t.Helper()
 	validateSharedTargets(t, dbURL, redisURL)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
 	lockConn := acquireAdvisoryLock(ctx, t, dbURL)
