@@ -6,7 +6,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
+	"strings"
 	"testing"
+
+	"github.com/bridge-care/backend/internal/platform/config"
 )
 
 func TestHealthHandlerHealthy(t *testing.T) {
@@ -65,5 +70,136 @@ func TestHealthHandlerUnavailableReturns503(t *testing.T) {
 	}
 	if body.Error.Details["postgres"] != "down" || body.Error.Details["redis"] != "up" {
 		t.Fatalf("unexpected status details: %+v", body.Error.Details)
+	}
+}
+
+func TestSwaggerGuardDisabledReturns404(t *testing.T) {
+	cfg := &config.Config{
+		AppEnv:         "production",
+		SwaggerEnabled: false,
+		AllowedOrigins: []string{"http://localhost:5173"},
+	}
+	r := buildRouter(cfg, nil, nil, nil)
+
+	for _, path := range []string{"/swagger", "/swagger/", "/swagger/index.html", "/swagger/openapi.yaml"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s when swagger disabled, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestSwaggerGuardEnabledServesOpenAPI(t *testing.T) {
+	cfg := &config.Config{
+		AppEnv:         "development",
+		SwaggerEnabled: true,
+		AllowedOrigins: []string{"http://localhost:5173"},
+	}
+	r := buildRouter(cfg, nil, nil, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/swagger/openapi.yaml", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /swagger/openapi.yaml when enabled, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "openapi: 3.1.0") {
+		t.Fatalf("expected OpenAPI 3.1.0 content, got: %.120s", rec.Body.String())
+	}
+
+	reqUI := httptest.NewRequest(http.MethodGet, "/swagger/index.html", nil)
+	recUI := httptest.NewRecorder()
+	r.ServeHTTP(recUI, reqUI)
+	if recUI.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /swagger/index.html, got %d", recUI.Code)
+	}
+}
+
+func TestCORSPreflightAllowsIdempotencyTraceparentAndExposesRetryAfter(t *testing.T) {
+	cfg := &config.Config{
+		AllowedOrigins: []string{"http://localhost:5173"},
+	}
+	r := buildRouter(cfg, nil, nil, nil)
+
+	req := httptest.NewRequest(http.MethodOptions, "/api/v1/health", nil)
+	req.Header.Set("Origin", "http://localhost:5173")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	req.Header.Set("Access-Control-Request-Headers", "Authorization, Idempotency-Key, traceparent")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK && rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 200/204 preflight, got %d", rec.Code)
+	}
+	allowedHeaders := strings.ToLower(rec.Header().Get("Access-Control-Allow-Headers"))
+	if !strings.Contains(allowedHeaders, "idempotency-key") || !strings.Contains(allowedHeaders, "traceparent") {
+		t.Fatalf("expected Idempotency-Key and traceparent in Access-Control-Allow-Headers, got %q", allowedHeaders)
+	}
+
+	reqGet := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	reqGet.Header.Set("Origin", "http://localhost:5173")
+	recGet := httptest.NewRecorder()
+	r.ServeHTTP(recGet, reqGet)
+	exposed := strings.ToLower(recGet.Header().Get("Access-Control-Expose-Headers"))
+	if !strings.Contains(exposed, "retry-after") {
+		t.Fatalf("expected Retry-After in Access-Control-Expose-Headers, got %q", exposed)
+	}
+}
+
+func TestOpenAPISpecValid31(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/openapi/openapi.yaml")
+	if err != nil {
+		raw, err = os.ReadFile("docs/openapi/openapi.yaml")
+	}
+	if err != nil {
+		t.Fatalf("read openapi spec error: %v", err)
+	}
+	content := string(raw)
+	if !strings.Contains(content, "openapi: 3.1.0") {
+		t.Fatalf("expected openapi: 3.1.0 header")
+	}
+
+	requiredPaths := []string{
+		"/api/v1/health:",
+		"/api/v1/auth/login:",
+		"/api/v1/bookings:",
+		"/api/v1/payments/midtrans-webhook:",
+		"/api/v1/doctors/{id}/schedules:",
+		"/api/v1/doctors/me/schedules:",
+		"/api/v1/consultations:",
+		"/api/v1/consultations/{id}/end:",
+		"/api/v1/consultations/{id}/summary:",
+		"/api/v1/consultations/ice-servers:",
+		"/ws/consultations:",
+		"/api/v1/ambulance/requests:",
+		"/api/v1/ambulance/fleets:",
+		"/api/v1/ambulance/ws-ticket:",
+		"/ws/ambulance:",
+		"/api/v1/admin/providers:",
+		"/api/v1/admin/services:",
+		"/api/v1/admin/fleets:",
+		"/api/v1/admin/ledger-entries:",
+		"/api/v1/admin/refunds:",
+		"/api/v1/admin/metrics:",
+		"/api/v1/admin/audit-logs:",
+	}
+	for _, p := range requiredPaths {
+		if !strings.Contains(content, p) {
+			t.Fatalf("expected path %s in openapi.yaml", p)
+		}
+	}
+
+	reRef := regexp.MustCompile(`\$ref:\s*'#/components/([a-zA-Z]+)/([^']+)'`)
+	matches := reRef.FindAllStringSubmatch(content, -1)
+	if len(matches) == 0 {
+		t.Fatalf("expected $ref references in openapi.yaml")
+	}
+	for _, m := range matches {
+		name := m[2]
+		if !strings.Contains(content, "\n    "+name+":") {
+			t.Fatalf("unresolved component $ref #/components/%s/%s", m[1], name)
+		}
 	}
 }
