@@ -1,201 +1,239 @@
-package booking
+package booking_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/bridge-care/backend/internal/domain/booking"
+	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/authz"
+	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/testutil"
 )
 
-type mockBookingRepo struct {
-	services  []ServiceCatalog
-	providers []ProviderSummary
-	bookings  map[uuid.UUID]*HomeCareBooking
-	mu        sync.Mutex
+type stubPaymentInitiator struct{}
+
+func (s *stubPaymentInitiator) CreateSnapTransaction(_ context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+	return &payment.CreateSnapTokenResponse{
+		OrderID:     req.OrderID,
+		Token:       "snap-" + req.OrderID,
+		RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + req.OrderID,
+	}, nil
 }
 
-func (m *mockBookingRepo) ListServices(ctx context.Context) ([]ServiceCatalog, error) {
-	return m.services, nil
+func jakartaTomorrowHour(hour int) time.Time {
+	loc := time.FixedZone("Asia/Jakarta", 7*3600)
+	now := time.Now().In(loc).Add(24 * time.Hour)
+	return time.Date(now.Year(), now.Month(), now.Day(), hour, 0, 0, 0, loc)
 }
 
-func (m *mockBookingRepo) ListProviders(ctx context.Context, specialization string) ([]ProviderSummary, error) {
-	return m.providers, nil
-}
-
-func (m *mockBookingRepo) GetProviderByID(ctx context.Context, providerID uuid.UUID) (*ProviderSummary, error) {
-	for _, p := range m.providers {
-		if p.ProviderID == providerID {
-			return &p, nil
-		}
-	}
-	return nil, ErrProviderNotFound
-}
-
-func (m *mockBookingRepo) CreateBooking(ctx context.Context, booking *HomeCareBooking) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.bookings[booking.ID] = booking
-	return nil
-}
-
-func (m *mockBookingRepo) GetBookingByID(ctx context.Context, id uuid.UUID) (*HomeCareBooking, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if b, ok := m.bookings[id]; ok {
-		return b, nil
-	}
-	return nil, ErrBookingNotFound
-}
-
-func (m *mockBookingRepo) ListBookingsByPatient(ctx context.Context, patientID uuid.UUID) ([]HomeCareBooking, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var list []HomeCareBooking
-	for _, b := range m.bookings {
-		if b.PatientID == patientID {
-			list = append(list, *b)
-		}
-	}
-	return list, nil
-}
-
-func (m *mockBookingRepo) UpdateBookingStatus(ctx context.Context, id uuid.UUID, status string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if b, ok := m.bookings[id]; ok {
-		b.Status = status
-	}
-	return nil
-}
-
-func TestListServicesAndProviders(t *testing.T) {
-	repo := &mockBookingRepo{
-		services: []ServiceCatalog{
-			{ID: uuid.New(), ServiceName: "Perawatan Luka", BaseRate: decimal.NewFromInt(200000)},
-		},
-		providers: []ProviderSummary{
-			{ProviderID: uuid.New(), FullName: "Ns. Ratna", HourlyRate: decimal.NewFromInt(200000), IsVerified: true},
-		},
-		bookings: make(map[uuid.UUID]*HomeCareBooking),
+func TestTimeRangeAndRatePricing(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
 	}
 
-	svc := NewService(repo, nil, nil)
+	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	nurseProviderID := uuid.MustParse("31000000-0000-0000-0000-000000000003")
+	service1ID := uuid.MustParse("70000000-0000-0000-0000-000000000001")
 
-	services, err := svc.ListServices(context.Background())
-	if err != nil || len(services) != 1 {
-		t.Fatalf("expected 1 service, got %d", len(services))
+	badMinStart := jakartaTomorrowHour(9).Add(30 * time.Minute)
+	_, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, StartTime: badMinStart, EndTime: badMinStart.Add(time.Hour), ServiceAddress: "Jakarta",
+	})
+	if !errors.Is(err, booking.ErrInvalidTimeRange) {
+		t.Fatalf("expected ErrInvalidTimeRange for half-hour start, got %v", err)
 	}
 
-	providers, err := svc.ListProviders(context.Background(), "")
-	if err != nil || len(providers) != 1 {
-		t.Fatalf("expected 1 provider, got %d", len(providers))
-	}
-}
-
-func TestTimeRangeValidation(t *testing.T) {
-	repo := &mockBookingRepo{
-		bookings: make(map[uuid.UUID]*HomeCareBooking),
-	}
-	svc := NewService(repo, nil, nil)
-
-	now := time.Now()
-	req := &CreateBookingRequest{
-		HealthcareProviderID: uuid.New(),
-		StartTime:            now,
-		EndTime:              now.Add(-1 * time.Hour),
+	badWindowStart := jakartaTomorrowHour(17)
+	_, err = svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, StartTime: badWindowStart, EndTime: badWindowStart.Add(2 * time.Hour), ServiceAddress: "Jakarta",
+	})
+	if !errors.Is(err, booking.ErrInvalidTimeRange) {
+		t.Fatalf("expected ErrInvalidTimeRange past 18:00 WIB, got %v", err)
 	}
 
-	_, err := svc.CreateBooking(context.Background(), uuid.New(), req)
-	if err != ErrInvalidTimeRange {
-		t.Fatalf("expected ErrInvalidTimeRange, got %v", err)
-	}
-}
-
-func TestConcurrentBookingSlotLock(t *testing.T) {
-	redisURL := os.Getenv("REDIS_URL")
-	if redisURL == "" {
-		redisURL = "redis://redis:6379/0"
-	}
-	opt, err := redis.ParseURL(redisURL)
+	start := jakartaTomorrowHour(10)
+	res, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID,
+		ServiceID:            &service1ID,
+		StartTime:            start,
+		EndTime:              start.Add(2 * time.Hour),
+		ServiceAddress:       "Jl. Sudirman No. 10, Jakarta",
+	})
 	if err != nil {
-		t.Skip("skipping redis concurrency test: invalid redis url")
+		t.Fatalf("create booking with service_id error: %v", err)
 	}
-	rdb := redis.NewClient(opt)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		t.Skip("skipping redis concurrency test: redis not reachable")
+	expected := decimal.NewFromInt(360000)
+	if !res.TotalPrice.Equal(expected) {
+		t.Fatalf("expected service rate total %s, got %s", expected, res.TotalPrice)
 	}
-	defer func() { _ = rdb.Close() }()
+}
 
-	providerID := uuid.New()
-	slotStart := time.Now().Add(24 * time.Hour).Truncate(time.Hour)
-	slotEnd := slotStart.Add(2 * time.Hour)
-	slotEpoch := slotStart.Unix()
-	lockKey := fmt.Sprintf("lock:slot:%s:%d", providerID, slotEpoch)
-
-	_ = rdb.Del(context.Background(), lockKey)
-	defer rdb.Del(context.Background(), lockKey)
-
-	repo := &mockBookingRepo{
-		providers: []ProviderSummary{
-			{ProviderID: providerID, FullName: "Ns. Ratna", HourlyRate: decimal.NewFromInt(150000), IsVerified: true},
-		},
-		bookings: make(map[uuid.UUID]*HomeCareBooking),
+func TestUnverifiedProviderRejected(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
 	}
-	svc := NewService(repo, rdb, nil)
 
-	concurrentRequests := 100
-	var successCount int64
-	var conflictCount int64
-	var otherErrCount int64
+	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	unverifiedNurseID := uuid.MustParse("31000000-0000-0000-0000-000000000033")
 
+	start := jakartaTomorrowHour(9)
+	_, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: unverifiedNurseID,
+		StartTime:            start,
+		EndTime:              start.Add(time.Hour),
+		ServiceAddress:       "Jakarta",
+	})
+	if !errors.Is(err, booking.ErrProviderUnverified) {
+		t.Fatalf("expected ErrProviderUnverified, got %v", err)
+	}
+}
+
+func runConcurrentBookingAttempt(ctx context.Context, svc *booking.Service, patientID, providerID uuid.UUID, start time.Time) (int64, int64, int64) {
+	var successCount, conflictCount, otherErr int64
 	var wg sync.WaitGroup
 	startSignal := make(chan struct{})
-
-	for i := 0; i < concurrentRequests; i++ {
+	for i := 0; i < 20; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-startSignal
-
-			patientID := uuid.New()
-			req := &CreateBookingRequest{
-				HealthcareProviderID: providerID,
-				StartTime:            slotStart,
-				EndTime:              slotEnd,
-				ServiceAddress:       "Jl. Sudirman No. 1",
-			}
-
-			_, err := svc.CreateBooking(context.Background(), patientID, req)
-			if err == nil {
+			_, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+				HealthcareProviderID: providerID, StartTime: start, EndTime: start.Add(2 * time.Hour), ServiceAddress: "Jl. Sudirman No. 1",
+			})
+			switch {
+			case err == nil:
 				atomic.AddInt64(&successCount, 1)
-			} else if errors.Is(err, ErrSlotAlreadyLocked) || err == ErrSlotAlreadyLocked {
+			case errors.Is(err, booking.ErrSlotAlreadyLocked):
 				atomic.AddInt64(&conflictCount, 1)
-			} else {
-				atomic.AddInt64(&otherErrCount, 1)
+			default:
+				atomic.AddInt64(&otherErr, 1)
 			}
 		}()
 	}
-
 	close(startSignal)
 	wg.Wait()
+	return successCount, conflictCount, otherErr
+}
 
-	if successCount != 1 {
-		t.Fatalf("expected exactly 1 success, got %d", successCount)
+func TestMultiBucketOverlapAndConcurrency(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
 	}
-	if conflictCount != int64(concurrentRequests-1) {
-		t.Fatalf("expected %d conflicts, got %d", concurrentRequests-1, conflictCount)
+
+	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	nurseProviderID := uuid.MustParse("31000000-0000-0000-0000-000000000003")
+
+	slotStart := jakartaTomorrowHour(9)
+	okCount, confCount, errCount := runConcurrentBookingAttempt(ctx, svc, patientID, nurseProviderID, slotStart)
+	if okCount != 1 || confCount != 19 || errCount != 0 {
+		t.Fatalf("unexpected concurrent result success=%d conflict=%d other=%d", okCount, confCount, errCount)
 	}
-	if otherErrCount != 0 {
-		t.Fatalf("expected 0 other errors, got %d", otherErrCount)
+
+	overlapStart := jakartaTomorrowHour(10)
+	if _, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, StartTime: overlapStart, EndTime: overlapStart.Add(2 * time.Hour), ServiceAddress: "Jl. Sudirman No. 2",
+	}); !errors.Is(err, booking.ErrSlotAlreadyLocked) {
+		t.Fatalf("expected 10:00-12:00 overlap against 09:00-11:00 to fail, got %v", err)
+	}
+
+	slots, err := svc.GetProviderSlots(ctx, nurseProviderID, slotStart.Format("2006-01-02"))
+	if err != nil || len(slots.Slots) != 10 {
+		t.Fatalf("expected 10 hourly slots, got %d err=%v", len(slots.Slots), err)
+	}
+	if slots.Slots[1].IsAvailable || slots.Slots[2].IsAvailable || !slots.Slots[0].IsAvailable {
+		t.Fatalf("unexpected slot availability flags: 08=%v 09=%v 10=%v", slots.Slots[0].IsAvailable, slots.Slots[1].IsAvailable, slots.Slots[2].IsAvailable)
+	}
+}
+
+func verifySummaryAndCompletion(ctx context.Context, t *testing.T, svc *booking.Service, nurseSub authz.Subject, bookingID uuid.UUID) {
+	t.Helper()
+	summary, err := svc.CreateActionSummary(ctx, nurseSub, bookingID, &booking.CreateSummaryRequest{
+		BloodPressure: "120/80 mmHg", HeartRateBPM: 76, TemperatureCelsius: decimal.RequireFromString("36.7"), ClinicalNotes: "Luka bersih",
+	})
+	if err != nil || summary.BookingID != bookingID {
+		t.Fatalf("create summary error: %v", err)
+	}
+	if _, err := svc.CreateActionSummary(ctx, nurseSub, bookingID, &booking.CreateSummaryRequest{
+		BloodPressure: "120/80 mmHg", HeartRateBPM: 76, TemperatureCelsius: decimal.RequireFromString("36.7"), ClinicalNotes: "Duplikat",
+	}); !errors.Is(err, booking.ErrSummaryAlreadyExists) {
+		t.Fatalf("expected ErrSummaryAlreadyExists, got %v", err)
+	}
+	if _, err := svc.MutateBookingStatus(ctx, nurseSub, bookingID, "COMPLETED"); err != nil {
+		t.Fatalf("complete booking error: %v", err)
+	}
+}
+
+func TestBookingStatusLifecycleAndSummary(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
+	}
+
+	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	nurseUserID := uuid.MustParse("30000000-0000-0000-0000-000000000003")
+	nurseProviderID := uuid.MustParse("31000000-0000-0000-0000-000000000003")
+	otherUserID := uuid.New()
+	createExtraPatient(ctx, t, env, otherUserID)
+
+	start := jakartaTomorrowHour(14)
+	created, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta",
+	})
+	if err != nil {
+		t.Fatalf("create booking error: %v", err)
+	}
+	if _, err := svc.GetBookingAuthorized(ctx, authz.Subject{UserID: otherUserID, Role: "PATIENT"}, created.BookingID); !errors.Is(err, authz.ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied on IDOR read, got %v", err)
+	}
+	if _, err := env.PGPool.Exec(ctx, "UPDATE home_care_bookings SET status = 'CONFIRMED' WHERE id = $1", created.BookingID); err != nil {
+		t.Fatalf("confirm booking error: %v", err)
+	}
+
+	nurseSub := authz.Subject{UserID: nurseUserID, ProviderID: &nurseProviderID, Role: "NURSE", IsVerified: true}
+	for _, nextStatus := range []string{"IN_TRANSIT", "IN_SERVICE"} {
+		if _, err := svc.MutateBookingStatus(ctx, nurseSub, created.BookingID, nextStatus); err != nil {
+			t.Fatalf("mutate status to %s error: %v", nextStatus, err)
+		}
+	}
+	verifySummaryAndCompletion(ctx, t, svc, nurseSub, created.BookingID)
+
+	if _, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta",
+	}); !errors.Is(err, booking.ErrSlotAlreadyLocked) {
+		t.Fatalf("expected completed slot locked, got %v", err)
+	}
+}
+
+func createExtraPatient(ctx context.Context, t *testing.T, env *testutil.TestEnv, id uuid.UUID) {
+	t.Helper()
+	hash, _ := bcrypt.GenerateFromPassword([]byte("Pass1234!"), bcrypt.MinCost)
+	_, err := env.PGPool.Exec(
+		ctx,
+		"INSERT INTO users (id, email, password_hash, full_name, phone_number, role, is_active) VALUES ($1, $2, $3, 'Other', $4, 'PATIENT', true)",
+		id, fmt.Sprintf("other-%s@bridgecare.id", id.String()[:8]), string(hash), fmt.Sprintf("+62819%s", id.String()[:8]),
+	)
+	if err != nil {
+		t.Fatalf("insert extra patient error: %v", err)
 	}
 }

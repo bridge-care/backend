@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -86,12 +87,21 @@ func SeedAll(ctx context.Context, pool *pgxpool.Pool) error {
 	return tx.Commit(ctx)
 }
 
+var seedPasswordCache sync.Map
+
 func hashSeedPassword(pwd string) (string, error) {
+	if cached, found := seedPasswordCache.Load(pwd); found {
+		if hash, ok := cached.(string); ok {
+			return hash, nil
+		}
+	}
 	hashed, err := bcrypt.GenerateFromPassword([]byte(pwd), bcrypt.DefaultCost)
 	if err != nil {
 		return "", fmt.Errorf("hash seed password error: %w", err)
 	}
-	return string(hashed), nil
+	hash := string(hashed)
+	seedPasswordCache.Store(pwd, hash)
+	return hash, nil
 }
 
 func seedUsersAndProfile(ctx context.Context, tx pgx.Tx, ids seedIDs, now time.Time) error {
