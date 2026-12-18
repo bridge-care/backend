@@ -1,7 +1,7 @@
 # Kontrak API: Autentikasi & Identitas
 
-## 1. POST /api/v1/auth/register
-Mendaftarkan akun pasien atau profesional medis baru ke dalam platform.
+## 1. POST /api/v1/auth/register/patient
+Mendaftarkan akun pasien baru dan menginisiasi profil kesehatan dasar secara atomik. Peran akun dikunci menjadi `PATIENT`.
 
 Request Headers:
 ```text
@@ -15,7 +15,9 @@ Request Payload:
   "password": "SecurePassword123!",
   "full_name": "Sarah Santoso",
   "phone_number": "+6281122334455",
-  "role": "PATIENT"
+  "gender": "FEMALE",
+  "date_of_birth": "1995-05-14",
+  "address_line": "Jl. Sudirman Kav 21, Jakarta Selatan"
 }
 ```
 
@@ -23,6 +25,7 @@ Response (201 Created):
 ```json
 {
   "success": true,
+  "message": "Patient registered successfully",
   "data": {
     "user_id": "b3eebc99-9c0b-4ef8-bb6d-6bb9bd380a99",
     "email": "sarah.santoso@bridgecare.id",
@@ -39,8 +42,56 @@ Response (201 Created):
 
 ---
 
-## 2. POST /api/v1/auth/login
-Memvalidasi kredensial pengguna dan mengembalikan JWT Access Token serta Refresh Token di HTTP-Only Cookie.
+## 2. POST /api/v1/auth/register/provider
+Mendaftarkan akun tenaga kesehatan baru (`DOCTOR`, `NURSE`, atau `PHYSIOTHERAPIST`) beserta profil kredensial STR/SIP dengan status awal menunggu verifikasi. Permintaan peran `ADMIN` ditolak dengan HTTP `403`.
+
+Request Headers:
+```text
+Content-Type: application/json
+```
+
+Request Payload:
+```json
+{
+  "email": "nurse.maya@bridgecare.id",
+  "password": "SecurePassword123!",
+  "full_name": "Ns. Maya Putri, S.Kep",
+  "phone_number": "+628123450001",
+  "role": "NURSE",
+  "str_number": "STR-NURSE-7788",
+  "sip_number": "SIP-NURSE-7788",
+  "specialization": "Perawat Medis",
+  "hourly_rate": 185000,
+  "str_document_url": "/uploads/str-7788.pdf",
+  "sip_document_url": "/uploads/sip-7788.pdf",
+  "bio": "Perawat medis berpengalaman perawatan rumah."
+}
+```
+
+Response (201 Created):
+```json
+{
+  "success": true,
+  "message": "Healthcare provider registered successfully",
+  "data": {
+    "user_id": "a9eebc99-9c0b-4ef8-bb6d-6bb9bd380a10",
+    "provider_id": "b1eebc99-9c0b-4ef8-bb6d-6bb9bd380a22",
+    "email": "nurse.maya@bridgecare.id",
+    "full_name": "Ns. Maya Putri, S.Kep",
+    "role": "NURSE",
+    "created_at": "2026-10-10T08:19:55Z"
+  },
+  "meta": {
+    "timestamp": "2026-10-10T08:19:55Z",
+    "request_id": "req-reg-prov-01"
+  }
+}
+```
+
+---
+
+## 3. POST /api/v1/auth/login
+Memvalidasi kredensial pengguna dan mengembalikan JWT Access Token serta Refresh Token bersecret terpisah di HTTP-Only Cookie. Token memuat `provider_id` dan `is_verified` untuk tenaga medis.
 
 Request Headers:
 ```text
@@ -59,22 +110,25 @@ Response Headers:
 ```text
 HTTP/1.1 200 OK
 Content-Type: application/json
-Set-Cookie: refresh_token=abc123refresh; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth; Max-Age=604800
+Set-Cookie: refresh_token=abc123refresh; HttpOnly; SameSite=Strict; Path=/api/v1/auth; Max-Age=604800
 ```
 
 Response Payload (200 OK):
 ```json
 {
   "success": true,
+  "message": "Login successful",
   "data": {
     "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.header.payload.signature",
     "token_type": "Bearer",
     "expires_in": 900,
     "user": {
       "id": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+      "provider_id": "21000000-0000-0000-0000-000000000002",
       "email": "doctor.handoko@bridgecare.id",
       "full_name": "Dr. Handoko, Sp.PD",
-      "role": "DOCTOR"
+      "role": "DOCTOR",
+      "is_verified": true
     }
   },
   "meta": {
@@ -86,8 +140,8 @@ Response Payload (200 OK):
 
 ---
 
-## 3. POST /api/v1/auth/refresh
-Menerbitkan JWT Access Token baru menggunakan Refresh Token yang tersimpan di cookie.
+## 4. POST /api/v1/auth/refresh
+Memvalidasi Refresh Token dari cookie dengan secret refresh khusus, mencabut JTI lama di Redis, merotasi cookie refresh baru, serta menerbitkan JWT Access Token baru.
 
 Request Headers:
 ```text
@@ -98,6 +152,7 @@ Response Payload (200 OK):
 ```json
 {
   "success": true,
+  "message": "Token refreshed successfully",
   "data": {
     "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.newtoken.signature",
     "token_type": "Bearer",
@@ -112,8 +167,8 @@ Response Payload (200 OK):
 
 ---
 
-## 4. GET /api/v1/auth/me
-Mengambil data profil dan sesi pengguna yang sedang terotentikasi.
+## 5. GET /api/v1/auth/me
+Mengambil detail akun, profil kesehatan dasar pasien, serta profil mitra tenaga medis milik pengguna terotentikasi.
 
 Request Headers:
 ```text
@@ -124,13 +179,25 @@ Response Payload (200 OK):
 ```json
 {
   "success": true,
+  "message": "User details retrieved successfully",
   "data": {
-    "id": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
-    "email": "doctor.handoko@bridgecare.id",
-    "full_name": "Dr. Handoko, Sp.PD",
-    "phone_number": "+6281234567890",
-    "role": "DOCTOR",
-    "is_active": true
+    "id": "60000000-0000-0000-0000-000000000006",
+    "email": "sarah.santoso@bridgecare.id",
+    "full_name": "Sarah Santoso",
+    "phone_number": "+6281100000006",
+    "role": "PATIENT",
+    "is_active": true,
+    "profile": {
+      "date_of_birth": "1995-05-14",
+      "gender": "FEMALE",
+      "address_line": "Jl. Sudirman Kav 21, Jakarta Selatan",
+      "emergency_contact_name": "Budi Santoso",
+      "emergency_contact_phone": "+6281199990001",
+      "medical_notes": "Riwayat perawatan pasca operasi ringan",
+      "blood_type": "O+",
+      "allergies": "Penisilin",
+      "chronic_conditions": "Tidak ada"
+    }
   },
   "meta": {
     "timestamp": "2026-10-10T08:35:00Z",
@@ -141,8 +208,56 @@ Response Payload (200 OK):
 
 ---
 
-## 5. POST /api/v1/auth/logout
-Menghapus sesi refresh token pada cookie dan menolak token aktif.
+## 6. PUT /api/v1/auth/profile
+Memperbarui biodata kontak, rekam medis dasar pasien, maupun biografi serta berkas dokumen STR/SIP tenaga kesehatan tanpa mengizinkan perubahan status verifikasi mandiri.
+
+Request Headers:
+```text
+Content-Type: application/json
+Authorization: Bearer <access_token>
+```
+
+Request Payload:
+```json
+{
+  "full_name": "Sarah Santoso",
+  "blood_type": "AB+",
+  "allergies": "Seafood",
+  "chronic_conditions": "Hipertensi ringan",
+  "emergency_contact_name": "Budi Santoso",
+  "emergency_contact_phone": "+6281199990001"
+}
+```
+
+Response Payload (200 OK):
+```json
+{
+  "success": true,
+  "message": "Profile updated successfully",
+  "data": {
+    "id": "60000000-0000-0000-0000-000000000006",
+    "email": "sarah.santoso@bridgecare.id",
+    "full_name": "Sarah Santoso",
+    "phone_number": "+6281100000006",
+    "role": "PATIENT",
+    "is_active": true,
+    "profile": {
+      "blood_type": "AB+",
+      "allergies": "Seafood",
+      "chronic_conditions": "Hipertensi ringan"
+    }
+  },
+  "meta": {
+    "timestamp": "2026-10-10T08:35:30Z",
+    "request_id": "req-profile-01"
+  }
+}
+```
+
+---
+
+## 7. POST /api/v1/auth/logout
+Menghapus cookie refresh token serta mencabut JTI access token dan refresh token aktif pada Redis hingga masa berlakunya berakhir.
 
 Request Headers:
 ```text
@@ -152,16 +267,15 @@ Cookie: refresh_token=abc123refresh
 
 Response Headers:
 ```text
-Set-Cookie: refresh_token=; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth; Max-Age=0
+Set-Cookie: refresh_token=; HttpOnly; SameSite=Strict; Path=/api/v1/auth; Max-Age=0
 ```
 
 Response Payload (200 OK):
 ```json
 {
   "success": true,
-  "data": {
-    "message": "Sesi otentikasi berhasil diterminasi."
-  },
+  "message": "Logout successful",
+  "data": null,
   "meta": {
     "timestamp": "2026-10-10T08:36:00Z",
     "request_id": "req-logout-01"

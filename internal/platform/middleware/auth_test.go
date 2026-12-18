@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,22 +11,45 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+type stubRevocationChecker struct {
+	revoked bool
+	err     error
+}
+
+func (s *stubRevocationChecker) IsTokenRevoked(_ context.Context, _ string) (bool, error) {
+	return s.revoked, s.err
+}
+
+func signTestJWT(t *testing.T, secret string, claims *UserClaims) string {
+	t.Helper()
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenStr, err := token.SignedString([]byte(secret))
+	if err != nil {
+		t.Fatalf("sign test jwt error: %v", err)
+	}
+	return tokenStr
+}
+
 func TestAuthMiddlewareValidToken(t *testing.T) {
 	jwtSecret := "test-secret"
+	providerID := "prov-123"
 	claims := &UserClaims{
-		UserID: "user-123",
-		Email:  "test@bridgecare.id",
-		Role:   "PATIENT",
+		UserID:     "user-123",
+		ProviderID: &providerID,
+		Email:      "test@bridgecare.id",
+		Role:       "NURSE",
+		IsVerified: true,
+		TokenType:  "access",
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        "jti-valid-1",
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(10 * time.Minute)),
 		},
 	}
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenStr, _ := token.SignedString([]byte(jwtSecret))
+	tokenStr := signTestJWT(t, jwtSecret, claims)
 
-	handler := Authenticate(jwtSecret)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := Authenticate(jwtSecret, &stubRevocationChecker{})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		userClaims, ok := GetUserClaims(r.Context())
-		if !ok || userClaims.UserID != "user-123" {
+		if !ok || userClaims.UserID != "user-123" || userClaims.ProviderID == nil || *userClaims.ProviderID != providerID || !userClaims.IsVerified {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -34,7 +59,6 @@ func TestAuthMiddlewareValidToken(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
 	req.Header.Set("Authorization", "Bearer "+tokenStr)
 	rec := httptest.NewRecorder()
-
 	handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
@@ -49,11 +73,64 @@ func TestAuthMiddlewareMissingHeader(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
 	rec := httptest.NewRecorder()
-
 	handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected code %d, got %d", http.StatusUnauthorized, rec.Code)
+	}
+}
+
+func TestAuthMiddlewareRejectsRefreshTokenType(t *testing.T) {
+	jwtSecret := "test-secret"
+	claims := &UserClaims{
+		UserID:    "user-123",
+		Role:      "PATIENT",
+		TokenType: "refresh",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        "jti-refresh-1",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(10 * time.Minute)),
+		},
+	}
+	tokenStr := signTestJWT(t, jwtSecret, claims)
+
+	handler := Authenticate(jwtSecret)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set("Authorization", "Bearer "+tokenStr)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected code %d when using refresh token as access token, got %d", http.StatusUnauthorized, rec.Code)
+	}
+}
+
+func TestAuthMiddlewareRejectsRevokedOrFailedJTI(t *testing.T) {
+	jwtSecret := "test-secret"
+	claims := &UserClaims{
+		UserID:    "user-123",
+		Role:      "PATIENT",
+		TokenType: "access",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        "jti-revoked-1",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(10 * time.Minute)),
+		},
+	}
+	tokenStr := signTestJWT(t, jwtSecret, claims)
+
+	for _, checker := range []*stubRevocationChecker{{revoked: true}, {err: errors.New("redis down")}} {
+		handler := Authenticate(jwtSecret, checker)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.Header.Set("Authorization", "Bearer "+tokenStr)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected code %d for revoked/error check, got %d", http.StatusUnauthorized, rec.Code)
+		}
 	}
 }
 
@@ -67,12 +144,10 @@ func TestRequireRole(t *testing.T) {
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(10 * time.Minute)),
 		},
 	}
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenStr, _ := token.SignedString([]byte(jwtSecret))
+	tokenStr := signTestJWT(t, jwtSecret, claims)
 
 	authMiddleware := Authenticate(jwtSecret)
 	roleMiddleware := RequireRole("DOCTOR", "ADMIN")
-
 	handler := authMiddleware(roleMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})))
@@ -80,7 +155,6 @@ func TestRequireRole(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
 	req.Header.Set("Authorization", "Bearer "+tokenStr)
 	rec := httptest.NewRecorder()
-
 	handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {

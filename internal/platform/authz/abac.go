@@ -24,6 +24,7 @@ const (
 
 type Subject struct {
 	UserID     uuid.UUID
+	ProviderID *uuid.UUID
 	Role       string
 	IsVerified bool
 }
@@ -68,8 +69,8 @@ func (e *Evaluator) authorizeRead(sub Subject, res Resource) error {
 		return ErrAccessDenied
 	}
 
-	if sub.Role == "NURSE" || sub.Role == "PHYSIOTHERAPIST" || sub.Role == "DOCTOR" {
-		if res.AssignedProviderID != nil && *res.AssignedProviderID == sub.UserID {
+	if isMedicalRole(sub.Role) {
+		if matchesAssignedProvider(sub, res) {
 			return nil
 		}
 		return ErrAccessDenied
@@ -83,7 +84,7 @@ func (e *Evaluator) authorizeRead(sub Subject, res Resource) error {
 }
 
 func (e *Evaluator) authorizeMutateStatus(sub Subject, res Resource) error {
-	if sub.Role != "NURSE" && sub.Role != "PHYSIOTHERAPIST" && sub.Role != "DOCTOR" {
+	if !isMedicalRole(sub.Role) {
 		return ErrAccessDenied
 	}
 
@@ -91,7 +92,7 @@ func (e *Evaluator) authorizeMutateStatus(sub Subject, res Resource) error {
 		return ErrUnverifiedProvider
 	}
 
-	if res.AssignedProviderID == nil || *res.AssignedProviderID != sub.UserID {
+	if !matchesAssignedProvider(sub, res) {
 		return ErrUnassignedProvider
 	}
 
@@ -120,4 +121,12 @@ func (e *Evaluator) authorizeDispatch(sub Subject) error {
 		return nil
 	}
 	return ErrAccessDenied
+}
+
+func isMedicalRole(role string) bool {
+	return role == "NURSE" || role == "PHYSIOTHERAPIST" || role == "DOCTOR"
+}
+
+func matchesAssignedProvider(sub Subject, res Resource) bool {
+	return sub.ProviderID != nil && res.AssignedProviderID != nil && *res.AssignedProviderID == *sub.ProviderID
 }
