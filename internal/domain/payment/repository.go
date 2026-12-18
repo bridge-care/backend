@@ -8,64 +8,43 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 )
 
 var (
-	ErrPaymentNotFound = errors.New("payment record not found")
+	ErrPaymentNotFound     = errors.New("payment record not found")
+	ErrSlotOverlapConflict = errors.New("exclusion constraint violation on slot confirmation")
 )
 
-type Repository interface {
-	CreatePayment(ctx context.Context, p *Payment) error
-	GetPaymentByOrderID(ctx context.Context, orderID string) (*Payment, error)
-	UpdatePaymentStatus(ctx context.Context, orderID string, status string, paymentType string, settlementTime *time.Time) error
-	IsWebhookProcessed(ctx context.Context, orderID string, status string) (bool, error)
-	RecordWebhookEvent(ctx context.Context, orderID string, status string, payloadHash string, rawPayload []byte) error
-	RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount decimal.Decimal, balanceAfter decimal.Decimal, reasonCode string, desc string) error
-	ConfirmTargetEntity(ctx context.Context, p *Payment) error
-	MarkTargetRequiresRefund(ctx context.Context, p *Payment) error
-	GetBookingSlotInfo(ctx context.Context, bookingID uuid.UUID) (uuid.UUID, time.Time, error)
-}
+const ledgerLockID int64 = 99112233
 
-type postgresRepository struct {
+type Repository struct {
 	pool *pgxpool.Pool
 }
 
-func NewRepository(pool *pgxpool.Pool) Repository {
-	return &postgresRepository{pool: pool}
+func NewRepository(pool *pgxpool.Pool) *Repository {
+	return &Repository{pool: pool}
 }
 
-func (r *postgresRepository) CreatePayment(ctx context.Context, p *Payment) error {
+func (r *Repository) BeginTx(ctx context.Context) (pgx.Tx, error) {
+	return r.pool.Begin(ctx)
+}
+
+func (r *Repository) CreatePayment(ctx context.Context, p *Payment) error {
 	query := `
 		INSERT INTO payments (
 			id, order_id, booking_id, consultation_id, ambulance_request_id,
 			gross_amount, currency, payment_type, transaction_status,
-			payment_token, redirect_url, settlement_time, expiry_time,
-			created_at, updated_at
-		) VALUES (
-			$1, $2, $3, $4, $5,
-			$6, $7, $8, $9,
-			$10, $11, $12, $13,
-			$14, $15
-		)
+			payment_token, redirect_url, settlement_time, expiry_time, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::payment_gateway_status_enum, $10, $11, $12, $13, $14, $15)
 	`
-	_, err := r.pool.Exec(ctx, query,
-		p.ID,
-		p.OrderID,
-		p.BookingID,
-		p.ConsultationID,
-		p.AmbulanceRequestID,
-		p.GrossAmount,
-		p.Currency,
-		p.PaymentType,
-		p.TransactionStatus,
-		p.PaymentToken,
-		p.RedirectURL,
-		p.SettlementTime,
-		p.ExpiryTime,
-		p.CreatedAt,
-		p.UpdatedAt,
+	_, err := r.pool.Exec(
+		ctx, query,
+		p.ID, p.OrderID, p.BookingID, p.ConsultationID, p.AmbulanceRequestID,
+		p.GrossAmount, p.Currency, p.PaymentType, p.TransactionStatus,
+		p.PaymentToken, p.RedirectURL, p.SettlementTime, p.ExpiryTime, p.CreatedAt, p.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("create payment error: %w", err)
@@ -73,144 +52,269 @@ func (r *postgresRepository) CreatePayment(ctx context.Context, p *Payment) erro
 	return nil
 }
 
-func (r *postgresRepository) GetPaymentByOrderID(ctx context.Context, orderID string) (*Payment, error) {
+func (r *Repository) LockPaymentByOrderIDTx(ctx context.Context, tx pgx.Tx, orderID string) (*Payment, error) {
 	query := `
 		SELECT id, order_id, booking_id, consultation_id, ambulance_request_id,
-		       gross_amount, currency, payment_type, transaction_status,
-		       payment_token, redirect_url, settlement_time, expiry_time,
-		       created_at, updated_at
+		       gross_amount, currency, payment_type, transaction_status::text,
+		       payment_token, redirect_url, settlement_time, expiry_time, created_at, updated_at
 		FROM payments
 		WHERE order_id = $1
+		FOR UPDATE
 	`
-	row := r.pool.QueryRow(ctx, query, orderID)
 	var p Payment
-	err := row.Scan(
-		&p.ID,
-		&p.OrderID,
-		&p.BookingID,
-		&p.ConsultationID,
-		&p.AmbulanceRequestID,
-		&p.GrossAmount,
-		&p.Currency,
-		&p.PaymentType,
-		&p.TransactionStatus,
-		&p.PaymentToken,
-		&p.RedirectURL,
-		&p.SettlementTime,
-		&p.ExpiryTime,
-		&p.CreatedAt,
-		&p.UpdatedAt,
+	err := tx.QueryRow(ctx, query, orderID).Scan(
+		&p.ID, &p.OrderID, &p.BookingID, &p.ConsultationID, &p.AmbulanceRequestID,
+		&p.GrossAmount, &p.Currency, &p.PaymentType, &p.TransactionStatus,
+		&p.PaymentToken, &p.RedirectURL, &p.SettlementTime, &p.ExpiryTime, &p.CreatedAt, &p.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrPaymentNotFound
 		}
-		return nil, fmt.Errorf("get payment by order id error: %w", err)
+		return nil, fmt.Errorf("lock payment error: %w", err)
 	}
 	return &p, nil
 }
 
-func (r *postgresRepository) UpdatePaymentStatus(ctx context.Context, orderID string, status string, paymentType string, settlementTime *time.Time) error {
-	query := `
-		UPDATE payments
-		SET transaction_status = $1, payment_type = $2, settlement_time = $3, updated_at = CURRENT_TIMESTAMP
-		WHERE order_id = $4
-	`
-	_, err := r.pool.Exec(ctx, query, status, paymentType, settlementTime, orderID)
-	if err != nil {
-		return fmt.Errorf("update payment status error: %w", err)
-	}
-	return nil
-}
-
-func (r *postgresRepository) IsWebhookProcessed(ctx context.Context, orderID string, status string) (bool, error) {
-	query := `
-		SELECT 1 FROM payment_webhook_events
-		WHERE order_id = $1 AND transaction_status = $2
-	`
-	var dummy int
-	err := r.pool.QueryRow(ctx, query, orderID, status).Scan(&dummy)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
-		return false, fmt.Errorf("check webhook idempotency error: %w", err)
-	}
-	return true, nil
-}
-
-func (r *postgresRepository) RecordWebhookEvent(ctx context.Context, orderID string, status string, payloadHash string, rawPayload []byte) error {
+func (r *Repository) InsertWebhookEventIfNewTx(ctx context.Context, tx pgx.Tx, orderID string, status string, payloadHash string, rawPayload []byte) (bool, error) {
 	query := `
 		INSERT INTO payment_webhook_events (id, order_id, transaction_status, payload_hash, raw_payload, processed_at)
 		VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
 		ON CONFLICT (order_id, transaction_status) DO NOTHING
 	`
-	_, err := r.pool.Exec(ctx, query, uuid.New(), orderID, status, payloadHash, rawPayload)
+	tag, err := tx.Exec(ctx, query, uuid.New(), orderID, status, payloadHash, rawPayload)
 	if err != nil {
-		return fmt.Errorf("record webhook event error: %w", err)
+		return false, fmt.Errorf("record webhook event error: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
-func (r *postgresRepository) RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount decimal.Decimal, balanceAfter decimal.Decimal, reasonCode string, desc string) error {
+func (r *Repository) UpdatePaymentStatusTx(ctx context.Context, tx pgx.Tx, orderID string, status string, paymentType string, settlementTime *time.Time) error {
 	query := `
-		INSERT INTO financial_ledger_entries (id, payment_id, order_id, entry_type, amount, balance_after, reason_code, description, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)
+		UPDATE payments
+		SET transaction_status = $1::payment_gateway_status_enum,
+		    payment_type = NULLIF($2, ''),
+		    settlement_time = COALESCE($3, settlement_time),
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE order_id = $4
 	`
-	_, err := r.pool.Exec(ctx, query, uuid.New(), paymentID, orderID, entryType, amount, balanceAfter, reasonCode, desc)
+	if _, err := tx.Exec(ctx, query, status, paymentType, settlementTime, orderID); err != nil {
+		return fmt.Errorf("update payment status error: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) ConfirmTargetPendingTx(ctx context.Context, tx pgx.Tx, p *Payment) (bool, error) {
+	sp, err := tx.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("record ledger entry error: %w", err)
+		return false, fmt.Errorf("begin target savepoint error: %w", err)
+	}
+
+	tag, execErr := execPendingConfirmTx(ctx, sp, p)
+	if execErr != nil {
+		_ = sp.Rollback(ctx)
+		var pgErr *pgconn.PgError
+		if errors.As(execErr, &pgErr) && pgErr.Code == "23P01" {
+			return false, ErrSlotOverlapConflict
+		}
+		return false, fmt.Errorf("confirm pending target error: %w", execErr)
+	}
+	if err := sp.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit target savepoint error: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+func execPendingConfirmTx(ctx context.Context, tx pgx.Tx, p *Payment) (pgconn.CommandTag, error) {
+	switch {
+	case p.BookingID != nil:
+		return tx.Exec(ctx, "UPDATE home_care_bookings SET status = 'CONFIRMED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'PENDING_PAYMENT'", *p.BookingID)
+	case p.ConsultationID != nil:
+		return tx.Exec(ctx, "UPDATE consultations SET status = 'PAID_WAITING_DOCTOR', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'PENDING_PAYMENT'", *p.ConsultationID)
+	case p.AmbulanceRequestID != nil:
+		return tx.Exec(ctx, "UPDATE ambulance_requests SET status = 'FLEET_ASSIGNED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'SEARCHING_FLEET'", *p.AmbulanceRequestID)
+	default:
+		return pgconn.CommandTag{}, nil
+	}
+}
+
+func (r *Repository) MarkTargetRequiresRefundTx(ctx context.Context, tx pgx.Tx, p *Payment) error {
+	var err error
+	switch {
+	case p.BookingID != nil:
+		_, err = tx.Exec(ctx, "UPDATE home_care_bookings SET status = 'REQUIRES_REFUND', updated_at = CURRENT_TIMESTAMP WHERE id = $1", *p.BookingID)
+	case p.ConsultationID != nil:
+		_, err = tx.Exec(ctx, "UPDATE consultations SET status = 'REQUIRES_REFUND', updated_at = CURRENT_TIMESTAMP WHERE id = $1", *p.ConsultationID)
+	case p.AmbulanceRequestID != nil:
+		_, err = tx.Exec(ctx, "UPDATE ambulance_requests SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1", *p.AmbulanceRequestID)
+	}
+	if err != nil {
+		return fmt.Errorf("mark target requires refund error: %w", err)
 	}
 	return nil
 }
 
-func (r *postgresRepository) ConfirmTargetEntity(ctx context.Context, p *Payment) error {
-	if p.BookingID != nil {
-		query := `UPDATE home_care_bookings SET status = 'CONFIRMED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`
-		if _, err := r.pool.Exec(ctx, query, *p.BookingID); err != nil {
-			return fmt.Errorf("confirm booking error: %w", err)
-		}
-	} else if p.ConsultationID != nil {
-		query := `UPDATE consultations SET status = 'PAID_WAITING_DOCTOR', updated_at = CURRENT_TIMESTAMP WHERE id = $1`
-		if _, err := r.pool.Exec(ctx, query, *p.ConsultationID); err != nil {
-			return fmt.Errorf("confirm consultation error: %w", err)
-		}
-	} else if p.AmbulanceRequestID != nil {
-		query := `UPDATE ambulance_requests SET status = 'FLEET_ASSIGNED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`
-		if _, err := r.pool.Exec(ctx, query, *p.AmbulanceRequestID); err != nil {
-			return fmt.Errorf("confirm ambulance request error: %w", err)
-		}
+func (r *Repository) CancelOrExpireTargetPendingTx(ctx context.Context, tx pgx.Tx, p *Payment, nextStatus string) error {
+	var err error
+	switch {
+	case p.BookingID != nil:
+		_, err = tx.Exec(ctx, "UPDATE home_care_bookings SET status = $1::booking_status_enum, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND status = 'PENDING_PAYMENT'", nextStatus, *p.BookingID)
+	case p.ConsultationID != nil:
+		_, err = tx.Exec(ctx, "UPDATE consultations SET status = $1::consultation_status_enum, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND status = 'PENDING_PAYMENT'", nextStatus, *p.ConsultationID)
+	case p.AmbulanceRequestID != nil:
+		_, err = tx.Exec(ctx, "UPDATE ambulance_requests SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'SEARCHING_FLEET'", *p.AmbulanceRequestID)
+	}
+	if err != nil {
+		return fmt.Errorf("cancel/expire pending target error: %w", err)
 	}
 	return nil
 }
 
-func (r *postgresRepository) MarkTargetRequiresRefund(ctx context.Context, p *Payment) error {
-	if p.BookingID != nil {
-		query := `UPDATE home_care_bookings SET status = 'REQUIRES_REFUND', updated_at = CURRENT_TIMESTAMP WHERE id = $1`
-		if _, err := r.pool.Exec(ctx, query, *p.BookingID); err != nil {
-			return fmt.Errorf("mark booking requires refund error: %w", err)
-		}
-	} else if p.ConsultationID != nil {
-		query := `UPDATE consultations SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`
-		if _, err := r.pool.Exec(ctx, query, *p.ConsultationID); err != nil {
-			return fmt.Errorf("mark consultation cancelled error: %w", err)
-		}
-	} else if p.AmbulanceRequestID != nil {
-		query := `UPDATE ambulance_requests SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`
-		if _, err := r.pool.Exec(ctx, query, *p.AmbulanceRequestID); err != nil {
-			return fmt.Errorf("mark ambulance request cancelled error: %w", err)
-		}
+func (r *Repository) AppendChainedLedgerTx(ctx context.Context, tx pgx.Tx, paymentID *uuid.UUID, orderID string, entryType string, amount decimal.Decimal, reasonCode string, desc string) error {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", ledgerLockID); err != nil {
+		return fmt.Errorf("acquire ledger lock error: %w", err)
+	}
+	var prevBalance decimal.Decimal
+	if err := tx.QueryRow(
+		ctx,
+		"SELECT COALESCE((SELECT balance_after FROM financial_ledger_entries ORDER BY created_at DESC, id DESC LIMIT 1), 0)",
+	).Scan(&prevBalance); err != nil {
+		return fmt.Errorf("query latest ledger balance error: %w", err)
+	}
+
+	nextBalance := prevBalance.Add(amount)
+	if entryType == "DEBIT" {
+		nextBalance = prevBalance.Sub(amount)
+	}
+	insertSQL := `
+		INSERT INTO financial_ledger_entries (id, payment_id, order_id, entry_type, amount, balance_after, reason_code, description, created_at)
+		VALUES ($1, $2, $3, $4::ledger_entry_type_enum, $5, $6, $7, $8, CURRENT_TIMESTAMP)
+	`
+	if _, err := tx.Exec(ctx, insertSQL, uuid.New(), paymentID, orderID, entryType, amount, nextBalance, reasonCode, desc); err != nil {
+		return fmt.Errorf("append ledger entry error: %w", err)
 	}
 	return nil
 }
 
-func (r *postgresRepository) GetBookingSlotInfo(ctx context.Context, bookingID uuid.UUID) (uuid.UUID, time.Time, error) {
-	query := `SELECT healthcare_provider_id, lower(booking_period) FROM home_care_bookings WHERE id = $1`
+func (r *Repository) GetBookingSlotPeriodTx(ctx context.Context, tx pgx.Tx, bookingID uuid.UUID) (uuid.UUID, time.Time, time.Time, error) {
+	query := `SELECT healthcare_provider_id, lower(booking_period), upper(booking_period) FROM home_care_bookings WHERE id = $1`
 	var providerID uuid.UUID
-	var startTime time.Time
-	err := r.pool.QueryRow(ctx, query, bookingID).Scan(&providerID, &startTime)
-	if err != nil {
-		return uuid.Nil, time.Time{}, fmt.Errorf("get booking slot info error: %w", err)
+	var start, end time.Time
+	if err := tx.QueryRow(ctx, query, bookingID).Scan(&providerID, &start, &end); err != nil {
+		return uuid.Nil, time.Time{}, time.Time{}, fmt.Errorf("get booking slot period error: %w", err)
 	}
-	return providerID, startTime, nil
+	return providerID, start, end, nil
+}
+
+func (r *Repository) GetPaymentWithOwnerByOrderID(ctx context.Context, orderID string) (*PaymentOwnerInfo, error) {
+	query := `
+		SELECT p.id, p.order_id, p.booking_id, p.consultation_id, p.ambulance_request_id,
+		       p.gross_amount, p.currency, p.payment_type, p.transaction_status::text,
+		       p.payment_token, p.redirect_url, p.settlement_time, p.expiry_time, p.created_at, p.updated_at,
+		       COALESCE(b.patient_id, c.patient_id, a.patient_id),
+		       CASE
+		           WHEN p.booking_id IS NOT NULL THEN 'BOOKING'
+		           WHEN p.consultation_id IS NOT NULL THEN 'CONSULTATION'
+		           ELSE 'AMBULANCE'
+		       END,
+		       COALESCE(b.status::text, c.status::text, a.status::text)
+		FROM payments p
+		LEFT JOIN home_care_bookings b ON b.id = p.booking_id
+		LEFT JOIN consultations c ON c.id = p.consultation_id
+		LEFT JOIN ambulance_requests a ON a.id = p.ambulance_request_id
+		WHERE p.order_id = $1
+	`
+	row := r.pool.QueryRow(ctx, query, orderID)
+	info, err := scanPaymentOwnerInfo(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrPaymentNotFound
+		}
+		return nil, fmt.Errorf("get payment with owner error: %w", err)
+	}
+	return info, nil
+}
+
+func (r *Repository) countPayments(ctx context.Context, f PaymentListFilter) (int, error) {
+	countQuery := `
+		SELECT COUNT(*)
+		FROM payments p
+		LEFT JOIN home_care_bookings b ON b.id = p.booking_id
+		LEFT JOIN consultations c ON c.id = p.consultation_id
+		LEFT JOIN ambulance_requests a ON a.id = p.ambulance_request_id
+		WHERE ($1::uuid IS NULL OR COALESCE(b.patient_id, c.patient_id, a.patient_id) = $1)
+		  AND ($2 = '' OR p.transaction_status::text = $2)
+		  AND ($3 = '' OR CASE
+		      WHEN p.booking_id IS NOT NULL THEN 'BOOKING'
+		      WHEN p.consultation_id IS NOT NULL THEN 'CONSULTATION'
+		      ELSE 'AMBULANCE'
+		  END = $3)
+	`
+	var total int
+	if err := r.pool.QueryRow(ctx, countQuery, f.PatientID, f.Status, f.ServiceType).Scan(&total); err != nil {
+		return 0, fmt.Errorf("count payments error: %w", err)
+	}
+	return total, nil
+}
+
+func (r *Repository) ListPayments(ctx context.Context, f PaymentListFilter) ([]PaymentOwnerInfo, int, error) {
+	total, err := r.countPayments(ctx, f)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	query := `
+		SELECT p.id, p.order_id, p.booking_id, p.consultation_id, p.ambulance_request_id,
+		       p.gross_amount, p.currency, p.payment_type, p.transaction_status::text,
+		       p.payment_token, p.redirect_url, p.settlement_time, p.expiry_time, p.created_at, p.updated_at,
+		       COALESCE(b.patient_id, c.patient_id, a.patient_id),
+		       CASE
+		           WHEN p.booking_id IS NOT NULL THEN 'BOOKING'
+		           WHEN p.consultation_id IS NOT NULL THEN 'CONSULTATION'
+		           ELSE 'AMBULANCE'
+		       END,
+		       COALESCE(b.status::text, c.status::text, a.status::text)
+		FROM payments p
+		LEFT JOIN home_care_bookings b ON b.id = p.booking_id
+		LEFT JOIN consultations c ON c.id = p.consultation_id
+		LEFT JOIN ambulance_requests a ON a.id = p.ambulance_request_id
+		WHERE ($1::uuid IS NULL OR COALESCE(b.patient_id, c.patient_id, a.patient_id) = $1)
+		  AND ($2 = '' OR p.transaction_status::text = $2)
+		  AND ($3 = '' OR CASE
+		      WHEN p.booking_id IS NOT NULL THEN 'BOOKING'
+		      WHEN p.consultation_id IS NOT NULL THEN 'CONSULTATION'
+		      ELSE 'AMBULANCE'
+		  END = $3)
+		ORDER BY p.created_at DESC
+		LIMIT $4 OFFSET $5
+	`
+	rows, err := r.pool.Query(ctx, query, f.PatientID, f.Status, f.ServiceType, f.Limit, (f.Page-1)*f.Limit)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list payments error: %w", err)
+	}
+	defer rows.Close()
+
+	list := make([]PaymentOwnerInfo, 0)
+	for rows.Next() {
+		item, scanErr := scanPaymentOwnerInfo(rows)
+		if scanErr != nil {
+			return nil, 0, scanErr
+		}
+		list = append(list, *item)
+	}
+	return list, total, rows.Err()
+}
+
+func scanPaymentOwnerInfo(row pgx.Row) (*PaymentOwnerInfo, error) {
+	var item PaymentOwnerInfo
+	err := row.Scan(
+		&item.ID, &item.OrderID, &item.BookingID, &item.ConsultationID, &item.AmbulanceRequestID,
+		&item.GrossAmount, &item.Currency, &item.PaymentType, &item.TransactionStatus,
+		&item.PaymentToken, &item.RedirectURL, &item.SettlementTime, &item.ExpiryTime,
+		&item.CreatedAt, &item.UpdatedAt, &item.PatientID, &item.ServiceType, &item.TargetStatus,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
 }

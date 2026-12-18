@@ -87,3 +87,38 @@ func TestABACProviderIDMatching(t *testing.T) {
 		t.Fatalf("expected admin to bypass all checks, got: %v", err)
 	}
 }
+
+func TestABACCancelDispatchAndRolePermissions(t *testing.T) {
+	eval := NewEvaluator()
+	patientID := uuid.New()
+	res := Resource{Type: "booking", OwnerID: patientID, Status: "PENDING_PAYMENT"}
+
+	if err := eval.Authorize(Subject{UserID: patientID, Role: "PATIENT"}, res, ActionCancel); err != nil {
+		t.Fatalf("expected patient cancel own pending booking, got %v", err)
+	}
+	if err := eval.Authorize(Subject{UserID: uuid.New(), Role: "PATIENT"}, res, ActionCancel); err != ErrAccessDenied {
+		t.Fatalf("expected ErrAccessDenied for other patient cancel, got %v", err)
+	}
+	res.Status = "IN_SERVICE"
+	if err := eval.Authorize(Subject{UserID: patientID, Role: "PATIENT"}, res, ActionCancel); err != ErrInvalidStatusMutation {
+		t.Fatalf("expected ErrInvalidStatusMutation when canceling IN_SERVICE, got %v", err)
+	}
+	if err := eval.Authorize(Subject{UserID: uuid.New(), Role: "DISPATCHER"}, res, ActionDispatch); err != nil {
+		t.Fatalf("expected dispatcher to authorize dispatch, got %v", err)
+	}
+	if err := eval.Authorize(Subject{UserID: uuid.New(), Role: "DISPATCHER"}, res, ActionRead); err != nil {
+		t.Fatalf("expected dispatcher to authorize read, got %v", err)
+	}
+	if !RoleHasAnyPermission("ADMIN", PermissionBookingCancel, PermissionProviderApprove) {
+		t.Fatalf("expected RoleHasAnyPermission true for admin")
+	}
+	if RoleHasAnyPermission("PATIENT", PermissionProviderApprove, PermissionLedgerInspect) {
+		t.Fatalf("expected RoleHasAnyPermission false for patient")
+	}
+	if err := eval.Authorize(Subject{UserID: patientID, Role: "PATIENT"}, res, ActionDispatch); err != ErrAccessDenied {
+		t.Fatalf("expected ErrAccessDenied for patient dispatch, got %v", err)
+	}
+	if err := eval.Authorize(Subject{UserID: patientID, Role: "PATIENT"}, res, Action("UNKNOWN")); err != ErrAccessDenied {
+		t.Fatalf("expected ErrAccessDenied for unknown action, got %v", err)
+	}
+}

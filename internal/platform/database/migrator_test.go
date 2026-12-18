@@ -31,6 +31,10 @@ func TestRollbackAndReapplyMigrations(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	ctx := context.Background()
 
+	if err := database.RollbackMigration(ctx, env.PGPool, testutil.MigrationsDir(), 0); err == nil {
+		t.Fatalf("expected error for non-positive rollback steps")
+	}
+
 	if err := database.RollbackMigration(ctx, env.PGPool, testutil.MigrationsDir(), 2); err != nil {
 		t.Fatalf("rollback 2 steps failed: %v", err)
 	}
@@ -63,6 +67,9 @@ func TestRollbackAndReapplyMigrations(t *testing.T) {
 
 	if err := database.RunMigrations(ctx, env.PGPool, testutil.MigrationsDir()); err != nil {
 		t.Fatalf("re-apply RunMigrations failed: %v", err)
+	}
+	if err := database.RunMigrations(ctx, env.PGPool, "non-existent-dir"); err == nil {
+		t.Fatalf("expected error on missing migrations directory")
 	}
 }
 

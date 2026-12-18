@@ -1,4 +1,4 @@
-package payment
+package payment_test
 
 import (
 	"context"
@@ -11,206 +11,314 @@ import (
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
+	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/testutil"
 )
 
-type mockPaymentRepo struct {
-	payments     map[string]*Payment
-	webhooks     map[string]bool
-	ledger       []string
-	confirmed    bool
-	confirmError error
-	refundMarked bool
+func signMidtransTest(orderID, statusCode, grossAmount, serverKey string) string {
+	hash := sha512.Sum512([]byte(orderID + statusCode + grossAmount + serverKey))
+	return hex.EncodeToString(hash[:])
 }
 
-func (m *mockPaymentRepo) CreatePayment(ctx context.Context, p *Payment) error {
-	m.payments[p.OrderID] = p
-	return nil
-}
-
-func (m *mockPaymentRepo) GetPaymentByOrderID(ctx context.Context, orderID string) (*Payment, error) {
-	if p, ok := m.payments[orderID]; ok {
-		return p, nil
+func seedPendingBookingPayment(ctx context.Context, t *testing.T, env *testutil.TestEnv, startHour int, amount decimal.Decimal, status string) (uuid.UUID, string) {
+	t.Helper()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
 	}
-	return nil, ErrPaymentNotFound
-}
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	providerID := uuid.MustParse("31000000-0000-0000-0000-000000000003")
+	loc := time.FixedZone("Asia/Jakarta", 7*3600)
+	nowJ := time.Now().In(loc).Add(24 * time.Hour)
+	st := time.Date(nowJ.Year(), nowJ.Month(), nowJ.Day(), startHour, 0, 0, 0, loc).UTC()
+	en := st.Add(time.Hour)
 
-func (m *mockPaymentRepo) UpdatePaymentStatus(ctx context.Context, orderID string, status string, paymentType string, settlementTime *time.Time) error {
-	if p, ok := m.payments[orderID]; ok {
-		p.TransactionStatus = status
+	bID := uuid.New()
+	bCode := "HC-PAY-" + bID.String()[:8]
+	orderID := "ORDER-" + bCode
+
+	_, err := env.PGPool.Exec(ctx, `
+		INSERT INTO home_care_bookings (
+			id, booking_code, patient_id, healthcare_provider_id, booking_period,
+			service_address, service_latitude, service_longitude, base_price, total_price, status
+		) VALUES ($1, $2, $3, $4, tstzrange($5, $6, '[)'), 'Jakarta', -6.2, 106.8, $7, $7, $8::booking_status_enum)
+	`, bID, bCode, patientID, providerID, st, en, amount, status)
+	if err != nil {
+		t.Fatalf("insert test booking error: %v", err)
 	}
-	return nil
-}
 
-func (m *mockPaymentRepo) IsWebhookProcessed(ctx context.Context, orderID string, status string) (bool, error) {
-	key := orderID + ":" + status
-	return m.webhooks[key], nil
-}
-
-func (m *mockPaymentRepo) RecordWebhookEvent(ctx context.Context, orderID string, status string, payloadHash string, rawPayload []byte) error {
-	key := orderID + ":" + status
-	m.webhooks[key] = true
-	return nil
-}
-
-func (m *mockPaymentRepo) RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount decimal.Decimal, balanceAfter decimal.Decimal, reasonCode string, desc string) error {
-	m.ledger = append(m.ledger, reasonCode)
-	return nil
-}
-
-func (m *mockPaymentRepo) ConfirmTargetEntity(ctx context.Context, p *Payment) error {
-	if m.confirmError != nil {
-		return m.confirmError
+	_, err = env.PGPool.Exec(ctx, `
+		INSERT INTO payments (id, order_id, booking_id, gross_amount, currency, transaction_status, expiry_time)
+		VALUES ($1, $2, $3, $4, 'IDR', 'PENDING', $5)
+	`, uuid.New(), orderID, bID, amount, time.Now().UTC().Add(15*time.Minute))
+	if err != nil {
+		t.Fatalf("insert test payment error: %v", err)
 	}
-	m.confirmed = true
-	return nil
+	return bID, orderID
 }
 
-func (m *mockPaymentRepo) MarkTargetRequiresRefund(ctx context.Context, p *Payment) error {
-	m.refundMarked = true
-	return nil
-}
+func TestWebhookFailClosedWhenServerKeyEmpty(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	_, orderID := seedPendingBookingPayment(ctx, t, env, 9, decimal.NewFromInt(200000), "PENDING_PAYMENT")
 
-func (m *mockPaymentRepo) GetBookingSlotInfo(ctx context.Context, bookingID uuid.UUID) (uuid.UUID, time.Time, error) {
-	return uuid.New(), time.Now(), nil
-}
-
-func TestVerifySignature(t *testing.T) {
-	cfg := &config.Config{MidtransServerKey: "test-server-key"}
-	repo := &mockPaymentRepo{
-		payments: make(map[string]*Payment),
-		webhooks: make(map[string]bool),
-	}
-	svc := NewService(repo, cfg, nil)
-
-	orderID := "ORDER-TEST-001"
-	statusCode := "200"
-	grossAmount := "150000.00"
-
-	hash := sha512.Sum512([]byte(orderID + statusCode + grossAmount + "test-server-key"))
-	validSignature := hex.EncodeToString(hash[:])
-
-	payload := &MidtransWebhookPayload{
+	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: ""}, env.RedisClient)
+	_, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
 		OrderID:           orderID,
-		StatusCode:        statusCode,
-		GrossAmount:       grossAmount,
-		TransactionStatus: "settlement",
-		SignatureKey:      validSignature,
-	}
-
-	result, err := svc.ProcessWebhook(context.Background(), payload)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if result.Action != "MUTATION_APPLIED" || result.Status != "CONFIRMED" {
-		t.Fatalf("unexpected result: %+v", result)
-	}
-
-	dupResult, err := svc.ProcessWebhook(context.Background(), payload)
-	if err != nil {
-		t.Fatalf("unexpected error on duplicate: %v", err)
-	}
-	if dupResult.Action != "NOOP_DUPLICATE_EVENT_IGNORED" {
-		t.Fatalf("expected duplicate event ignored, got %+v", dupResult)
-	}
-}
-
-func TestInvalidSignature(t *testing.T) {
-	cfg := &config.Config{MidtransServerKey: "test-server-key"}
-	repo := &mockPaymentRepo{
-		payments: make(map[string]*Payment),
-		webhooks: make(map[string]bool),
-	}
-	svc := NewService(repo, cfg, nil)
-
-	payload := &MidtransWebhookPayload{
-		OrderID:           "ORDER-01",
 		StatusCode:        "200",
-		GrossAmount:       "10000.00",
+		GrossAmount:       "200000.00",
 		TransactionStatus: "settlement",
-		SignatureKey:      "invalid-hash",
-	}
-
-	_, err := svc.ProcessWebhook(context.Background(), payload)
-	if err != ErrInvalidSignature {
-		t.Fatalf("expected ErrInvalidSignature, got %v", err)
+		SignatureKey:      "anything",
+	})
+	if !errors.Is(err, payment.ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature when server key is empty, got %v", err)
 	}
 }
 
-func TestGrossAmountMismatch(t *testing.T) {
-	cfg := &config.Config{MidtransServerKey: "test-server-key"}
-	pID := uuid.New()
-	repo := &mockPaymentRepo{
-		payments: map[string]*Payment{
-			"ORDER-MISMATCH": {
-				ID:                pID,
-				OrderID:           "ORDER-MISMATCH",
-				GrossAmount:       decimal.NewFromInt(200000),
-				TransactionStatus: "PENDING",
-			},
-		},
-		webhooks: make(map[string]bool),
+func TestWebhookUnknownOrderAndAmountMismatch(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	const serverKey = "midtrans-test-key"
+	_, orderID := seedPendingBookingPayment(ctx, t, env, 10, decimal.NewFromInt(200000), "PENDING_PAYMENT")
+	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+
+	unknownOrder := "ORDER-UNKNOWN-404"
+	_, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID:           unknownOrder,
+		StatusCode:        "200",
+		GrossAmount:       "200000.00",
+		TransactionStatus: "settlement",
+		SignatureKey:      signMidtransTest(unknownOrder, "200", "200000.00", serverKey),
+	})
+	if !errors.Is(err, payment.ErrPaymentNotFound) {
+		t.Fatalf("expected ErrPaymentNotFound for unknown order, got %v", err)
 	}
-	svc := NewService(repo, cfg, nil)
 
-	hash := sha512.Sum512([]byte("ORDER-MISMATCH" + "200" + "150000.00" + "test-server-key"))
-	signature := hex.EncodeToString(hash[:])
-
-	payload := &MidtransWebhookPayload{
-		OrderID:           "ORDER-MISMATCH",
+	_, err = svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID:           orderID,
 		StatusCode:        "200",
 		GrossAmount:       "150000.00",
 		TransactionStatus: "settlement",
-		SignatureKey:      signature,
-	}
-
-	_, err := svc.ProcessWebhook(context.Background(), payload)
-	if err != ErrGrossAmountMismatch {
+		SignatureKey:      signMidtransTest(orderID, "200", "150000.00", serverKey),
+	})
+	if !errors.Is(err, payment.ErrGrossAmountMismatch) {
 		t.Fatalf("expected ErrGrossAmountMismatch, got %v", err)
 	}
 }
 
-func TestSlotConflictTriggersRefundCompensation(t *testing.T) {
-	cfg := &config.Config{MidtransServerKey: "test-server-key"}
-	bID := uuid.New()
-	repo := &mockPaymentRepo{
-		payments: map[string]*Payment{
-			"ORDER-CONFLICT": {
-				ID:                uuid.New(),
-				OrderID:           "ORDER-CONFLICT",
-				BookingID:         &bID,
-				GrossAmount:       decimal.NewFromInt(250000),
-				TransactionStatus: "PENDING",
-			},
-		},
-		webhooks:     make(map[string]bool),
-		confirmError: errors.New("exclusion constraint violation"),
+func TestWebhookSettlementIdempotentAndMultiBucketRelease(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	const serverKey = "midtrans-test-key"
+	bID, orderID := seedPendingBookingPayment(ctx, t, env, 11, decimal.NewFromInt(200000), "PENDING_PAYMENT")
+	providerID := uuid.MustParse("31000000-0000-0000-0000-000000000003")
+
+	var st time.Time
+	_ = env.PGPool.QueryRow(ctx, "SELECT lower(booking_period) FROM home_care_bookings WHERE id = $1", bID).Scan(&st)
+	slotKey := "lock:slot:" + providerID.String() + ":" + decimal.NewFromInt(st.UTC().Unix()).String()
+	_ = env.RedisClient.Set(ctx, slotKey, bID.String(), 15*time.Minute).Err()
+
+	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+	payload := &payment.MidtransWebhookPayload{
+		OrderID:           orderID,
+		StatusCode:        "200",
+		GrossAmount:       "200000.00",
+		PaymentType:       "qris",
+		TransactionStatus: "settlement",
+		SignatureKey:      signMidtransTest(orderID, "200", "200000.00", serverKey),
 	}
-	svc := NewService(repo, cfg, nil)
 
-	hash := sha512.Sum512([]byte("ORDER-CONFLICT" + "200" + "250000.00" + "test-server-key"))
-	signature := hex.EncodeToString(hash[:])
+	res1, err := svc.ProcessWebhook(ctx, payload)
+	if err != nil || res1.Action != "MUTATION_APPLIED" || res1.Status != "CONFIRMED" {
+		t.Fatalf("expected MUTATION_APPLIED, got %+v err=%v", res1, err)
+	}
+	if exists, _ := env.RedisClient.Exists(ctx, slotKey).Result(); exists != 0 {
+		t.Fatalf("expected booking slot Redis lock released on confirmation")
+	}
 
-	payload := &MidtransWebhookPayload{
-		OrderID:           "ORDER-CONFLICT",
+	res2, err := svc.ProcessWebhook(ctx, payload)
+	if err != nil || res2.Action != "NOOP_DUPLICATE_EVENT_IGNORED" {
+		t.Fatalf("expected idempotent NOOP, got %+v err=%v", res2, err)
+	}
+}
+
+func TestWebhookLateExpiredTriggersRequiresRefundCreditLedger(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	const serverKey = "midtrans-test-key"
+	bID, orderID := seedPendingBookingPayment(ctx, t, env, 13, decimal.NewFromInt(250000), "EXPIRED")
+	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+
+	res, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID:           orderID,
 		StatusCode:        "200",
 		GrossAmount:       "250000.00",
+		PaymentType:       "bank_transfer",
 		TransactionStatus: "settlement",
-		SignatureKey:      signature,
+		SignatureKey:      signMidtransTest(orderID, "200", "250000.00", serverKey),
+	})
+	if err != nil || res.Action != "MUTATION_REQUIRES_REFUND" || res.Status != "REQUIRES_REFUND" {
+		t.Fatalf("expected MUTATION_REQUIRES_REFUND, got %+v err=%v", res, err)
 	}
 
-	res, err := svc.ProcessWebhook(context.Background(), payload)
+	var status, reason, entryType string
+	var balance decimal.Decimal
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", bID).Scan(&status)
+	_ = env.PGPool.QueryRow(ctx, "SELECT entry_type::text, reason_code, balance_after FROM financial_ledger_entries WHERE order_id = $1", orderID).Scan(&entryType, &reason, &balance)
+	if status != "REQUIRES_REFUND" || entryType != "CREDIT" || reason != "LATE_SETTLEMENT_OVERLAP_REFUND" || !balance.Equal(decimal.NewFromInt(250000)) {
+		t.Fatalf("unexpected compensation state status=%s entry=%s reason=%s balance=%s", status, entryType, reason, balance)
+	}
+}
+
+func TestCreateSnapAndExpireCancelDenyWebhooks(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	const serverKey = "midtrans-test-key"
+	bID, orderID := seedPendingBookingPayment(ctx, t, env, 15, decimal.NewFromInt(200000), "PENDING_PAYMENT")
+	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+
+	expireRes, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: orderID, StatusCode: "407", GrossAmount: "200000.00", TransactionStatus: "expire",
+		SignatureKey: signMidtransTest(orderID, "407", "200000.00", serverKey),
+	})
+	if err != nil || expireRes.Status != "EXPIRE" {
+		t.Fatalf("expected EXPIRE status, got %+v err=%v", expireRes, err)
+	}
+	var bookingStatus string
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", bID).Scan(&bookingStatus)
+	if bookingStatus != "EXPIRED" {
+		t.Fatalf("expected booking status EXPIRED, got %s", bookingStatus)
+	}
+
+	b2ID, order2 := seedPendingBookingPayment(ctx, t, env, 16, decimal.NewFromInt(200000), "PENDING_PAYMENT")
+	_, _ = env.PGPool.Exec(ctx, "DELETE FROM payments WHERE order_id = $1", order2)
+	devSvc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{AppEnv: "development"}, env.RedisClient)
+	if _, err := devSvc.CreateSnapTransaction(ctx, &payment.CreateSnapTokenRequest{OrderID: ""}); !errors.Is(err, payment.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid snap request, got %v", err)
+	}
+	snapResp, err := devSvc.CreateSnapTransaction(ctx, &payment.CreateSnapTokenRequest{
+		OrderID: order2, BookingID: &b2ID, GrossAmount: decimal.NewFromInt(200000),
+	})
+	if err != nil || snapResp.Token == "" {
+		t.Fatalf("expected dev snap token, got %+v err=%v", snapResp, err)
+	}
+
+	cancelRes, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: order2, StatusCode: "202", GrossAmount: "200000.00", TransactionStatus: "deny",
+		SignatureKey: signMidtransTest(order2, "202", "200000.00", serverKey),
+	})
+	if err != nil || cancelRes.Status != "DENY" {
+		t.Fatalf("expected DENY webhook status, got %+v err=%v", cancelRes, err)
+	}
+}
+
+func TestWebhookConsultationAndAmbulanceTargets(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
+	}
+	const serverKey = "midtrans-test-key"
+	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	docProvID := uuid.MustParse("21000000-0000-0000-0000-000000000002")
+	cID, cOrder := uuid.New(), "ORDER-TC-01"
+	_, err := env.PGPool.Exec(ctx, "INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, price, status) VALUES ($1, 'TC-01', $2, $3, 150000, 'PENDING_PAYMENT')", cID, patientID, docProvID)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("insert consultation error: %v", err)
 	}
-	if res.Action != "MUTATION_REQUIRES_REFUND" || res.Status != "REQUIRES_REFUND" {
-		t.Fatalf("expected MUTATION_REQUIRES_REFUND, got %+v", res)
+	_, err = env.PGPool.Exec(ctx, "INSERT INTO payments (id, order_id, consultation_id, gross_amount, currency, transaction_status, expiry_time) VALUES ($1, $2, $3, 150000, 'IDR', 'PENDING', NOW() + interval '15m')", uuid.New(), cOrder, cID)
+	if err != nil {
+		t.Fatalf("insert consultation payment error: %v", err)
 	}
-	if !repo.refundMarked {
-		t.Fatalf("expected refundMarked to be true")
+
+	res, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: cOrder, StatusCode: "200", GrossAmount: "150000.00", TransactionStatus: "capture",
+		SignatureKey: signMidtransTest(cOrder, "200", "150000.00", serverKey),
+	})
+	if err != nil || res.Action != "MUTATION_APPLIED" {
+		t.Fatalf("expected consultation confirmed, got %+v err=%v", res, err)
 	}
-	if len(repo.ledger) == 0 || repo.ledger[0] != "REFUND_PENDING" {
-		t.Fatalf("expected REFUND_PENDING in ledger, got %v", repo.ledger)
+
+	aID, aOrder := uuid.New(), "ORDER-AMB-01"
+	_, err = env.PGPool.Exec(ctx, "INSERT INTO ambulance_requests (id, request_code, patient_id, pickup_address, pickup_latitude, pickup_longitude, status, total_fare) VALUES ($1, 'AMB-01', $2, 'Jakarta', -6.2, 106.8, 'SEARCHING_FLEET', 250000)", aID, patientID)
+	if err != nil {
+		t.Fatalf("insert ambulance request error: %v", err)
 	}
+	_, _ = env.PGPool.Exec(ctx, "INSERT INTO payments (id, order_id, ambulance_request_id, gross_amount, currency, transaction_status, expiry_time) VALUES ($1, $2, $3, 250000, 'IDR', 'PENDING', NOW() + interval '15m')", uuid.New(), aOrder, aID)
+	resAmb, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: aOrder, StatusCode: "200", GrossAmount: "250000.00", TransactionStatus: "cancel",
+		SignatureKey: signMidtransTest(aOrder, "200", "250000.00", serverKey),
+	})
+	if err != nil || resAmb.Status != "CANCEL" {
+		t.Fatalf("expected CANCEL ambulance webhook, got %+v err=%v", resAmb, err)
+	}
+}
+
+func TestGatewayProductionErrorAndRemainingStatuses(t *testing.T) {
+	gw := payment.NewMidtransSnapGateway(&config.Config{AppEnv: "production", MidtransServerKey: ""})
+	if _, err := gw.CreateTransaction(context.Background(), &payment.CreateSnapTokenRequest{OrderID: "ORDER-1"}); !errors.Is(err, payment.ErrGatewayNotConfigured) {
+		t.Fatalf("expected ErrGatewayNotConfigured in production with empty key, got %v", err)
+	}
+
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	const serverKey = "midtrans-test-key"
+	_, orderID := seedPendingBookingPayment(ctx, t, env, 12, decimal.NewFromInt(200000), "PENDING_PAYMENT")
+	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+
+	for _, status := range []string{"pending", "refund", "chargeback", "unknown_status"} {
+		res, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+			OrderID: orderID, StatusCode: "200", GrossAmount: "200000.00", TransactionStatus: status,
+			SignatureKey: signMidtransTest(orderID, "200", "200000.00", serverKey),
+		})
+		if err != nil || res.Action != "STATUS_UPDATED" {
+			t.Fatalf("expected STATUS_UPDATED for %s, got %+v err=%v", status, res, err)
+		}
+	}
+}
+
+func TestConsultationLateRefundAndAmbulanceSuccess(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
+	}
+	const serverKey = "midtrans-test-key"
+	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+
+	cID, cOrder := uuid.New(), "ORDER-TC-LATE"
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	docProvID := uuid.MustParse("21000000-0000-0000-0000-000000000002")
+	_, _ = env.PGPool.Exec(ctx, "INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, price, status) VALUES ($1, 'TC-LATE', $2, $3, 150000, 'EXPIRED')", cID, patientID, docProvID)
+	_, _ = env.PGPool.Exec(ctx, "INSERT INTO payments (id, order_id, consultation_id, gross_amount, currency, transaction_status, expiry_time) VALUES ($1, $2, $3, 150000, 'IDR', 'PENDING', NOW() + interval '15m')", uuid.New(), cOrder, cID)
+	lateRes, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: cOrder, StatusCode: "200", GrossAmount: "150000.00", TransactionStatus: "settlement",
+		SignatureKey: signMidtransTest(cOrder, "200", "150000.00", serverKey),
+	})
+	if err != nil || lateRes.Status != "REQUIRES_REFUND" {
+		t.Fatalf("expected REQUIRES_REFUND for expired consultation settlement, got %+v err=%v", lateRes, err)
+	}
+
+	aID, aOrder := uuid.New(), "ORDER-AMB-OK"
+	_, _ = env.PGPool.Exec(ctx, "INSERT INTO ambulance_requests (id, request_code, patient_id, pickup_address, pickup_latitude, pickup_longitude, status, total_fare) VALUES ($1, 'AMB-OK', $2, 'Jakarta', -6.2, 106.8, 'SEARCHING_FLEET', 250000)", aID, patientID)
+	_, _ = env.PGPool.Exec(ctx, "INSERT INTO payments (id, order_id, ambulance_request_id, gross_amount, currency, transaction_status, expiry_time) VALUES ($1, $2, $3, 250000, 'IDR', 'PENDING', NOW() + interval '15m')", uuid.New(), aOrder, aID)
+	if res, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: aOrder, StatusCode: "200", GrossAmount: "250000.00", TransactionStatus: "settlement",
+		SignatureKey: signMidtransTest(aOrder, "200", "250000.00", serverKey),
+	}); err != nil || res.Action != "MUTATION_APPLIED" {
+		t.Fatalf("expected ambulance confirmation, got %+v err=%v", res, err)
+	}
+
+	repo := payment.NewRepository(env.PGPool)
+	tx, err := repo.BeginTx(ctx)
+	if err != nil {
+		t.Fatalf("begin tx error: %v", err)
+	}
+	if err := repo.AppendChainedLedgerTx(ctx, tx, nil, "ORD-DEB", "DEBIT", decimal.NewFromInt(50000), "MANUAL_REFUND", "Debit check"); err != nil {
+		t.Fatalf("append debit ledger error: %v", err)
+	}
+	_ = tx.Commit(ctx)
 }

@@ -161,3 +161,22 @@ func TestRequireRole(t *testing.T) {
 		t.Fatalf("expected code %d, got %d", http.StatusOK, rec.Code)
 	}
 }
+
+func TestRequireRoleForbiddenAndRequestMiddlewares(t *testing.T) {
+	jwtSecret := "test-secret"
+	tokenStr := signTestJWT(t, jwtSecret, &UserClaims{
+		UserID: "p-1", Role: "PATIENT",
+		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))},
+	})
+	handler := RequestID(Logger(Authenticate(jwtSecret)(RequireRole("ADMIN")(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))))
+
+	req := httptest.NewRequest(http.MethodGet, "/admin-only", nil)
+	req.Header.Set("Authorization", "Bearer "+tokenStr)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || rec.Header().Get("X-Request-ID") == "" {
+		t.Fatalf("expected 403 and generated X-Request-ID, got code=%d reqID=%q", rec.Code, rec.Header().Get("X-Request-ID"))
+	}
+}
