@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"os/signal"
@@ -132,30 +133,58 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   cfg.AllowedOrigins,
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "X-Request-ID"},
-		ExposedHeaders:   []string{"Link", "Set-Cookie", "X-Request-ID"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "X-Request-ID", "Idempotency-Key", "traceparent"},
+		ExposedHeaders:   []string{"Link", "Set-Cookie", "X-Request-ID", "Retry-After"},
 		AllowCredentials: true,
 		MaxAge:           300,
 	}))
 
 	r.Get("/api/v1/health", newHealthHandler(
-		func(ctx context.Context) error { return pgPool.Ping(ctx) },
-		func(ctx context.Context) error { return redisClient.Ping(ctx).Err() },
+		func(ctx context.Context) error {
+			if pgPool == nil {
+				return errors.New("postgres pool is nil")
+			}
+			return pgPool.Ping(ctx)
+		},
+		func(ctx context.Context) error {
+			if redisClient == nil {
+				return errors.New("redis client is nil")
+			}
+			return redisClient.Ping(ctx).Err()
+		},
 	))
-	registerSwaggerRoutes(r)
+	registerSwaggerRoutes(r, cfg.SwaggerEnabled)
+
+	if h == nil {
+		return r
+	}
 
 	authMiddleware := middleware.Authenticate(cfg.JWTSecret, h.authChecker)
-	h.auth.RegisterRoutes(r, authMiddleware)
-	h.booking.RegisterRoutes(r, authMiddleware)
-	h.consultation.RegisterRoutes(r, authMiddleware)
-	h.ambulance.RegisterRoutes(r, authMiddleware)
-	h.payment.RegisterRoutes(r, authMiddleware)
-	h.storage.RegisterRoutes(r, authMiddleware)
+	if h.auth != nil {
+		h.auth.RegisterRoutes(r, authMiddleware)
+	}
+	if h.booking != nil {
+		h.booking.RegisterRoutes(r, authMiddleware)
+	}
+	if h.consultation != nil {
+		h.consultation.RegisterRoutes(r, authMiddleware)
+	}
+	if h.ambulance != nil {
+		h.ambulance.RegisterRoutes(r, authMiddleware)
+	}
+	if h.payment != nil {
+		h.payment.RegisterRoutes(r, authMiddleware)
+	}
+	if h.storage != nil {
+		h.storage.RegisterRoutes(r, authMiddleware)
+	}
 
-	r.Route("/api/v1/admin/audit-logs", func(sub chi.Router) {
-		sub.Use(authMiddleware, middleware.RequireRole("ADMIN"))
-		sub.Get("/", auditLogsHandler(h.audit))
-	})
+	if h.audit != nil {
+		r.Route("/api/v1/admin/audit-logs", func(sub chi.Router) {
+			sub.Use(authMiddleware, middleware.RequireRole("ADMIN"))
+			sub.Get("/", auditLogsHandler(h.audit))
+		})
+	}
 	return r
 }
 
@@ -182,14 +211,36 @@ func newHealthHandler(pgCheck func(context.Context) error, redisCheck func(conte
 	}
 }
 
-func registerSwaggerRoutes(r *chi.Mux) {
-	r.Get("/swagger/doc.json", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "docs/swagger/swagger.json")
+func registerSwaggerRoutes(r *chi.Mux, enabled bool) {
+	if !enabled {
+		return
+	}
+	r.Get("/swagger/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+		specPath := resolveOpenAPIPath()
+		if specPath == "" {
+			response.Error(w, http.StatusNotFound, "OPENAPI_SPEC_NOT_FOUND", "OpenAPI specification file not found", nil)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		http.ServeFile(w, r, specPath)
 	})
 	r.Get("/swagger", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/swagger/index.html", http.StatusMovedPermanently)
 	})
-	r.Get("/swagger/*", httpSwagger.Handler(httpSwagger.URL("/swagger/doc.json")))
+	r.Get("/swagger/*", httpSwagger.Handler(httpSwagger.URL("/swagger/openapi.yaml")))
+}
+
+func resolveOpenAPIPath() string {
+	candidates := []string{
+		"docs/openapi/openapi.yaml",
+		"../../docs/openapi/openapi.yaml",
+	}
+	for _, path := range candidates {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	return ""
 }
 
 func auditLogsHandler(auditService *audit.AuditService) http.HandlerFunc {

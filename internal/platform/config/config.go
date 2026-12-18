@@ -9,6 +9,7 @@ import (
 type Config struct {
 	AppEnv                  string
 	HTTPPort                string
+	SwaggerEnabled          bool
 	DatabaseURL             string
 	RedisURL                string
 	JWTSecret               string
@@ -19,6 +20,9 @@ type Config struct {
 	MidtransClientKey       string
 	MidtransIsProduction    bool
 	AllowedOrigins          []string
+	TURNURLs                []string
+	TURNSecret              string
+	TURNTTLSeconds          int
 	FirebaseCredentialsFile string
 	SMTPHost                string
 	SMTPPort                int
@@ -42,14 +46,16 @@ func Load() *Config {
 func loadCoreAndNetwork(cfg *Config) {
 	cfg.AppEnv = envOrDefault("APP_ENV", "development")
 	cfg.HTTPPort = envOrDefault("HTTP_PORT", "8080")
+	cfg.SwaggerEnabled = envBoolOrDefault("SWAGGER_ENABLED", cfg.AppEnv != "production")
 	cfg.DatabaseURL = envOrDefault("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/bridgecare_db?sslmode=disable")
 	cfg.RedisURL = envOrDefault("REDIS_URL", "redis://localhost:6379/0")
 	cfg.UploadsDir = envOrDefault("UPLOADS_DIR", "./uploads")
 
 	originsStr := os.Getenv("CORS_ALLOWED_ORIGINS")
 	if originsStr != "" {
-		cfg.AllowedOrigins = strings.Split(originsStr, ",")
-	} else {
+		cfg.AllowedOrigins = splitCommaTrimmed(originsStr)
+	}
+	if len(cfg.AllowedOrigins) == 0 {
 		cfg.AllowedOrigins = []string{"http://localhost:5173", "http://localhost"}
 	}
 }
@@ -65,6 +71,12 @@ func loadExternalConfig(cfg *Config) {
 	cfg.MidtransServerKey = os.Getenv("MIDTRANS_SERVER_KEY")
 	cfg.MidtransClientKey = os.Getenv("MIDTRANS_CLIENT_KEY")
 	cfg.MidtransIsProduction = os.Getenv("MIDTRANS_IS_PRODUCTION") == "true"
+	cfg.TURNURLs = splitCommaTrimmed(os.Getenv("TURN_URLS"))
+	cfg.TURNSecret = strings.TrimSpace(os.Getenv("TURN_SECRET"))
+	cfg.TURNTTLSeconds = envIntOrDefault("TURN_TTL_SECONDS", 3600)
+	if cfg.TURNTTLSeconds <= 0 {
+		cfg.TURNTTLSeconds = 3600
+	}
 	cfg.FirebaseCredentialsFile = os.Getenv("FIREBASE_CREDENTIALS_FILE")
 	cfg.SMTPHost = os.Getenv("SMTP_HOST")
 	cfg.SMTPPort = envIntOrDefault("SMTP_PORT", 587)
@@ -72,6 +84,33 @@ func loadExternalConfig(cfg *Config) {
 	cfg.SMTPPassword = os.Getenv("SMTP_PASSWORD")
 	cfg.SMTPFromEmail = os.Getenv("SMTP_FROM_EMAIL")
 	cfg.SMTPFromName = envOrDefault("SMTP_FROM_NAME", "Bridge Care Platform")
+}
+
+func splitCommaTrimmed(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func envBoolOrDefault(key string, fallback bool) bool {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(val)
+	if err != nil {
+		return fallback
+	}
+	return parsed
 }
 
 func envOrDefault(key, fallback string) string {

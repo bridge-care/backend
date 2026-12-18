@@ -90,3 +90,43 @@ func TestApplyDotEnvBytes(t *testing.T) {
 		t.Fatalf("expected quoted value, got %s", got)
 	}
 }
+
+func TestSwaggerEnabledAndTURNConfig(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("SWAGGER_ENABLED", "")
+	t.Setenv("CORS_ALLOWED_ORIGINS", " http://127.0.0.1:5173 , https://app.bridgecare.id ")
+	t.Setenv("TURN_URLS", " turn:turn1.bridgecare.local:3478?transport=udp , turns:turn2.bridgecare.local:5349 ")
+	t.Setenv("TURN_SECRET", " my-turn-secret ")
+	t.Setenv("TURN_TTL_SECONDS", "1800")
+
+	cfg := Load()
+	if cfg.SwaggerEnabled {
+		t.Fatalf("expected SwaggerEnabled false by default in production")
+	}
+	if len(cfg.AllowedOrigins) != 2 || cfg.AllowedOrigins[0] != "http://127.0.0.1:5173" || cfg.AllowedOrigins[1] != "https://app.bridgecare.id" {
+		t.Fatalf("unexpected trimmed AllowedOrigins: %v", cfg.AllowedOrigins)
+	}
+	if len(cfg.TURNURLs) != 2 || cfg.TURNURLs[0] != "turn:turn1.bridgecare.local:3478?transport=udp" {
+		t.Fatalf("unexpected TURNURLs: %v", cfg.TURNURLs)
+	}
+	if cfg.TURNSecret != "my-turn-secret" || cfg.TURNTTLSeconds != 1800 {
+		t.Fatalf("unexpected TURN config secret=%s ttl=%d", cfg.TURNSecret, cfg.TURNTTLSeconds)
+	}
+
+	t.Setenv("SWAGGER_ENABLED", "true")
+	cfgOverride := Load()
+	if !cfgOverride.SwaggerEnabled {
+		t.Fatalf("expected SWAGGER_ENABLED=true override in production")
+	}
+
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("SWAGGER_ENABLED", "false")
+	t.Setenv("TURN_TTL_SECONDS", "-5")
+	cfgDevDisabled := Load()
+	if cfgDevDisabled.SwaggerEnabled {
+		t.Fatalf("expected SWAGGER_ENABLED=false override in development")
+	}
+	if cfgDevDisabled.TURNTTLSeconds != 3600 {
+		t.Fatalf("expected fallback TURNTTLSeconds 3600, got %d", cfgDevDisabled.TURNTTLSeconds)
+	}
+}

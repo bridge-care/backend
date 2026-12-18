@@ -1,0 +1,2813 @@
+openapi: 3.1.0
+info:
+  title: Bridge Care Platform API
+  version: 1.1.0
+  description: Kontrak API REST dan WebSocket Bridge Care untuk layanan home care, telekonsultasi, dispatch ambulans, pembayaran Midtrans, serta konsol admin.
+  contact:
+    name: Bridge Care Engineering
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: http://127.0.0.1:28480
+    description: Server pengembangan lokal
+tags:
+  - name: System
+    description: Pemeriksaan kesehatan dan unggahan dokumen
+  - name: Auth
+    description: Pendaftaran akun, autentikasi JWT, rotasi sesi, dan profil
+  - name: Booking
+    description: Katalog layanan medis, daftar nakes, slot waktu, dan reservasi home care
+  - name: Payment
+    description: Penerbitan token Snap, riwayat tagihan, dan webhook Midtrans
+  - name: Consultation
+    description: Jadwal praktik dokter, sesi telekonsultasi, tiket WebSocket, dan ringkasan medis
+  - name: Ambulance
+    description: Dispatch ambulans darurat, telemetri GPS, tiket WebSocket, dan radar armada
+  - name: Admin
+    description: Verifikasi kredensial nakes, manajemen master data, ledger, refund, dan audit log
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Kunci idempotensi opsional dari klien untuk mencegah pemrosesan ganda saat percobaan ulang.
+      schema:
+        type: string
+        maxLength: 128
+    TraceparentHeader:
+      name: traceparent
+      in: header
+      required: false
+      description: Header pelacakan terdistribusi W3C Trace Context.
+      schema:
+        type: string
+    PageQuery:
+      name: page
+      in: query
+      required: false
+      description: Nomor halaman mulai dari 1.
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    LimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: Jumlah item per halaman.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    CursorQuery:
+      name: cursor
+      in: query
+      required: false
+      description: Token kursor opak dari halaman sebelumnya.
+      schema:
+        type: string
+  headers:
+    RetryAfter:
+      description: Lama waktu tunggu dalam detik sebelum klien melakukan permintaan ulang.
+      schema:
+        type: integer
+  responses:
+    UnauthorizedError:
+      description: Autentikasi gagal atau token dicabut.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    ForbiddenError:
+      description: Peran atau kepemilikan sumber daya tidak diizinkan.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    NotFoundError:
+      description: Entitas tidak ditemukan.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    ConflictError:
+      description: Benturan status atau penguncian konkurensi.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    ValidationError:
+      description: Muatan masukan gagal validasi aturan bisnis atau skema.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    RateLimitError:
+      description: Batas kuota permintaan terlampaui.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+  schemas:
+    Meta:
+      type: object
+      required: [timestamp, request_id]
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        request_id:
+          type: string
+    PaginationMeta:
+      type: object
+      required: [page, limit, total_records, total_pages, timestamp, request_id]
+      properties:
+        page:
+          type: integer
+        limit:
+          type: integer
+        total_records:
+          type: integer
+        total_pages:
+          type: integer
+        timestamp:
+          type: string
+          format: date-time
+        request_id:
+          type: string
+    CursorMeta:
+      type: object
+      required: [limit, next_cursor, has_more, timestamp, request_id]
+      properties:
+        limit:
+          type: integer
+        next_cursor:
+          type: string
+        has_more:
+          type: boolean
+        timestamp:
+          type: string
+          format: date-time
+        request_id:
+          type: string
+    ErrorIssue:
+      type: object
+      required: [field, issue]
+      properties:
+        field:
+          type: string
+        issue:
+          type: string
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          oneOf:
+            - type: array
+              items:
+                $ref: '#/components/schemas/ErrorIssue'
+            - type: object
+            - type: 'null'
+    ErrorEnvelope:
+      type: object
+      required: [success, error, meta]
+      properties:
+        success:
+          type: boolean
+          const: false
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
+        meta:
+          $ref: '#/components/schemas/Meta'
+    SuccessEnvelope:
+      type: object
+      required: [success, message, data, meta]
+      properties:
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          type: ['object', 'array', 'null']
+        meta:
+          $ref: '#/components/schemas/Meta'
+    PaginatedEnvelope:
+      type: object
+      required: [success, message, data, meta]
+      properties:
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          type: array
+          items: {}
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+    CursorEnvelope:
+      type: object
+      required: [success, message, data, meta]
+      properties:
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          type: array
+          items: {}
+        meta:
+          $ref: '#/components/schemas/CursorMeta'
+    HealthData:
+      type: object
+      required: [postgres, redis, version]
+      properties:
+        postgres:
+          type: string
+          enum: [up, down]
+        redis:
+          type: string
+          enum: [up, down]
+        version:
+          type: string
+    UploadedFile:
+      type: object
+      required: [id, filename, mime_type, size_bytes, url]
+      properties:
+        id:
+          type: string
+          format: uuid
+        filename:
+          type: string
+        mime_type:
+          type: string
+        size_bytes:
+          type: integer
+        url:
+          type: string
+    RegisterPatientRequest:
+      type: object
+      required: [email, password, full_name, phone_number]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+        full_name:
+          type: string
+        phone_number:
+          type: string
+        date_of_birth:
+          type: ['string', 'null']
+          format: date
+        gender:
+          type: ['string', 'null']
+          enum: [MALE, FEMALE, null]
+        address_line:
+          type: ['string', 'null']
+        emergency_contact_name:
+          type: ['string', 'null']
+        emergency_contact_phone:
+          type: ['string', 'null']
+        medical_notes:
+          type: ['string', 'null']
+        blood_type:
+          type: ['string', 'null']
+        allergies:
+          type: ['string', 'null']
+        chronic_conditions:
+          type: ['string', 'null']
+    RegisterProviderRequest:
+      type: object
+      required: [email, password, full_name, phone_number, role, str_number, sip_number, specialization, hourly_rate]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+        full_name:
+          type: string
+        phone_number:
+          type: string
+        role:
+          type: string
+          enum: [DOCTOR, NURSE, PHYSIOTHERAPIST]
+        str_number:
+          type: string
+        sip_number:
+          type: string
+        specialization:
+          type: string
+        hourly_rate:
+          type: number
+        str_document_url:
+          type: ['string', 'null']
+        sip_document_url:
+          type: ['string', 'null']
+        bio:
+          type: ['string', 'null']
+        gender:
+          type: ['string', 'null']
+          enum: [MALE, FEMALE, null]
+        date_of_birth:
+          type: ['string', 'null']
+          format: date
+    RegisterResponse:
+      type: object
+      required: [user_id, email, full_name, role, created_at]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        provider_id:
+          type: ['string', 'null']
+          format: uuid
+        email:
+          type: string
+        full_name:
+          type: string
+        role:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+    UserSummary:
+      type: object
+      required: [id, email, full_name, role, is_verified]
+      properties:
+        id:
+          type: string
+          format: uuid
+        provider_id:
+          type: ['string', 'null']
+          format: uuid
+        email:
+          type: string
+        full_name:
+          type: string
+        role:
+          type: string
+        is_verified:
+          type: boolean
+    LoginResponse:
+      type: object
+      required: [access_token, token_type, expires_in, user]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+        expires_in:
+          type: integer
+        user:
+          $ref: '#/components/schemas/UserSummary'
+    RefreshResponse:
+      type: object
+      required: [access_token, token_type, expires_in]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+        expires_in:
+          type: integer
+    PatientProfile:
+      type: object
+      properties:
+        date_of_birth:
+          type: ['string', 'null']
+        gender:
+          type: ['string', 'null']
+        address_line:
+          type: ['string', 'null']
+        emergency_contact_name:
+          type: ['string', 'null']
+        emergency_contact_phone:
+          type: ['string', 'null']
+        medical_notes:
+          type: ['string', 'null']
+        blood_type:
+          type: ['string', 'null']
+        allergies:
+          type: ['string', 'null']
+        chronic_conditions:
+          type: ['string', 'null']
+    ProviderProfile:
+      type: object
+      required: [id, str_number, specialization, hourly_rate, rating, total_reviews, is_verified, verification_status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        str_number:
+          type: string
+        sip_number:
+          type: ['string', 'null']
+        str_document_url:
+          type: ['string', 'null']
+        sip_document_url:
+          type: ['string', 'null']
+        specialization:
+          type: string
+        hourly_rate:
+          type: number
+        bio:
+          type: ['string', 'null']
+        rating:
+          type: number
+        total_reviews:
+          type: integer
+        is_verified:
+          type: boolean
+        verification_status:
+          type: string
+          enum: [PENDING, VERIFIED, REJECTED]
+    MeResponse:
+      type: object
+      required: [id, email, full_name, phone_number, role, is_active, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+        full_name:
+          type: string
+        phone_number:
+          type: string
+        role:
+          type: string
+        is_active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        profile:
+          $ref: '#/components/schemas/PatientProfile'
+        provider:
+          $ref: '#/components/schemas/ProviderProfile'
+    UpdateProfileRequest:
+      type: object
+      properties:
+        full_name:
+          type: ['string', 'null']
+        phone_number:
+          type: ['string', 'null']
+        date_of_birth:
+          type: ['string', 'null']
+        gender:
+          type: ['string', 'null']
+        address_line:
+          type: ['string', 'null']
+        emergency_contact_name:
+          type: ['string', 'null']
+        emergency_contact_phone:
+          type: ['string', 'null']
+        medical_notes:
+          type: ['string', 'null']
+        blood_type:
+          type: ['string', 'null']
+        allergies:
+          type: ['string', 'null']
+        chronic_conditions:
+          type: ['string', 'null']
+        specialization:
+          type: ['string', 'null']
+        hourly_rate:
+          type: ['number', 'null']
+        bio:
+          type: ['string', 'null']
+        str_document_url:
+          type: ['string', 'null']
+        sip_document_url:
+          type: ['string', 'null']
+    ServiceCatalog:
+      type: object
+      required: [id, service_name, category, base_rate, is_active, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        service_name:
+          type: string
+        category:
+          type: string
+        description:
+          type: string
+        base_rate:
+          type: number
+        is_active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    ProviderSummary:
+      type: object
+      required: [provider_id, role, full_name, specialization, str_number, hourly_rate, rating, total_reviews, is_verified]
+      properties:
+        provider_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+        full_name:
+          type: string
+        specialization:
+          type: string
+        str_number:
+          type: string
+        hourly_rate:
+          type: number
+        bio:
+          type: ['string', 'null']
+        rating:
+          type: number
+        total_reviews:
+          type: integer
+        is_verified:
+          type: boolean
+    SlotWindow:
+      type: object
+      required: [start_time, end_time, is_available]
+      properties:
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        is_available:
+          type: boolean
+    ProviderSlotsResponse:
+      type: object
+      required: [provider_id, date, slots]
+      properties:
+        provider_id:
+          type: string
+          format: uuid
+        date:
+          type: string
+          format: date
+        slots:
+          type: array
+          items:
+            $ref: '#/components/schemas/SlotWindow'
+    PaymentDetails:
+      type: object
+      required: [order_id, snap_token, redirect_url]
+      properties:
+        order_id:
+          type: string
+        snap_token:
+          type: string
+        redirect_url:
+          type: string
+    CreateBookingRequest:
+      type: object
+      required: [healthcare_provider_id, start_time, end_time, service_address, service_latitude, service_longitude]
+      properties:
+        healthcare_provider_id:
+          type: string
+          format: uuid
+        service_id:
+          type: ['string', 'null']
+          format: uuid
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        service_address:
+          type: string
+        service_latitude:
+          type: number
+        service_longitude:
+          type: number
+    CreateBookingResponse:
+      type: object
+      required: [booking_id, booking_code, status, total_price, lock_expires_at, payment_details]
+      properties:
+        booking_id:
+          type: string
+          format: uuid
+        booking_code:
+          type: string
+        status:
+          type: string
+        total_price:
+          type: number
+        lock_expires_at:
+          type: string
+          format: date-time
+        payment_details:
+          $ref: '#/components/schemas/PaymentDetails'
+    ActionSummary:
+      type: object
+      required: [id, booking_id, healthcare_provider_id, blood_pressure, heart_rate_bpm, temperature_celsius, clinical_notes, recorded_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        booking_id:
+          type: string
+          format: uuid
+        healthcare_provider_id:
+          type: string
+          format: uuid
+        blood_pressure:
+          type: string
+        heart_rate_bpm:
+          type: integer
+        temperature_celsius:
+          type: number
+        oxygen_saturation:
+          type: ['integer', 'null']
+        clinical_notes:
+          type: string
+        recommendations:
+          type: ['string', 'null']
+        recorded_at:
+          type: string
+          format: date-time
+    HomeCareBooking:
+      type: object
+      required: [id, booking_code, patient_id, healthcare_provider_id, start_time, end_time, service_address, base_price, total_price, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        booking_code:
+          type: string
+        patient_id:
+          type: string
+          format: uuid
+        healthcare_provider_id:
+          type: string
+          format: uuid
+        service_id:
+          type: ['string', 'null']
+          format: uuid
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        service_address:
+          type: string
+        service_latitude:
+          type: number
+        service_longitude:
+          type: number
+        base_price:
+          type: number
+        total_price:
+          type: number
+        status:
+          type: string
+        action_summary:
+          $ref: '#/components/schemas/ActionSummary'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    UpdateStatusRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+    CreateBookingSummaryRequest:
+      type: object
+      required: [blood_pressure, heart_rate_bpm, temperature_celsius, clinical_notes]
+      properties:
+        blood_pressure:
+          type: string
+        heart_rate_bpm:
+          type: integer
+        temperature_celsius:
+          type: number
+        oxygen_saturation:
+          type: ['integer', 'null']
+        clinical_notes:
+          type: string
+        recommendations:
+          type: ['string', 'null']
+    MidtransWebhookPayload:
+      type: object
+      required: [order_id, gross_amount, transaction_status, status_code, signature_key]
+      properties:
+        order_id:
+          type: string
+        transaction_id:
+          type: string
+        gross_amount:
+          type: string
+        currency:
+          type: string
+        payment_type:
+          type: string
+        transaction_time:
+          type: string
+        transaction_status:
+          type: string
+        status_code:
+          type: string
+        signature_key:
+          type: string
+    CreateSnapTokenRequest:
+      type: object
+      required: [order_id, gross_amount]
+      properties:
+        order_id:
+          type: string
+        booking_id:
+          type: ['string', 'null']
+          format: uuid
+        consultation_id:
+          type: ['string', 'null']
+          format: uuid
+        ambulance_request_id:
+          type: ['string', 'null']
+          format: uuid
+        gross_amount:
+          type: number
+        customer:
+          type: object
+          properties:
+            full_name:
+              type: string
+            email:
+              type: string
+            phone:
+              type: string
+    PaymentOwnerInfo:
+      type: object
+      required: [id, order_id, gross_amount, currency, transaction_status, expiry_time, patient_id, service_type, target_status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+        booking_id:
+          type: ['string', 'null']
+          format: uuid
+        consultation_id:
+          type: ['string', 'null']
+          format: uuid
+        ambulance_request_id:
+          type: ['string', 'null']
+          format: uuid
+        gross_amount:
+          type: number
+        currency:
+          type: string
+        payment_type:
+          type: ['string', 'null']
+        transaction_status:
+          type: string
+        payment_token:
+          type: ['string', 'null']
+        redirect_url:
+          type: ['string', 'null']
+        settlement_time:
+          type: ['string', 'null']
+          format: date-time
+        expiry_time:
+          type: string
+          format: date-time
+        patient_id:
+          type: string
+          format: uuid
+        service_type:
+          type: string
+          enum: [BOOKING, CONSULTATION, AMBULANCE]
+        target_status:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    DoctorSchedule:
+      type: object
+      required: [id, doctor_id, day_of_week, start_time, end_time, max_quota, is_active, booked_count, remaining_quota]
+      properties:
+        id:
+          type: string
+          format: uuid
+        doctor_id:
+          type: string
+          format: uuid
+        day_of_week:
+          type: integer
+          minimum: 0
+          maximum: 6
+        start_time:
+          type: string
+        end_time:
+          type: string
+        max_quota:
+          type: integer
+          minimum: 1
+        is_active:
+          type: boolean
+        booked_count:
+          type: integer
+        remaining_quota:
+          type: integer
+    UpsertScheduleItem:
+      type: object
+      required: [day_of_week, start_time, end_time, max_quota, is_active]
+      properties:
+        day_of_week:
+          type: integer
+          minimum: 0
+          maximum: 6
+        start_time:
+          type: string
+        end_time:
+          type: string
+        max_quota:
+          type: integer
+          minimum: 1
+        is_active:
+          type: boolean
+    UpsertDoctorSchedulesRequest:
+      type: object
+      required: [schedules]
+      properties:
+        schedules:
+          type: array
+          items:
+            $ref: '#/components/schemas/UpsertScheduleItem'
+    CreateConsultationRequest:
+      type: object
+      required: [doctor_id]
+      properties:
+        doctor_id:
+          type: string
+          format: uuid
+        scheduled_start:
+          type: ['string', 'null']
+          format: date-time
+    CreateConsultationResponse:
+      type: object
+      required: [consultation_id, consultation_code, status, price, payment_details]
+      properties:
+        consultation_id:
+          type: string
+          format: uuid
+        consultation_code:
+          type: string
+        status:
+          type: string
+        price:
+          type: number
+        payment_details:
+          $ref: '#/components/schemas/PaymentDetails'
+    Consultation:
+      type: object
+      required: [id, consultation_code, patient_id, doctor_id, max_duration_seconds, price, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        consultation_code:
+          type: string
+        patient_id:
+          type: string
+          format: uuid
+        doctor_id:
+          type: string
+          format: uuid
+        scheduled_start:
+          type: ['string', 'null']
+          format: date-time
+        actual_started_at:
+          type: ['string', 'null']
+          format: date-time
+        actual_ended_at:
+          type: ['string', 'null']
+          format: date-time
+        max_duration_seconds:
+          type: integer
+        price:
+          type: number
+        status:
+          type: string
+        medical_summary:
+          type: ['string', 'null']
+        prescription_data:
+          type: ['object', 'null']
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    ConsultationMessage:
+      type: object
+      required: [id, consultation_id, sender_id, message_type, content, sent_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        consultation_id:
+          type: string
+          format: uuid
+        sender_id:
+          type: string
+          format: uuid
+        message_type:
+          type: string
+        content:
+          type: string
+        payload:
+          type: ['object', 'null']
+        sent_at:
+          type: string
+          format: date-time
+    FileConsultationSummaryRequest:
+      type: object
+      required: [medical_summary]
+      properties:
+        medical_summary:
+          type: string
+        prescription_data:
+          type: ['object', 'null']
+    WSTicketResponse:
+      type: object
+      required: [ticket, ws_endpoint, expires_in_seconds]
+      properties:
+        ticket:
+          type: string
+        ws_endpoint:
+          type: string
+        expires_in_seconds:
+          type: integer
+    ICEServerConfig:
+      type: object
+      required: [urls]
+      properties:
+        urls:
+          type: array
+          items:
+            type: string
+        username:
+          type: string
+        credential:
+          type: string
+    CreateAmbulanceRequest:
+      type: object
+      required: [pickup_address, pickup_latitude, pickup_longitude]
+      properties:
+        pickup_address:
+          type: string
+        pickup_latitude:
+          type: number
+        pickup_longitude:
+          type: number
+        destination_hospital_name:
+          type: string
+        destination_latitude:
+          type: ['number', 'null']
+        destination_longitude:
+          type: ['number', 'null']
+    AssignedFleetDetails:
+      type: object
+      required: [fleet_id, vehicle_plate_number, driver_name, driver_phone, current_latitude, current_longitude, estimated_arrival_minutes]
+      properties:
+        fleet_id:
+          type: string
+          format: uuid
+        vehicle_plate_number:
+          type: string
+        driver_name:
+          type: string
+        driver_phone:
+          type: string
+        current_latitude:
+          type: number
+        current_longitude:
+          type: number
+        estimated_arrival_minutes:
+          type: integer
+    CreateAmbulanceResponse:
+      type: object
+      required: [request_id, request_code, status]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        request_code:
+          type: string
+        status:
+          type: string
+        assigned_fleet:
+          $ref: '#/components/schemas/AssignedFleetDetails'
+    AmbulanceRequestItem:
+      type: object
+      required: [id, request_code, patient_id, pickup_address, pickup_latitude, pickup_longitude, status, total_fare, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        request_code:
+          type: string
+        patient_id:
+          type: string
+          format: uuid
+        assigned_fleet_id:
+          type: ['string', 'null']
+          format: uuid
+        pickup_address:
+          type: string
+        pickup_latitude:
+          type: number
+        pickup_longitude:
+          type: number
+        destination_hospital_name:
+          type: ['string', 'null']
+        status:
+          type: string
+        estimated_distance_km:
+          type: ['number', 'null']
+        total_fare:
+          type: number
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    AmbulanceFleetStatus:
+      type: object
+      required: [id, vehicle_plate_number, model_name, driver_id, operational_status, is_active]
+      properties:
+        id:
+          type: string
+          format: uuid
+        vehicle_plate_number:
+          type: string
+        model_name:
+          type: string
+        driver_id:
+          type: string
+          format: uuid
+        driver_name:
+          type: string
+        operational_status:
+          type: string
+        is_active:
+          type: boolean
+        latitude:
+          type: ['number', 'null']
+        longitude:
+          type: ['number', 'null']
+        last_location_updated_at:
+          type: ['string', 'null']
+          format: date-time
+    DriverLocationRequest:
+      type: object
+      required: [latitude, longitude]
+      properties:
+        latitude:
+          type: number
+        longitude:
+          type: number
+    AmbulanceWSTicketRequest:
+      type: object
+      properties:
+        request_id:
+          type: ['string', 'null']
+          format: uuid
+    VerifyProviderRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [VERIFIED, REJECTED]
+        rejection_reason:
+          type: ['string', 'null']
+    AdminUpsertServiceRequest:
+      type: object
+      required: [service_name, category, base_rate]
+      properties:
+        service_name:
+          type: string
+        category:
+          type: string
+        description:
+          type: string
+        base_rate:
+          type: number
+        is_active:
+          type: boolean
+    AdminCreateFleetRequest:
+      type: object
+      required: [vehicle_plate_number, model_name, driver_id]
+      properties:
+        vehicle_plate_number:
+          type: string
+        model_name:
+          type: string
+        driver_id:
+          type: string
+          format: uuid
+        operational_status:
+          type: string
+          enum: [AVAILABLE, MAINTENANCE, OFF_DUTY]
+        latitude:
+          type: ['number', 'null']
+        longitude:
+          type: ['number', 'null']
+    AdminUpdateFleetRequest:
+      type: object
+      properties:
+        vehicle_plate_number:
+          type: string
+        model_name:
+          type: string
+        driver_id:
+          type: string
+          format: uuid
+        operational_status:
+          type: string
+          enum: [AVAILABLE, MAINTENANCE, OFF_DUTY]
+        is_active:
+          type: boolean
+    LedgerEntryItem:
+      type: object
+      required: [id, order_id, entry_type, amount, balance_after, reason_code, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        payment_id:
+          type: ['string', 'null']
+          format: uuid
+        order_id:
+          type: string
+        entry_type:
+          type: string
+          enum: [DEBIT, CREDIT]
+        amount:
+          type: number
+        balance_after:
+          type: number
+        reason_code:
+          type: string
+        description:
+          type: ['string', 'null']
+        created_at:
+          type: string
+          format: date-time
+    ProcessRefundRequest:
+      type: object
+      required: [order_id, reason]
+      properties:
+        order_id:
+          type: string
+        reason:
+          type: string
+    ProcessRefundResponse:
+      type: object
+      required: [order_id, refund_status, refunded_amount, processed_at]
+      properties:
+        order_id:
+          type: string
+        refund_status:
+          type: string
+        refunded_amount:
+          type: number
+        processed_at:
+          type: string
+          format: date-time
+    OperationalMetrics:
+      type: object
+      required: [active_bookings, active_consultations, active_ambulance_requests, pending_provider_verifications, requires_refund_count, available_fleets, dispatched_fleets, ledger_balance]
+      properties:
+        active_bookings:
+          type: integer
+        active_consultations:
+          type: integer
+        active_ambulance_requests:
+          type: integer
+        pending_provider_verifications:
+          type: integer
+        requires_refund_count:
+          type: integer
+        available_fleets:
+          type: integer
+        dispatched_fleets:
+          type: integer
+        ledger_balance:
+          type: number
+    AuditLogRecord:
+      type: object
+      required: [id, actor_name, user_role, action, description, entity_type, entity_id, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        user_id:
+          type: ['string', 'null']
+          format: uuid
+        actor_name:
+          type: string
+        user_role:
+          type: string
+        action:
+          type: string
+        description:
+          type: string
+        entity_type:
+          type: string
+        entity_id:
+          type: string
+        changes:
+          type: ['object', 'null']
+        ip_address:
+          type: string
+        user_agent:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+paths:
+  /api/v1/health:
+    get:
+      tags: [System]
+      operationId: getHealth
+      summary: Memeriksa kesehatan koneksi PostgreSQL dan Redis
+      security: []
+      responses:
+        '200':
+          description: Seluruh layanan inti terhubung
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/HealthData'
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+        '503':
+          description: Salah satu dependensi tidak terjangkau
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /api/v1/uploads/documents:
+    post:
+      tags: [System]
+      operationId: uploadDocument
+      summary: Mengunggah berkas PDF, JPEG, atau PNG maksimal 5MB
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '201':
+          description: Berkas berhasil disimpan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/UploadedFile'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+  /api/v1/auth/register/patient:
+    post:
+      tags: [Auth]
+      operationId: registerPatient
+      summary: Mendaftarkan akun pasien baru
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterPatientRequest'
+      responses:
+        '201':
+          description: Pasien berhasil terdaftar
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/RegisterResponse'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/auth/register/provider:
+    post:
+      tags: [Auth]
+      operationId: registerProvider
+      summary: Mendaftarkan akun tenaga kesehatan baru
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterProviderRequest'
+      responses:
+        '201':
+          description: Tenaga kesehatan berhasil terdaftar
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/RegisterResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Autentikasi akun dan penerbitan JWT
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Autentikasi berhasil
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/LoginResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshToken
+      summary: Merotasi refresh token dan menerbitkan access token baru
+      security: []
+      responses:
+        '200':
+          description: Token berhasil diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/RefreshResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Mencabut sesi access token dan refresh token aktif
+      security: []
+      responses:
+        '200':
+          description: Sesi berhasil dicabut
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      operationId: getMe
+      summary: Mengambil profil pengguna aktif
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Profil pengguna ditemukan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+  /api/v1/auth/profile:
+    put:
+      tags: [Auth]
+      operationId: updateProfile
+      summary: Memperbarui biodata kontak atau berkas kredensial pengguna aktif
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProfileRequest'
+      responses:
+        '200':
+          description: Profil berhasil diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/services:
+    get:
+      tags: [Booking]
+      operationId: listServices
+      summary: Mengambil katalog tindakan layanan aktif
+      security: []
+      responses:
+        '200':
+          description: Daftar layanan aktif
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ServiceCatalog'
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+  /api/v1/providers:
+    get:
+      tags: [Booking]
+      operationId: listProviders
+      summary: Mengambil daftar mitra tenaga kesehatan terverifikasi
+      security: []
+      parameters:
+        - name: role
+          in: query
+          schema:
+            type: string
+            enum: [DOCTOR, NURSE, PHYSIOTHERAPIST]
+        - name: specialization
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Daftar tenaga kesehatan terverifikasi
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ProviderSummary'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/providers/{id}/slots:
+    get:
+      tags: [Booking]
+      operationId: getProviderSlots
+      summary: Mengambil status ketersediaan slot per jam untuk mitra home care
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: date
+          in: query
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Daftar slot waktu
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ProviderSlotsResponse'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+  /api/v1/bookings:
+    get:
+      tags: [Booking]
+      operationId: listBookings
+      summary: Mengambil daftar reservasi home care sesuai peran akun
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Daftar reservasi home care
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/HomeCareBooking'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+    post:
+      tags: [Booking]
+      operationId: createBooking
+      summary: Membuat reservasi home care dengan soft-lock Redis dua jam
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingRequest'
+      responses:
+        '201':
+          description: Reservasi home care dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CreateBookingResponse'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/bookings/{id}:
+    get:
+      tags: [Booking]
+      operationId: getBooking
+      summary: Mengambil detail reservasi home care
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Detail reservasi ditemukan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/HomeCareBooking'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+  /api/v1/bookings/{id}/status:
+    patch:
+      tags: [Booking]
+      operationId: updateBookingStatus
+      summary: Memutasi status siklus kunjungan home care
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStatusRequest'
+      responses:
+        '200':
+          description: Status kunjungan diperbarui
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/bookings/{id}/summary:
+    post:
+      tags: [Booking]
+      operationId: createBookingActionSummary
+      summary: Mencatat tanda vital dan ringkasan tindakan home care
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingSummaryRequest'
+      responses:
+        '201':
+          description: Ringkasan tindakan tersimpan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ActionSummary'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+  /api/v1/payments/midtrans-webhook:
+    post:
+      tags: [Payment]
+      operationId: handleMidtransWebhookPrimary
+      summary: Menerima callback notifikasi pembayaran Midtrans secara idempoten
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MidtransWebhookPayload'
+      responses:
+        '200':
+          description: Webhook diproses atau diabaikan secara idempoten
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/payments/webhooks/midtrans:
+    post:
+      tags: [Payment]
+      operationId: handleMidtransWebhookAlias
+      summary: Rute alias penerima callback notifikasi pembayaran Midtrans
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MidtransWebhookPayload'
+      responses:
+        '200':
+          description: Webhook diproses
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+  /api/v1/payments/snap-token:
+    post:
+      tags: [Payment]
+      operationId: createSnapToken
+      summary: Menerbitkan Snap Token Midtrans untuk transaksi layanan
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSnapTokenRequest'
+      responses:
+        '200':
+          description: Token pembayaran diterbitkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PaymentDetails'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/payments:
+    get:
+      tags: [Payment]
+      operationId: listPayments
+      summary: Mengambil daftar tagihan pembayaran lintas layanan
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: service_type
+          in: query
+          schema:
+            type: string
+            enum: [BOOKING, CONSULTATION, AMBULANCE]
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Daftar tagihan ditemukan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/PaymentOwnerInfo'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/payments/{order_id}:
+    get:
+      tags: [Payment]
+      operationId: getPaymentByOrderID
+      summary: Mengambil detail pembayaran berdasarkan order_id
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: order_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Detail pembayaran ditemukan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PaymentOwnerInfo'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+  /api/v1/doctors/{id}/schedules:
+    get:
+      tags: [Consultation]
+      operationId: getDoctorSchedules
+      summary: Mengambil jadwal mingguan dokter beserta sisa kuota harian
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: date
+          in: query
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Jadwal dokter dan sisa kuota
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/DoctorSchedule'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+  /api/v1/doctors/me/schedules:
+    put:
+      tags: [Consultation]
+      operationId: upsertMyDoctorSchedules
+      summary: Menyimpan dan mengganti jadwal praktik mingguan dokter aktif
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertDoctorSchedulesRequest'
+      responses:
+        '200':
+          description: Jadwal dokter diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/DoctorSchedule'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/consultations:
+    get:
+      tags: [Consultation]
+      operationId: listConsultations
+      summary: Mengambil daftar sesi telekonsultasi pengguna aktif
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Daftar telekonsultasi ditemukan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Consultation'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+    post:
+      tags: [Consultation]
+      operationId: createConsultation
+      summary: Memesan sesi telekonsultasi terjadwal atau siaga instan dan membuat tagihan
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateConsultationRequest'
+      responses:
+        '201':
+          description: Konsultasi berhasil diinisiasi
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CreateConsultationResponse'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/consultations/ice-servers:
+    get:
+      tags: [Consultation]
+      operationId: getICEServers
+      summary: Mengambil daftar server STUN dan kredensial sementara TURN HMAC-SHA1
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Daftar server ICE WebRTC
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ICEServerConfig'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+  /api/v1/consultations/{id}:
+    get:
+      tags: [Consultation]
+      operationId: getConsultationByID
+      summary: Mengambil detail sesi telekonsultasi milik pasien atau dokter penanggung jawab
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Detail konsultasi ditemukan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Consultation'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+  /api/v1/consultations/{id}/messages:
+    get:
+      tags: [Consultation]
+      operationId: listConsultationMessages
+      summary: Mengambil riwayat pesan sesi telekonsultasi
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Daftar pesan ditemukan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ConsultationMessage'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/consultations/{id}/end:
+    post:
+      tags: [Consultation]
+      operationId: endConsultation
+      summary: Mengakhiri sesi telekonsultasi aktif lebih awal oleh dokter
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Sesi diakhiri dan sinyal terminasi dikirim
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+  /api/v1/consultations/{id}/summary:
+    post:
+      tags: [Consultation]
+      operationId: fileConsultationSummary
+      summary: Mengisi resume medis dan resep elektronik pasca sesi berakhir
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FileConsultationSummaryRequest'
+      responses:
+        '200':
+          description: Resume medis tersimpan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+  /api/v1/consultations/{id}/ws-ticket:
+    post:
+      tags: [Consultation]
+      operationId: generateConsultationWSTicket
+      summary: Menerbitkan tiket sekali pakai berumur 30 detik untuk WebSocket telekonsultasi
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Tiket diterbitkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WSTicketResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+  /ws/consultations:
+    get:
+      tags: [Consultation]
+      operationId: connectConsultationWS
+      summary: Handshake WebSocket ruang telekonsultasi memakai tiket sekali pakai
+      security: []
+      parameters:
+        - name: ticket
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '101':
+          description: Koneksi ditingkatkan ke protokol WebSocket
+        '200':
+          description: Spesifikasi pengalihan protokol WebSocket
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/ambulance/requests:
+    get:
+      tags: [Ambulance]
+      operationId: listAmbulanceRequests
+      summary: Mengambil daftar permintaan ambulans sesuai otorisasi peran
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Daftar permintaan ambulans
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AmbulanceRequestItem'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+    post:
+      tags: [Ambulance]
+      operationId: createAmbulanceRequest
+      summary: Mengajukan panggilan ambulans darurat dan mengunci armada terdekat secara atomik
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAmbulanceRequest'
+      responses:
+        '201':
+          description: Permintaan ambulans dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CreateAmbulanceResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/ambulance/requests/{id}:
+    get:
+      tags: [Ambulance]
+      operationId: getAmbulanceRequest
+      summary: Mengambil status dan estimasi waktu tiba armada ambulans
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Detail permintaan ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+  /api/v1/ambulance/requests/{id}/status:
+    patch:
+      tags: [Ambulance]
+      operationId: updateAmbulanceRequestStatus
+      summary: Memutasi status perjalanan ambulans dan menerbitkan tagihan saat tiba di RS
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStatusRequest'
+      responses:
+        '200':
+          description: Status diperbarui
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/ambulance/fleets:
+    get:
+      tags: [Ambulance]
+      operationId: listAmbulanceFleets
+      summary: Mengambil posisi terbaru seluruh armada ambulans untuk radar dispatcher
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Daftar armada ambulans
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AmbulanceFleetStatus'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/ambulance/driver/location:
+    post:
+      tags: [Ambulance]
+      operationId: submitDriverLocation
+      summary: Mengirim koordinat telemetri GPS pengemudi ke tabel log terisolasi dan Pub/Sub
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriverLocationRequest'
+      responses:
+        '200':
+          description: Telemetri terekam
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/ambulance/ws-ticket:
+    post:
+      tags: [Ambulance]
+      operationId: generateAmbulanceWSTicket
+      summary: Menerbitkan tiket sekali pakai berumur 30 detik untuk pelacakan atau radar ambulans
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AmbulanceWSTicketRequest'
+      responses:
+        '200':
+          description: Tiket diterbitkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WSTicketResponse'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /ws/ambulance:
+    get:
+      tags: [Ambulance]
+      operationId: connectAmbulanceWS
+      summary: Handshake WebSocket pelacakan ambulans atau radar dispatcher memakai tiket sekali pakai
+      security: []
+      parameters:
+        - name: ticket
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '101':
+          description: Koneksi ditingkatkan ke protokol WebSocket
+        '200':
+          description: Spesifikasi pengalihan protokol WebSocket
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/admin/providers:
+    get:
+      tags: [Admin]
+      operationId: adminListProviders
+      summary: Mengambil daftar tenaga kesehatan beserta status dokumen STR/SIP
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: verification_status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, VERIFIED, REJECTED]
+        - name: role
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Daftar tenaga kesehatan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ProviderProfile'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/admin/providers/{id}/verify:
+    patch:
+      tags: [Admin]
+      operationId: adminVerifyProvider
+      summary: Menyetujui atau menolak verifikasi kredensial tenaga kesehatan
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyProviderRequest'
+      responses:
+        '200':
+          description: Status verifikasi diperbarui
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+  /api/v1/admin/services:
+    get:
+      tags: [Admin]
+      operationId: adminListServices
+      summary: Mengambil seluruh katalog layanan medis termasuk item nonaktif
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Daftar katalog layanan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ServiceCatalog'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+    post:
+      tags: [Admin]
+      operationId: adminCreateService
+      summary: Menambahkan layanan medis baru ke katalog
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminUpsertServiceRequest'
+      responses:
+        '201':
+          description: Layanan dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ServiceCatalog'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+  /api/v1/admin/services/{id}:
+    put:
+      tags: [Admin]
+      operationId: adminUpdateService
+      summary: Memperbarui entri katalog layanan medis
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminUpsertServiceRequest'
+      responses:
+        '200':
+          description: Layanan diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ServiceCatalog'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+    delete:
+      tags: [Admin]
+      operationId: adminDeactivateService
+      summary: Menonaktifkan layanan katalog secara lunak
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Layanan dinonaktifkan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+  /api/v1/admin/fleets:
+    get:
+      tags: [Admin]
+      operationId: adminListFleets
+      summary: Mengambil daftar lengkap unit armada ambulans
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Daftar armada ambulans
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AmbulanceFleetStatus'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+    post:
+      tags: [Admin]
+      operationId: adminCreateFleet
+      summary: Mendaftarkan unit armada ambulans baru
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminCreateFleetRequest'
+      responses:
+        '201':
+          description: Armada dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AmbulanceFleetStatus'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+  /api/v1/admin/fleets/{id}:
+    put:
+      tags: [Admin]
+      operationId: adminUpdateFleet
+      summary: Memperbarui detail unit armada ambulans
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminUpdateFleetRequest'
+      responses:
+        '200':
+          description: Armada diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AmbulanceFleetStatus'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+    delete:
+      tags: [Admin]
+      operationId: adminDeactivateFleet
+      summary: Menonaktifkan armada ambulans secara lunak bila tidak sedang bertugas
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Armada dinonaktifkan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+  /api/v1/admin/ledger-entries:
+    get:
+      tags: [Admin]
+      operationId: adminListLedgerEntries
+      summary: Mengambil riwayat mutasi ledger finansial dengan paginasi kursor
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: order_id
+          in: query
+          schema:
+            type: string
+        - name: entry_type
+          in: query
+          schema:
+            type: string
+            enum: [DEBIT, CREDIT]
+        - $ref: '#/components/parameters/CursorQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Daftar entri ledger finansial
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CursorEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/LedgerEntryItem'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/admin/refunds:
+    post:
+      tags: [Admin]
+      operationId: adminProcessRefund
+      summary: Menyelesaikan refund manual transaksi REQUIRES_REFUND ke REFUNDED disertai entri DEBIT
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProcessRefundRequest'
+      responses:
+        '200':
+          description: Pengembalian dana diselesaikan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ProcessRefundResponse'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+  /api/v1/admin/metrics:
+    get:
+      tags: [Admin]
+      operationId: adminGetMetrics
+      summary: Mengambil ringkasan metrik operasional platform
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Metrik operasional platform
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OperationalMetrics'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+  /api/v1/admin/audit-logs:
+    get:
+      tags: [Admin]
+      operationId: adminListAuditLogs
+      summary: Mengambil jejak audit naratif dengan paginasi kursor
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: action
+          in: query
+          schema:
+            type: string
+        - name: entity_type
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/CursorQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Daftar jejak audit
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CursorEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AuditLogRecord'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
