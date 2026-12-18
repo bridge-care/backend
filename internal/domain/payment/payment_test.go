@@ -303,13 +303,18 @@ func TestConsultationLateRefundAndAmbulanceSuccess(t *testing.T) {
 	}
 
 	aID, aOrder := uuid.New(), "ORDER-AMB-OK"
-	_, _ = env.PGPool.Exec(ctx, "INSERT INTO ambulance_requests (id, request_code, patient_id, pickup_address, pickup_latitude, pickup_longitude, status, total_fare) VALUES ($1, 'AMB-OK', $2, 'Jakarta', -6.2, 106.8, 'SEARCHING_FLEET', 250000)", aID, patientID)
+	_, _ = env.PGPool.Exec(ctx, "INSERT INTO ambulance_requests (id, request_code, patient_id, pickup_address, pickup_latitude, pickup_longitude, status, total_fare) VALUES ($1, 'AMB-OK', $2, 'Jakarta', -6.2, 106.8, 'ARRIVED_HOSPITAL', 250000)", aID, patientID)
 	_, _ = env.PGPool.Exec(ctx, "INSERT INTO payments (id, order_id, ambulance_request_id, gross_amount, currency, transaction_status, expiry_time) VALUES ($1, $2, $3, 250000, 'IDR', 'PENDING', NOW() + interval '15m')", uuid.New(), aOrder, aID)
 	if res, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
 		OrderID: aOrder, StatusCode: "200", GrossAmount: "250000.00", TransactionStatus: "settlement",
 		SignatureKey: signMidtransTest(aOrder, "200", "250000.00", serverKey),
 	}); err != nil || res.Action != "MUTATION_APPLIED" {
-		t.Fatalf("expected ambulance confirmation, got %+v err=%v", res, err)
+		t.Fatalf("expected ambulance completion, got %+v err=%v", res, err)
+	}
+	var ambStatus string
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM ambulance_requests WHERE id = $1", aID).Scan(&ambStatus)
+	if ambStatus != "COMPLETED" {
+		t.Fatalf("expected ambulance request status COMPLETED after post-service settlement, got %s", ambStatus)
 	}
 
 	repo := payment.NewRepository(env.PGPool)

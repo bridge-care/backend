@@ -11,9 +11,11 @@ const (
 	PermissionConsultationPrescribe = "consultation:prescribe"
 	PermissionConsultationReadOwn   = "consultation:read:own"
 
-	PermissionAmbulanceRequest   = "ambulance:request"
-	PermissionAmbulanceDispatch  = "ambulance:dispatch"
-	PermissionAmbulanceTelemetry = "ambulance:telemetry"
+	PermissionAmbulanceRequest      = "ambulance:request"
+	PermissionAmbulanceDispatch     = "ambulance:dispatch"
+	PermissionAmbulanceTelemetry    = "ambulance:telemetry"
+	PermissionAmbulanceReadOwn      = "ambulance:read:own"
+	PermissionAmbulanceMutateStatus = "ambulance:mutate_status"
 
 	PermissionProviderApprove = "provider:approve"
 	PermissionLedgerInspect   = "ledger:inspect"
@@ -34,6 +36,8 @@ var RolePermissions = map[string][]string{
 		PermissionAmbulanceRequest,
 		PermissionAmbulanceDispatch,
 		PermissionAmbulanceTelemetry,
+		PermissionAmbulanceReadOwn,
+		PermissionAmbulanceMutateStatus,
 		PermissionProviderApprove,
 		PermissionLedgerInspect,
 		PermissionAuditView,
@@ -46,6 +50,7 @@ var RolePermissions = map[string][]string{
 		PermissionConsultationStart,
 		PermissionConsultationReadOwn,
 		PermissionAmbulanceRequest,
+		PermissionAmbulanceReadOwn,
 		PermissionDocumentUpload,
 	},
 	"NURSE": {
@@ -64,9 +69,17 @@ var RolePermissions = map[string][]string{
 		PermissionConsultationReadOwn,
 		PermissionDocumentUpload,
 	},
+	"AMBULANCE_DRIVER": {
+		PermissionAmbulanceTelemetry,
+		PermissionAmbulanceReadOwn,
+		PermissionAmbulanceMutateStatus,
+		PermissionDocumentUpload,
+	},
 	"DISPATCHER": {
 		PermissionAmbulanceDispatch,
 		PermissionAmbulanceTelemetry,
+		PermissionAmbulanceReadOwn,
+		PermissionAmbulanceMutateStatus,
 		PermissionBookingReadAll,
 	},
 }

@@ -1,4 +1,4 @@
-package ambulance
+package ambulance_test
 
 import (
 	"bytes"
@@ -6,70 +6,185 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 
+	"github.com/bridge-care/backend/internal/domain/ambulance"
+	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/testutil"
 )
 
-type mockAmbulanceService struct {
-	reqID uuid.UUID
+func signAmbTestJWT(t *testing.T, secret, userID, role string) string {
+	t.Helper()
+	claims := &middleware.UserClaims{
+		UserID:    userID,
+		Role:      role,
+		TokenType: "access",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.NewString(),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+	}
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatalf("sign jwt error: %v", err)
+	}
+	return tok
 }
 
-func (m *mockAmbulanceService) CreateRequest(ctx context.Context, patientID uuid.UUID, req *CreateAmbulanceRequest) (*CreateAmbulanceResponse, error) {
-	return &CreateAmbulanceResponse{
-		RequestID:   m.reqID,
-		RequestCode: "AMB-001",
-		Status:      "FLEET_ASSIGNED",
-	}, nil
-}
-
-func (m *mockAmbulanceService) GetRequest(ctx context.Context, id uuid.UUID) (*Request, *AssignedFleetDetails, error) {
-	return &Request{
-		ID:          id,
-		RequestCode: "AMB-001",
-		Status:      "FLEET_ASSIGNED",
-	}, nil, nil
-}
-
-func (m *mockAmbulanceService) SubmitDriverLocation(ctx context.Context, driverID uuid.UUID, lat float64, lon float64) error {
-	return nil
-}
-
-func (m *mockAmbulanceService) UpdateStatus(ctx context.Context, id uuid.UUID, status string) error {
-	return nil
-}
-
-func TestAmbulanceHandler(t *testing.T) {
-	reqID := uuid.New()
-	pID := uuid.New()
-	svc := &mockAmbulanceService{reqID: reqID}
-	h := NewHandler(svc)
-
-	body, _ := json.Marshal(CreateAmbulanceRequest{
-		PickupAddress:   "Menteng",
-		PickupLatitude:  -6.190,
-		PickupLongitude: 106.840,
-	})
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/ambulance/requests", bytes.NewReader(body))
-	claims := &middleware.UserClaims{UserID: pID.String(), Role: "PATIENT"}
-	req = req.WithContext(context.WithValue(req.Context(), middleware.UserContextKey, claims))
+func doAmbHTTP(t *testing.T, r http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	rec := httptest.NewRecorder()
-	h.CreateRequest(rec, req)
+	r.ServeHTTP(rec, req)
+	return rec
+}
 
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("expected 201, got %d", rec.Code)
+func TestAmbulanceHandlerEndpointsIDORAndLiveWebSocket(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
 	}
 
-	locBody, _ := json.Marshal(DriverLocationRequest{Latitude: -6.190, Longitude: 106.840})
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/ambulance/driver/location", bytes.NewReader(locBody))
-	driverClaims := &middleware.UserClaims{UserID: uuid.New().String(), Role: "AMBULANCE_DRIVER"}
-	req = req.WithContext(context.WithValue(req.Context(), middleware.UserContextKey, driverClaims))
-	rec = httptest.NewRecorder()
-	h.SubmitDriverLocation(rec, req)
+	cfg := &config.Config{
+		AllowedOrigins:    []string{"http://localhost:5173"},
+		MidtransServerKey: "amb-handler-test-key",
+	}
+	secret := "amb-handler-jwt-secret"
+	broker := realtime.NewBroker(env.RedisClient)
+	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubAmbulanceSnap{})
+	svc := ambulance.NewService(ambulance.NewRepository(env.PGPool), env.RedisClient, paySvc, broker, cfg)
+	hub := ambulance.NewHub(svc, broker, cfg.AllowedOrigins)
+	go hub.Run()
+	t.Cleanup(hub.Stop)
 
+	r := chi.NewRouter()
+	r.Use(middleware.Logger)
+	ambulance.NewHandler(svc, hub).RegisterRoutes(r, middleware.Authenticate(secret))
+
+	patientID := "60000000-0000-0000-0000-000000000006"
+	otherPatientID := uuid.NewString()
+	driver1ID := "40000000-0000-0000-0000-000000000004"
+	dispatcherID := "55000000-0000-0000-0000-000000000055"
+
+	patientTok := signAmbTestJWT(t, secret, patientID, "PATIENT")
+	otherTok := signAmbTestJWT(t, secret, otherPatientID, "PATIENT")
+	driver1Tok := signAmbTestJWT(t, secret, driver1ID, "AMBULANCE_DRIVER")
+	dispatcherTok := signAmbTestJWT(t, secret, dispatcherID, "DISPATCHER")
+
+	createRec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/requests", ambulance.CreateAmbulanceRequest{
+		PickupAddress:   "Jl. Thamrin No. 5, Jakarta Pusat",
+		PickupLatitude:  -6.1912,
+		PickupLongitude: 106.8415,
+	}, patientTok)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create ambulance request, got %d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var createEnv struct {
+		Data ambulance.CreateAmbulanceResponse `json:"data"`
+	}
+	_ = json.NewDecoder(createRec.Body).Decode(&createEnv)
+	reqID := createEnv.Data.RequestID
+
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests/"+reqID.String(), nil, otherTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 IDOR on GET request, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/fleets", nil, patientTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for patient GET /fleets, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/fleets", nil, dispatcherTok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for dispatcher GET /fleets, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests", nil, patientTok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for patient GET /requests, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/driver/location", ambulance.DriverLocationRequest{
+		Latitude: -6.19, Longitude: 106.84,
+	}, patientTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for patient submitting driver location, got %d", rec.Code)
+	}
+
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	pTicket := fetchAmbTicket(t, r, &reqID, patientTok)
+	radarTicket := fetchAmbTicket(t, r, nil, dispatcherTok)
+
+	evilHeader := http.Header{}
+	evilHeader.Set("Origin", "https://attacker.example")
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/ambulance?ticket="+pTicket, evilHeader); err == nil || (resp != nil && resp.StatusCode != http.StatusForbidden) {
+		t.Fatalf("expected 403 CheckOrigin rejection, err=%v", err)
+	}
+	pTicket = fetchAmbTicket(t, r, &reqID, patientTok)
+
+	allowedHeader := http.Header{}
+	allowedHeader.Set("Origin", "http://localhost:5173")
+	pConn, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/ambulance?ticket="+pTicket, allowedHeader)
+	if err != nil {
+		t.Fatalf("patient ws dial error: %v", err)
+	}
+	defer func() { _ = pConn.Close() }()
+
+	radarConn, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/ambulance?ticket="+radarTicket, allowedHeader)
+	if err != nil {
+		t.Fatalf("radar ws dial error: %v", err)
+	}
+	defer func() { _ = radarConn.Close() }()
+
+	time.Sleep(100 * time.Millisecond)
+	locRec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/driver/location", ambulance.DriverLocationRequest{
+		Latitude: -6.1930, Longitude: 106.8410,
+	}, driver1Tok)
+	if locRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 driver location, got %d body=%s", locRec.Code, locRec.Body.String())
+	}
+
+	_ = pConn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	_, pRaw, err := pConn.ReadMessage()
+	if err != nil || !strings.Contains(string(pRaw), "LOCATION_UPDATED") || strings.Contains(string(pRaw), `"data":"`) {
+		t.Fatalf("expected patient LOCATION_UPDATED pure JSON, got %q err=%v", string(pRaw), err)
+	}
+
+	_ = radarConn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	_, rRaw, err := radarConn.ReadMessage()
+	if err != nil || !strings.Contains(string(rRaw), "LOCATION_UPDATED") {
+		t.Fatalf("expected dispatcher radar LOCATION_UPDATED, got %q err=%v", string(rRaw), err)
+	}
+}
+
+func fetchAmbTicket(t *testing.T, r http.Handler, reqID *uuid.UUID, token string) string {
+	t.Helper()
+	var body any
+	if reqID != nil {
+		body = ambulance.AmbulanceWSTicketRequest{RequestID: reqID}
+	}
+	rec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/ws-ticket", body, token)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", rec.Code)
+		t.Fatalf("fetch ambulance ticket failed code=%d body=%s", rec.Code, rec.Body.String())
 	}
+	var env struct {
+		Data ambulance.AmbulanceWSTicketResponse `json:"data"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&env)
+	return env.Data.Ticket
 }
