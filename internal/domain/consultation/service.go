@@ -2,7 +2,10 @@ package consultation
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,46 +16,77 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
+
+	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/authz"
+	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/realtime"
+)
+
+const (
+	WarningScheduleZSetKey     = "consultation:schedule:warnings"
+	TerminationScheduleZSetKey = "consultation:schedule:terminations"
+	WarnedGuardKeyPrefix       = "consultation:warned:"
 )
 
 var (
-	ErrInvalidWSTicket = errors.New("invalid or expired websocket ticket")
+	ErrInvalidWSTicket    = errors.New("invalid or expired websocket ticket")
+	ErrValidation         = errors.New("invalid consultation request parameters")
+	ErrProviderUnverified = errors.New("doctor provider is not verified")
 )
 
-type Service interface {
-	CreateConsultation(ctx context.Context, patientID uuid.UUID, req *CreateConsultationRequest) (*CreateConsultationResponse, error)
-	GetConsultation(ctx context.Context, id uuid.UUID) (*Consultation, error)
-	GenerateWSTicket(ctx context.Context, userID uuid.UUID, consultationID uuid.UUID) (*WSTicketResponse, error)
-	GenerateWSTicketWithRole(ctx context.Context, userID uuid.UUID, role string, consultationID uuid.UUID) (*WSTicketResponse, error)
-	ValidateAndConsumeWSTicket(ctx context.Context, token string) (uuid.UUID, uuid.UUID, error)
-	ValidateAndConsumeWSTicketWithRole(ctx context.Context, token string) (uuid.UUID, uuid.UUID, string, error)
-	EngageSession(ctx context.Context, id uuid.UUID) error
-	GetICEServers(ctx context.Context) ([]ICEServerConfig, error)
-	ListUserConsultations(ctx context.Context, userID uuid.UUID, role string) ([]Consultation, error)
-	SaveMessage(ctx context.Context, msg *Message) error
-	ListMessages(ctx context.Context, consultationID uuid.UUID, limit int) ([]Message, error)
-	FileSummary(ctx context.Context, id uuid.UUID, summary string, prescriptionData any) error
+type PaymentInitiator interface {
+	CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error)
 }
 
-type consultationService struct {
-	repo  Repository
-	redis *redis.Client
+type Service struct {
+	repo             *Repository
+	redis            *redis.Client
+	paymentInitiator PaymentInitiator
+	broker           realtime.Broker
+	cfg              *config.Config
 }
 
-func NewService(repo Repository, redisClient *redis.Client) Service {
-	return &consultationService{
-		repo:  repo,
-		redis: redisClient,
+func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator PaymentInitiator, broker realtime.Broker, cfg *config.Config) *Service {
+	if broker == nil && redisClient != nil {
+		broker = realtime.NewBroker(redisClient)
+	}
+	return &Service{
+		repo:             repo,
+		redis:            redisClient,
+		paymentInitiator: paymentInitiator,
+		broker:           broker,
+		cfg:              cfg,
 	}
 }
 
-func (s *consultationService) CreateConsultation(ctx context.Context, patientID uuid.UUID, req *CreateConsultationRequest) (*CreateConsultationResponse, error) {
-	now := time.Now()
+func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, req *CreateConsultationRequest) (*CreateConsultationResponse, error) {
+	if req.DoctorID == uuid.Nil {
+		return nil, fmt.Errorf("%w: doctor_id is required", ErrValidation)
+	}
+	doctor, err := s.repo.GetDoctorProvider(ctx, req.DoctorID)
+	if err != nil {
+		return nil, err
+	}
+	if !doctor.IsVerified {
+		return nil, ErrProviderUnverified
+	}
+	if doctor.HourlyRate.LessThanOrEqual(decimal.Zero) {
+		return nil, fmt.Errorf("%w: doctor consultation rate must be positive", ErrValidation)
+	}
+
+	now := time.Now().UTC()
+	targetTime := now
+	if req.ScheduledStart != nil {
+		if req.ScheduledStart.Before(now.Add(-5 * time.Minute)) {
+			return nil, fmt.Errorf("%w: scheduled_start cannot be in the past", ErrValidation)
+		}
+		targetTime = req.ScheduledStart.UTC()
+	}
+
+	targetJakarta := targetTime.In(jakartaZone)
 	consultationID := uuid.New()
 	code := fmt.Sprintf("TC-%s-%s", now.Format("20060102"), consultationID.String()[:8])
-	orderID := fmt.Sprintf("ORDER-%s", code)
-
-	price := decimal.NewFromInt(150000)
 	c := &Consultation{
 		ID:                 consultationID,
 		ConsultationCode:   code,
@@ -60,13 +94,21 @@ func (s *consultationService) CreateConsultation(ctx context.Context, patientID 
 		DoctorID:           req.DoctorID,
 		ScheduledStart:     req.ScheduledStart,
 		MaxDurationSeconds: 1800,
-		Price:              price,
+		Price:              doctor.HourlyRate,
 		Status:             "PENDING_PAYMENT",
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
 
-	if err := s.repo.CreateConsultation(ctx, c); err != nil {
+	lockKey := DoctorQuotaLockKey(req.DoctorID, targetJakarta)
+	if err := s.repo.CreateConsultationWithQuotaTx(ctx, c, lockKey, targetJakarta); err != nil {
+		return nil, err
+	}
+
+	orderID := "ORDER-" + code
+	snapToken, redirectURL, err := s.initiateSnap(ctx, patientID, consultationID, orderID, c.Price)
+	if err != nil {
+		_ = s.repo.CancelPendingConsultation(ctx, consultationID)
 		return nil, err
 	}
 
@@ -74,37 +116,117 @@ func (s *consultationService) CreateConsultation(ctx context.Context, patientID 
 		ConsultationID:   consultationID,
 		ConsultationCode: code,
 		Status:           "PENDING_PAYMENT",
-		Price:            price,
+		Price:            c.Price,
 		PaymentDetails: ConsultationPaymentDetails{
 			OrderID:     orderID,
-			SnapToken:   "snap-token-" + consultationID.String()[:8],
-			RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + consultationID.String()[:8],
+			SnapToken:   snapToken,
+			RedirectURL: redirectURL,
 		},
 	}, nil
 }
 
-func (s *consultationService) GetConsultation(ctx context.Context, id uuid.UUID) (*Consultation, error) {
-	return s.repo.GetConsultationByID(ctx, id)
+func (s *Service) initiateSnap(ctx context.Context, patientID, consultationID uuid.UUID, orderID string, amount decimal.Decimal) (string, string, error) {
+	if s.paymentInitiator == nil {
+		return "snap-token-" + consultationID.String()[:8], "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + consultationID.String()[:8], nil
+	}
+	contact, err := s.repo.GetCustomerContact(ctx, patientID)
+	if err != nil {
+		return "", "", err
+	}
+	snapReq := &payment.CreateSnapTokenRequest{
+		OrderID:        orderID,
+		ConsultationID: &consultationID,
+		GrossAmount:    amount,
+	}
+	snapReq.Customer.FullName = contact.FullName
+	snapReq.Customer.Email = contact.Email
+	snapReq.Customer.Phone = contact.Phone
+
+	resp, err := s.paymentInitiator.CreateSnapTransaction(ctx, snapReq)
+	if err != nil {
+		return "", "", fmt.Errorf("initiate consultation payment error: %w", err)
+	}
+	return resp.Token, resp.RedirectURL, nil
 }
 
-func (s *consultationService) GenerateWSTicket(ctx context.Context, userID uuid.UUID, consultationID uuid.UUID) (*WSTicketResponse, error) {
-	return s.GenerateWSTicketWithRole(ctx, userID, "PATIENT", consultationID)
+func (s *Service) GetDoctorSchedules(ctx context.Context, doctorID uuid.UUID, dateStr string) ([]DoctorSchedule, error) {
+	targetDate, err := ParseScheduleDate(dateStr)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListDoctorSchedules(ctx, doctorID, targetDate)
 }
 
-func (s *consultationService) GenerateWSTicketWithRole(ctx context.Context, userID uuid.UUID, role string, consultationID uuid.UUID) (*WSTicketResponse, error) {
+func (s *Service) UpdateMySchedules(ctx context.Context, sub authz.Subject, req *UpsertDoctorSchedulesRequest) ([]DoctorSchedule, error) {
+	if sub.Role != "DOCTOR" || sub.ProviderID == nil {
+		return nil, authz.ErrAccessDenied
+	}
+	if !sub.IsVerified {
+		return nil, authz.ErrUnverifiedProvider
+	}
+	normalized, err := NormalizeAndValidateSchedules(req.Schedules)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ReplaceDoctorSchedulesTx(ctx, *sub.ProviderID, normalized)
+}
+
+func (s *Service) GetConsultationAuthorized(ctx context.Context, sub authz.Subject, id uuid.UUID) (*Consultation, error) {
+	c, err := s.repo.GetConsultationByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := authorizeAccess(sub, c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (s *Service) ListUserConsultations(ctx context.Context, sub authz.Subject) ([]Consultation, error) {
+	return s.repo.ListConsultationsBySubject(ctx, sub)
+}
+
+func (s *Service) ListMessagesAuthorized(ctx context.Context, sub authz.Subject, consultationID uuid.UUID, limit int) ([]Message, error) {
+	c, err := s.repo.GetConsultationByID(ctx, consultationID)
+	if err != nil {
+		return nil, err
+	}
+	if err := authorizeAccess(sub, c); err != nil {
+		return nil, err
+	}
+	return s.repo.ListMessages(ctx, consultationID, limit)
+}
+
+func (s *Service) SaveMessage(ctx context.Context, msg *Message) error {
+	return s.repo.SaveMessage(ctx, msg)
+}
+
+func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, consultationID uuid.UUID) (*WSTicketResponse, error) {
+	c, err := s.repo.GetConsultationByID(ctx, consultationID)
+	if err != nil {
+		return nil, err
+	}
+	if err := authorizeAccess(sub, c); err != nil {
+		return nil, err
+	}
+	if sub.Role == "DOCTOR" && !sub.IsVerified {
+		return nil, authz.ErrUnverifiedProvider
+	}
+	if c.Status != "PAID_WAITING_DOCTOR" && c.Status != "ACTIVE" {
+		return nil, fmt.Errorf("%w: session status %s cannot enter room", ErrInvalidSessionState, c.Status)
+	}
+
 	randomBytes := make([]byte, 20)
 	if _, err := rand.Read(randomBytes); err != nil {
 		return nil, fmt.Errorf("generate random ticket error: %w", err)
 	}
 	ticketToken := hex.EncodeToString(randomBytes)
-
 	key := fmt.Sprintf("ticket:ws:%s", ticketToken)
-	val := fmt.Sprintf("%s:%s:%s", userID.String(), consultationID.String(), role)
+	val := fmt.Sprintf("%s:%s:%s", sub.UserID.String(), consultationID.String(), sub.Role)
 
 	if err := s.redis.Set(ctx, key, val, 30*time.Second).Err(); err != nil {
 		return nil, fmt.Errorf("store ws ticket error: %w", err)
 	}
-
 	return &WSTicketResponse{
 		Ticket:           ticketToken,
 		WSEndpoint:       "/ws/consultations",
@@ -112,14 +234,8 @@ func (s *consultationService) GenerateWSTicketWithRole(ctx context.Context, user
 	}, nil
 }
 
-func (s *consultationService) ValidateAndConsumeWSTicket(ctx context.Context, token string) (uuid.UUID, uuid.UUID, error) {
-	u, c, _, err := s.ValidateAndConsumeWSTicketWithRole(ctx, token)
-	return u, c, err
-}
-
-func (s *consultationService) ValidateAndConsumeWSTicketWithRole(ctx context.Context, token string) (uuid.UUID, uuid.UUID, string, error) {
+func (s *Service) ValidateAndConsumeWSTicket(ctx context.Context, token string) (uuid.UUID, uuid.UUID, string, error) {
 	key := fmt.Sprintf("ticket:ws:%s", token)
-
 	luaScript := `
 		local val = redis.call('GET', KEYS[1])
 		if val then
@@ -129,66 +245,104 @@ func (s *consultationService) ValidateAndConsumeWSTicketWithRole(ctx context.Con
 			return nil
 		end
 	`
-
 	res, err := s.redis.Eval(ctx, luaScript, []string{key}).Result()
 	if err != nil || res == nil {
 		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
 	}
-
 	valStr, ok := res.(string)
 	if !ok || valStr == "" {
 		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
 	}
-
 	parts := strings.Split(valStr, ":")
-	if len(parts) < 2 {
+	if len(parts) < 3 {
 		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
 	}
-
 	userUUID, err1 := uuid.Parse(parts[0])
 	consultationUUID, err2 := uuid.Parse(parts[1])
-	if err1 != nil || err2 != nil {
+	if err1 != nil || err2 != nil || parts[2] == "" {
 		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
 	}
-
-	role := "PATIENT"
-	if len(parts) >= 3 && parts[2] != "" {
-		role = parts[2]
-	}
-
-	return userUUID, consultationUUID, role, nil
+	return userUUID, consultationUUID, parts[2], nil
 }
 
-func (s *consultationService) EngageSession(ctx context.Context, id uuid.UUID) error {
+func (s *Service) EngageSession(ctx context.Context, id uuid.UUID) error {
+	startedAt, maxDuration, err := s.repo.StartConsultationSession(ctx, id)
+	if err != nil || startedAt == nil {
+		return err
+	}
+
+	ScheduleSessionTimers(ctx, s.redis, id, *startedAt, maxDuration)
+	if s.broker != nil {
+		channelName := fmt.Sprintf("consultation:channel:%s", id.String())
+		_ = s.broker.Publish(ctx, channelName, uuid.Nil, "SESSION_ENGAGED", map[string]any{
+			"consultation_id":      id.String(),
+			"max_duration_seconds": maxDuration,
+			"started_at":           startedAt.UTC(),
+		})
+	}
+	return nil
+}
+
+func (s *Service) EndConsultation(ctx context.Context, sub authz.Subject, id uuid.UUID) (*EndConsultationResponse, error) {
+	c, err := s.repo.GetConsultationByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := authorizeDoctorOwner(sub, c); err != nil {
+		return nil, err
+	}
+	if c.Status != "ACTIVE" {
+		return nil, fmt.Errorf("%w: only ACTIVE session can be ended", ErrInvalidSessionState)
+	}
+	endedAt, err := s.repo.EndConsultationEarly(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	RemoveSessionTimers(ctx, s.redis, id)
+	s.publishTermination(ctx, id, "ENDED_BY_DOCTOR", "Sesi telekonsultasi telah diakhiri oleh dokter.")
+	return &EndConsultationResponse{
+		ConsultationID: id,
+		Status:         "CONSULTATION_ENDED",
+		EndedAt:        endedAt.UTC(),
+	}, nil
+}
+
+func (s *Service) FileSummary(ctx context.Context, sub authz.Subject, id uuid.UUID, req *FileSummaryRequest) error {
+	if strings.TrimSpace(req.MedicalSummary) == "" {
+		return fmt.Errorf("%w: medical_summary is required", ErrValidation)
+	}
 	c, err := s.repo.GetConsultationByID(ctx, id)
 	if err != nil {
 		return err
 	}
-
-	if c.ActualStartedAt == nil {
-		if err := s.repo.StartConsultationSession(ctx, id); err != nil {
-			return err
-		}
-
-		channelName := fmt.Sprintf("consultation:channel:%s", id.String())
-		payload, _ := json.Marshal(map[string]any{
-			"consultation_id":      id.String(),
-			"max_duration_seconds": 1800,
-			"started_at":           time.Now(),
-		})
-		envelope := map[string]any{
-			"sender_id": "00000000-0000-0000-0000-000000000000",
-			"event":     "SESSION_ENGAGED",
-			"payload":   payload,
-		}
-		bytes, _ := json.Marshal(envelope)
-		_ = s.redis.Publish(ctx, channelName, bytes).Err()
+	if err := authorizeDoctorOwner(sub, c); err != nil {
+		return err
 	}
 
+	inGrace := isWithinSummaryGraceWindow(c, time.Now().UTC())
+	if c.Status != "CONSULTATION_ENDED" && !inGrace {
+		return fmt.Errorf("%w: summary requires CONSULTATION_ENDED or final 15s grace window", ErrInvalidSessionState)
+	}
+
+	var prescJSON []byte
+	if req.PrescriptionData != nil {
+		prescJSON, err = json.Marshal(req.PrescriptionData)
+		if err != nil {
+			return fmt.Errorf("marshal prescription data error: %w", err)
+		}
+	}
+	if err := s.repo.FileSummary(ctx, id, strings.TrimSpace(req.MedicalSummary), prescJSON); err != nil {
+		return err
+	}
+	if inGrace {
+		RemoveSessionTimers(ctx, s.redis, id)
+		s.publishTermination(ctx, id, "SUMMARY_FILED_AT_GRACE_WINDOW", "Sesi telekonsultasi telah diselesaikan.")
+	}
 	return nil
 }
 
-func (s *consultationService) GetICEServers(ctx context.Context) ([]ICEServerConfig, error) {
+func (s *Service) GetICEServers(_ context.Context, userID uuid.UUID) []ICEServerConfig {
 	servers := []ICEServerConfig{
 		{
 			URLs: []string{
@@ -197,29 +351,33 @@ func (s *consultationService) GetICEServers(ctx context.Context) ([]ICEServerCon
 			},
 		},
 	}
-	return servers, nil
-}
-
-func (s *consultationService) ListUserConsultations(ctx context.Context, userID uuid.UUID, role string) ([]Consultation, error) {
-	return s.repo.ListConsultationsByUser(ctx, userID, role)
-}
-
-func (s *consultationService) SaveMessage(ctx context.Context, msg *Message) error {
-	return s.repo.SaveMessage(ctx, msg)
-}
-
-func (s *consultationService) ListMessages(ctx context.Context, consultationID uuid.UUID, limit int) ([]Message, error) {
-	return s.repo.ListMessages(ctx, consultationID, limit)
-}
-
-func (s *consultationService) FileSummary(ctx context.Context, id uuid.UUID, summary string, prescriptionData any) error {
-	var prescJSON []byte
-	var err error
-	if prescriptionData != nil {
-		prescJSON, err = json.Marshal(prescriptionData)
-		if err != nil {
-			return fmt.Errorf("marshal prescription data error: %w", err)
+	if s.cfg != nil && len(s.cfg.TURNURLs) > 0 && s.cfg.TURNSecret != "" {
+		ttl := s.cfg.TURNTTLSeconds
+		if ttl <= 0 {
+			ttl = 3600
 		}
+		expiry := time.Now().UTC().Unix() + int64(ttl)
+		username := fmt.Sprintf("%d:%s", expiry, userID.String())
+		mac := hmac.New(sha1.New, []byte(s.cfg.TURNSecret))
+		_, _ = mac.Write([]byte(username))
+		credential := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		servers = append(servers, ICEServerConfig{
+			URLs:       s.cfg.TURNURLs,
+			Username:   username,
+			Credential: credential,
+		})
 	}
-	return s.repo.FileSummary(ctx, id, summary, prescJSON)
+	return servers
+}
+
+func (s *Service) publishTermination(ctx context.Context, id uuid.UUID, reason, message string) {
+	if s.broker == nil {
+		return
+	}
+	channelName := fmt.Sprintf("consultation:channel:%s", id.String())
+	_ = s.broker.Publish(ctx, channelName, uuid.Nil, "SESSION_TERMINATED", map[string]any{
+		"consultation_id": id.String(),
+		"reason":          reason,
+		"message":         message,
+	})
 }

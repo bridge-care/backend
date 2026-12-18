@@ -5,94 +5,278 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/bridge-care/backend/internal/platform/authz"
 )
 
 var (
 	ErrConsultationNotFound = errors.New("consultation not found")
+	ErrDoctorNotFound       = errors.New("doctor provider not found")
+	ErrDoctorUnavailable    = errors.New("doctor has no active schedule at requested time")
+	ErrQuotaExceeded        = errors.New("doctor consultation quota exceeded for selected window")
+	ErrInvalidSessionState  = errors.New("consultation is not in a valid state for this operation")
 )
 
-type Repository interface {
-	CreateConsultation(ctx context.Context, c *Consultation) error
-	GetConsultationByID(ctx context.Context, id uuid.UUID) (*Consultation, error)
-	UpdateConsultationStatus(ctx context.Context, id uuid.UUID, status string) error
-	StartConsultationSession(ctx context.Context, id uuid.UUID) error
-	ListConsultationsByUser(ctx context.Context, userID uuid.UUID, role string) ([]Consultation, error)
-	SaveMessage(ctx context.Context, msg *Message) error
-	ListMessages(ctx context.Context, consultationID uuid.UUID, limit int) ([]Message, error)
-	FileSummary(ctx context.Context, id uuid.UUID, summary string, prescriptionJSON []byte) error
-}
-
-type postgresRepository struct {
+type Repository struct {
 	pool *pgxpool.Pool
 }
 
-func NewRepository(pool *pgxpool.Pool) Repository {
-	return &postgresRepository{pool: pool}
+func NewRepository(pool *pgxpool.Pool) *Repository {
+	return &Repository{pool: pool}
 }
 
-func (r *postgresRepository) CreateConsultation(ctx context.Context, c *Consultation) error {
+func (r *Repository) GetDoctorProvider(ctx context.Context, doctorID uuid.UUID) (*DoctorProviderInfo, error) {
+	query := `
+		SELECT hp.id, hp.user_id, u.full_name, hp.hourly_rate, hp.is_verified
+		FROM healthcare_providers hp
+		JOIN users u ON u.id = hp.user_id
+		WHERE hp.id = $1 AND u.role = 'DOCTOR' AND u.is_active = TRUE
+	`
+	var info DoctorProviderInfo
+	err := r.pool.QueryRow(ctx, query, doctorID).Scan(
+		&info.ProviderID, &info.UserID, &info.FullName, &info.HourlyRate, &info.IsVerified,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrDoctorNotFound
+		}
+		return nil, fmt.Errorf("get doctor provider error: %w", err)
+	}
+	return &info, nil
+}
+
+func (r *Repository) GetCustomerContact(ctx context.Context, userID uuid.UUID) (*CustomerContact, error) {
+	query := `SELECT full_name, email, phone_number FROM users WHERE id = $1`
+	var c CustomerContact
+	if err := r.pool.QueryRow(ctx, query, userID).Scan(&c.FullName, &c.Email, &c.Phone); err != nil {
+		return nil, fmt.Errorf("get customer contact error: %w", err)
+	}
+	return &c, nil
+}
+
+func (r *Repository) ListDoctorSchedules(ctx context.Context, doctorID uuid.UUID, targetDate time.Time) ([]DoctorSchedule, error) {
+	var exists bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM healthcare_providers hp
+			JOIN users u ON u.id = hp.user_id
+			WHERE hp.id = $1 AND u.role = 'DOCTOR'
+		)`, doctorID).Scan(&exists)
+	if err != nil {
+		return nil, fmt.Errorf("check doctor exists error: %w", err)
+	}
+	if !exists {
+		return nil, ErrDoctorNotFound
+	}
+
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, doctor_id, day_of_week, start_time::text, end_time::text, max_quota, is_active
+		FROM doctor_schedules
+		WHERE doctor_id = $1
+		ORDER BY day_of_week ASC, start_time ASC
+	`, doctorID)
+	if err != nil {
+		return nil, fmt.Errorf("list doctor schedules error: %w", err)
+	}
+	defer rows.Close()
+
+	list := make([]DoctorSchedule, 0)
+	for rows.Next() {
+		var s DoctorSchedule
+		if scanErr := rows.Scan(&s.ID, &s.DoctorID, &s.DayOfWeek, &s.StartTime, &s.EndTime, &s.MaxQuota, &s.IsActive); scanErr != nil {
+			return nil, scanErr
+		}
+		s.RemainingQuota = s.MaxQuota
+		list = append(list, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	targetDay := int(targetDate.In(jakartaZone).Weekday())
+	for i := range list {
+		if !list[i].IsActive || list[i].DayOfWeek != targetDay {
+			continue
+		}
+		winStart, winEnd, boundErr := WindowUTCBounds(targetDate, list[i].StartTime, list[i].EndTime)
+		if boundErr != nil {
+			continue
+		}
+		booked, countErr := r.countWindowBookings(ctx, r.pool, doctorID, winStart, winEnd)
+		if countErr != nil {
+			return nil, countErr
+		}
+		list[i].BookedCount = booked
+		if list[i].MaxQuota > booked {
+			list[i].RemainingQuota = list[i].MaxQuota - booked
+		} else {
+			list[i].RemainingQuota = 0
+		}
+	}
+	return list, nil
+}
+
+func (r *Repository) ReplaceDoctorSchedulesTx(ctx context.Context, doctorID uuid.UUID, items []UpsertScheduleItem) ([]DoctorSchedule, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin schedule tx error: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, "DELETE FROM doctor_schedules WHERE doctor_id = $1", doctorID); err != nil {
+		return nil, fmt.Errorf("clear doctor schedules error: %w", err)
+	}
+
+	insertSQL := `
+		INSERT INTO doctor_schedules (id, doctor_id, day_of_week, start_time, end_time, max_quota, is_active)
+		VALUES ($1, $2, $3, $4::time, $5::time, $6, $7)
+		RETURNING id, doctor_id, day_of_week, start_time::text, end_time::text, max_quota, is_active
+	`
+	out := make([]DoctorSchedule, 0, len(items))
+	for _, item := range items {
+		var s DoctorSchedule
+		if err := tx.QueryRow(
+			ctx, insertSQL,
+			uuid.New(), doctorID, item.DayOfWeek, item.StartTime, item.EndTime, item.MaxQuota, item.IsActive,
+		).Scan(&s.ID, &s.DoctorID, &s.DayOfWeek, &s.StartTime, &s.EndTime, &s.MaxQuota, &s.IsActive); err != nil {
+			return nil, fmt.Errorf("insert doctor schedule error: %w", err)
+		}
+		s.RemainingQuota = s.MaxQuota
+		out = append(out, s)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit schedule tx error: %w", err)
+	}
+	return out, nil
+}
+
+func (r *Repository) CreateConsultationWithQuotaTx(ctx context.Context, c *Consultation, lockKey int64, targetJakarta time.Time) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin consultation tx error: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey); err != nil {
+		return fmt.Errorf("acquire quota lock error: %w", err)
+	}
+
+	dayOfWeek := int(targetJakarta.Weekday())
+	localClock := targetJakarta.Format("15:04:05")
+	var startClock, endClock string
+	var maxQuota int
+	err = tx.QueryRow(ctx, `
+		SELECT start_time::text, end_time::text, max_quota
+		FROM doctor_schedules
+		WHERE doctor_id = $1
+		  AND day_of_week = $2
+		  AND is_active = TRUE
+		  AND start_time <= $3::time
+		  AND end_time > $3::time
+		ORDER BY start_time ASC
+		LIMIT 1
+		FOR SHARE
+	`, c.DoctorID, dayOfWeek, localClock).Scan(&startClock, &endClock, &maxQuota)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrDoctorUnavailable
+		}
+		return fmt.Errorf("query doctor schedule window error: %w", err)
+	}
+
+	winStart, winEnd, err := WindowUTCBounds(targetJakarta, startClock, endClock)
+	if err != nil {
+		return err
+	}
+	booked, err := r.countWindowBookings(ctx, tx, c.DoctorID, winStart, winEnd)
+	if err != nil {
+		return err
+	}
+	if booked >= maxQuota {
+		return ErrQuotaExceeded
+	}
+
+	if err := insertConsultationTx(ctx, tx, c); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+type queryRower interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (r *Repository) countWindowBookings(ctx context.Context, q queryRower, doctorID uuid.UUID, startUTC, endUTC time.Time) (int, error) {
+	var count int
+	err := q.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM consultations
+		WHERE doctor_id = $1
+		  AND COALESCE(scheduled_start, created_at) >= $2
+		  AND COALESCE(scheduled_start, created_at) < $3
+		  AND status NOT IN ('CANCELLED', 'EXPIRED', 'REFUNDED')
+	`, doctorID, startUTC, endUTC).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count consultation quota error: %w", err)
+	}
+	return count, nil
+}
+
+func insertConsultationTx(ctx context.Context, tx pgx.Tx, c *Consultation) error {
 	query := `
 		INSERT INTO consultations (
 			id, consultation_code, patient_id, doctor_id, scheduled_start,
 			max_duration_seconds, price, status, created_at, updated_at
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+			$1, $2, $3, $4, $5, $6, $7, $8::consultation_status_enum, $9, $10
 		)
 	`
-	_, err := r.pool.Exec(ctx, query,
-		c.ID,
-		c.ConsultationCode,
-		c.PatientID,
-		c.DoctorID,
-		c.ScheduledStart,
-		c.MaxDurationSeconds,
-		c.Price,
-		c.Status,
-		c.CreatedAt,
-		c.UpdatedAt,
+	_, err := tx.Exec(ctx, query,
+		c.ID, c.ConsultationCode, c.PatientID, c.DoctorID, c.ScheduledStart,
+		c.MaxDurationSeconds, c.Price, c.Status, c.CreatedAt, c.UpdatedAt,
 	)
 	if err != nil {
-		return fmt.Errorf("create consultation error: %w", err)
+		return fmt.Errorf("insert consultation error: %w", err)
 	}
 	return nil
 }
 
-func (r *postgresRepository) GetConsultationByID(ctx context.Context, id uuid.UUID) (*Consultation, error) {
+func (r *Repository) GetConsultationByID(ctx context.Context, id uuid.UUID) (*Consultation, error) {
 	query := `
-		SELECT id, consultation_code, patient_id, doctor_id, scheduled_start,
-		       actual_started_at, actual_ended_at, max_duration_seconds, price,
-		       status, medical_summary, prescription_data, created_at, updated_at
-		FROM consultations
-		WHERE id = $1
+		SELECT c.id, c.consultation_code, c.patient_id, c.doctor_id,
+		       du.full_name, pu.full_name,
+		       c.scheduled_start, c.actual_started_at, c.actual_ended_at,
+		       c.max_duration_seconds, c.price, c.status::text,
+		       c.medical_summary, c.prescription_data, c.created_at, c.updated_at
+		FROM consultations c
+		LEFT JOIN healthcare_providers hp ON hp.id = c.doctor_id
+		LEFT JOIN users du ON du.id = hp.user_id
+		LEFT JOIN users pu ON pu.id = c.patient_id
+		WHERE c.id = $1
 	`
-	row := r.pool.QueryRow(ctx, query, id)
+	return scanConsultationRow(r.pool.QueryRow(ctx, query, id))
+}
+
+func scanConsultationRow(row pgx.Row) (*Consultation, error) {
 	var c Consultation
 	var prescRaw []byte
 	err := row.Scan(
-		&c.ID,
-		&c.ConsultationCode,
-		&c.PatientID,
-		&c.DoctorID,
-		&c.ScheduledStart,
-		&c.ActualStartedAt,
-		&c.ActualEndedAt,
-		&c.MaxDurationSeconds,
-		&c.Price,
-		&c.Status,
-		&c.MedicalSummary,
-		&prescRaw,
-		&c.CreatedAt,
-		&c.UpdatedAt,
+		&c.ID, &c.ConsultationCode, &c.PatientID, &c.DoctorID,
+		&c.DoctorName, &c.PatientName,
+		&c.ScheduledStart, &c.ActualStartedAt, &c.ActualEndedAt,
+		&c.MaxDurationSeconds, &c.Price, &c.Status,
+		&c.MedicalSummary, &prescRaw, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrConsultationNotFound
 		}
-		return nil, fmt.Errorf("get consultation by id error: %w", err)
+		return nil, fmt.Errorf("scan consultation error: %w", err)
 	}
 	if len(prescRaw) > 0 {
 		_ = json.Unmarshal(prescRaw, &c.PrescriptionData)
@@ -100,49 +284,118 @@ func (r *postgresRepository) GetConsultationByID(ctx context.Context, id uuid.UU
 	return &c, nil
 }
 
-func (r *postgresRepository) UpdateConsultationStatus(ctx context.Context, id uuid.UUID, status string) error {
+func (r *Repository) StartConsultationSession(ctx context.Context, id uuid.UUID) (*time.Time, int, error) {
 	query := `
 		UPDATE consultations
-		SET status = $1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2
+		SET status = 'ACTIVE',
+		    actual_started_at = COALESCE(actual_started_at, CURRENT_TIMESTAMP),
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1 AND status = 'PAID_WAITING_DOCTOR'
+		RETURNING actual_started_at, max_duration_seconds
 	`
-	_, err := r.pool.Exec(ctx, query, status, id)
+	var startedAt time.Time
+	var maxDuration int
+	err := r.pool.QueryRow(ctx, query, id).Scan(&startedAt, &maxDuration)
 	if err != nil {
-		return fmt.Errorf("update consultation status error: %w", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, 0, nil
+		}
+		return nil, 0, fmt.Errorf("start consultation session error: %w", err)
 	}
-	return nil
+	return &startedAt, maxDuration, nil
 }
 
-func (r *postgresRepository) SaveMessage(ctx context.Context, msg *Message) error {
+func (r *Repository) EndConsultationEarly(ctx context.Context, id uuid.UUID) (time.Time, error) {
+	query := `
+		UPDATE consultations
+		SET status = 'CONSULTATION_ENDED',
+		    actual_ended_at = CURRENT_TIMESTAMP,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1 AND status = 'ACTIVE'
+		RETURNING actual_ended_at
+	`
+	var endedAt time.Time
+	err := r.pool.QueryRow(ctx, query, id).Scan(&endedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return time.Time{}, ErrInvalidSessionState
+		}
+		return time.Time{}, fmt.Errorf("end consultation early error: %w", err)
+	}
+	return endedAt, nil
+}
+
+func (r *Repository) CancelPendingConsultation(ctx context.Context, id uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE consultations
+		SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1 AND status = 'PENDING_PAYMENT'
+	`, id)
+	return err
+}
+
+func (r *Repository) ListConsultationsBySubject(ctx context.Context, sub authz.Subject) ([]Consultation, error) {
+	base := `
+		SELECT c.id, c.consultation_code, c.patient_id, c.doctor_id,
+		       du.full_name, pu.full_name,
+		       c.scheduled_start, c.actual_started_at, c.actual_ended_at,
+		       c.max_duration_seconds, c.price, c.status::text,
+		       c.medical_summary, c.prescription_data, c.created_at, c.updated_at
+		FROM consultations c
+		LEFT JOIN healthcare_providers hp ON hp.id = c.doctor_id
+		LEFT JOIN users du ON du.id = hp.user_id
+		LEFT JOIN users pu ON pu.id = c.patient_id
+	`
+	var rows pgx.Rows
+	var err error
+	switch sub.Role {
+	case "DOCTOR":
+		if sub.ProviderID == nil {
+			return []Consultation{}, nil
+		}
+		rows, err = r.pool.Query(ctx, base+" WHERE c.doctor_id = $1 ORDER BY c.created_at DESC", *sub.ProviderID)
+	case "ADMIN":
+		rows, err = r.pool.Query(ctx, base+" ORDER BY c.created_at DESC")
+	default:
+		rows, err = r.pool.Query(ctx, base+" WHERE c.patient_id = $1 ORDER BY c.created_at DESC", sub.UserID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list consultations error: %w", err)
+	}
+	defer rows.Close()
+
+	list := make([]Consultation, 0)
+	for rows.Next() {
+		item, scanErr := scanConsultationRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		list = append(list, *item)
+	}
+	return list, rows.Err()
+}
+
+func (r *Repository) SaveMessage(ctx context.Context, msg *Message) error {
 	var payloadBytes []byte
 	if msg.Payload != nil {
 		payloadBytes, _ = json.Marshal(msg.Payload)
 	}
-
 	query := `
 		INSERT INTO consultation_messages (id, consultation_id, sender_id, message_type, content, payload, sent_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`
-	_, err := r.pool.Exec(ctx, query,
-		msg.ID,
-		msg.ConsultationID,
-		msg.SenderID,
-		msg.MessageType,
-		msg.Content,
-		payloadBytes,
-		msg.SentAt,
-	)
-	if err != nil {
+	if _, err := r.pool.Exec(ctx, query,
+		msg.ID, msg.ConsultationID, msg.SenderID, msg.MessageType, msg.Content, payloadBytes, msg.SentAt,
+	); err != nil {
 		return fmt.Errorf("save message error: %w", err)
 	}
 	return nil
 }
 
-func (r *postgresRepository) ListMessages(ctx context.Context, consultationID uuid.UUID, limit int) ([]Message, error) {
+func (r *Repository) ListMessages(ctx context.Context, consultationID uuid.UUID, limit int) ([]Message, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-
 	query := `
 		SELECT id, consultation_id, sender_id, message_type, content, payload, sent_at
 		FROM consultation_messages
@@ -156,7 +409,7 @@ func (r *postgresRepository) ListMessages(ctx context.Context, consultationID uu
 	}
 	defer rows.Close()
 
-	var messages []Message
+	messages := make([]Message, 0)
 	for rows.Next() {
 		var m Message
 		var payloadRaw []byte
@@ -168,79 +421,25 @@ func (r *postgresRepository) ListMessages(ctx context.Context, consultationID uu
 		}
 		messages = append(messages, m)
 	}
-	return messages, nil
+	return messages, rows.Err()
 }
 
-func (r *postgresRepository) FileSummary(ctx context.Context, id uuid.UUID, summary string, prescriptionJSON []byte) error {
+func (r *Repository) FileSummary(ctx context.Context, id uuid.UUID, summary string, prescriptionJSON []byte) error {
 	query := `
 		UPDATE consultations
-		SET medical_summary = $1, prescription_data = $2, status = 'SUMMARY_FILED', updated_at = CURRENT_TIMESTAMP
-		WHERE id = $3
+		SET medical_summary = $1,
+		    prescription_data = $2,
+		    status = 'SUMMARY_FILED',
+		    actual_ended_at = COALESCE(actual_ended_at, CURRENT_TIMESTAMP),
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = $3 AND status IN ('CONSULTATION_ENDED', 'ACTIVE')
 	`
-	_, err := r.pool.Exec(ctx, query, summary, prescriptionJSON, id)
+	tag, err := r.pool.Exec(ctx, query, summary, prescriptionJSON, id)
 	if err != nil {
 		return fmt.Errorf("file summary error: %w", err)
 	}
-	return nil
-}
-
-func (r *postgresRepository) StartConsultationSession(ctx context.Context, id uuid.UUID) error {
-	query := `
-		UPDATE consultations
-		SET status = 'ACTIVE',
-		    actual_started_at = COALESCE(actual_started_at, CURRENT_TIMESTAMP),
-		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1 AND status IN ('PENDING_PAYMENT', 'PAID_WAITING_DOCTOR', 'CONFIRMED')
-	`
-	_, err := r.pool.Exec(ctx, query, id)
-	if err != nil {
-		return fmt.Errorf("start consultation session error: %w", err)
+	if tag.RowsAffected() == 0 {
+		return ErrInvalidSessionState
 	}
 	return nil
-}
-
-func (r *postgresRepository) ListConsultationsByUser(ctx context.Context, userID uuid.UUID, role string) ([]Consultation, error) {
-	var query string
-	if role == "DOCTOR" {
-		query = `
-			SELECT id, consultation_code, patient_id, doctor_id, scheduled_start,
-			       actual_started_at, actual_ended_at, max_duration_seconds, price,
-			       status, medical_summary, prescription_data, created_at, updated_at
-			FROM consultations
-			WHERE doctor_id = $1
-			ORDER BY created_at DESC
-		`
-	} else {
-		query = `
-			SELECT id, consultation_code, patient_id, doctor_id, scheduled_start,
-			       actual_started_at, actual_ended_at, max_duration_seconds, price,
-			       status, medical_summary, prescription_data, created_at, updated_at
-			FROM consultations
-			WHERE patient_id = $1
-			ORDER BY created_at DESC
-		`
-	}
-	rows, err := r.pool.Query(ctx, query, userID)
-	if err != nil {
-		return nil, fmt.Errorf("list consultations by user error: %w", err)
-	}
-	defer rows.Close()
-
-	var list []Consultation
-	for rows.Next() {
-		var c Consultation
-		var prescRaw []byte
-		if err := rows.Scan(
-			&c.ID, &c.ConsultationCode, &c.PatientID, &c.DoctorID, &c.ScheduledStart,
-			&c.ActualStartedAt, &c.ActualEndedAt, &c.MaxDurationSeconds, &c.Price,
-			&c.Status, &c.MedicalSummary, &prescRaw, &c.CreatedAt, &c.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		if len(prescRaw) > 0 {
-			_ = json.Unmarshal(prescRaw, &c.PrescriptionData)
-		}
-		list = append(list, c)
-	}
-	return list, nil
 }
