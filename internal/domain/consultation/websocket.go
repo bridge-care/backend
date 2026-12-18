@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,143 +16,210 @@ import (
 	"github.com/bridge-care/backend/internal/platform/realtime"
 )
 
-var upgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool {
-		return true
-	},
-}
-
-type Client struct {
-	Hub            *Hub
-	Conn           *websocket.Conn
-	UserID         uuid.UUID
-	Role           string
-	ConsultationID uuid.UUID
-	Send           chan []byte
-}
-
 type Hub struct {
-	mu          sync.RWMutex
-	rooms       map[uuid.UUID]map[*Client]bool
-	subscribers map[uuid.UUID]*redis.PubSub
-	register    chan *Client
-	unregister  chan *Client
-	service     Service
-	broker      realtime.Broker
+	mu             sync.RWMutex
+	rooms          map[uuid.UUID]map[*Client]bool
+	subscribers    map[uuid.UUID]*redis.PubSub
+	register       chan *Client
+	unregister     chan *Client
+	done           chan struct{}
+	stopOnce       sync.Once
+	service        *Service
+	broker         realtime.Broker
+	allowedOrigins []string
+	upgrader       websocket.Upgrader
 }
 
-func NewHub(service Service, broker realtime.Broker) *Hub {
-	return &Hub{
-		rooms:       make(map[uuid.UUID]map[*Client]bool),
-		subscribers: make(map[uuid.UUID]*redis.PubSub),
-		register:    make(chan *Client),
-		unregister:  make(chan *Client),
-		service:     service,
-		broker:      broker,
+func NewHub(service *Service, broker realtime.Broker, allowedOrigins []string) *Hub {
+	h := &Hub{
+		rooms:          make(map[uuid.UUID]map[*Client]bool),
+		subscribers:    make(map[uuid.UUID]*redis.PubSub),
+		register:       make(chan *Client),
+		unregister:     make(chan *Client, 64),
+		done:           make(chan struct{}),
+		service:        service,
+		broker:         broker,
+		allowedOrigins: allowedOrigins,
 	}
+	h.upgrader = websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin: func(r *http.Request) bool {
+			return isAllowedWSOrigin(r.Header.Get("Origin"), h.allowedOrigins)
+		},
+	}
+	return h
+}
+
+func isAllowedWSOrigin(origin string, allowed []string) bool {
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" {
+		return true
+	}
+	for _, candidate := range allowed {
+		if strings.EqualFold(trimmed, strings.TrimSpace(candidate)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Hub) Stop() {
+	h.stopOnce.Do(func() {
+		close(h.done)
+	})
 }
 
 func (h *Hub) Run() {
 	for {
 		select {
+		case <-h.done:
+			h.shutdownRooms()
+			return
 		case client := <-h.register:
-			h.mu.Lock()
-			if _, exists := h.rooms[client.ConsultationID]; !exists {
-				h.rooms[client.ConsultationID] = make(map[*Client]bool)
-				go h.subscribeToRoom(client.ConsultationID)
-			}
-			h.rooms[client.ConsultationID][client] = true
-
-			hasPatient := false
-			hasDoctor := false
-			for c := range h.rooms[client.ConsultationID] {
-				if c.Role == "DOCTOR" {
-					hasDoctor = true
-				} else {
-					hasPatient = true
-				}
-			}
-			h.mu.Unlock()
-
-			if hasPatient && hasDoctor {
-				go func(cid uuid.UUID) {
-					_ = h.service.EngageSession(context.Background(), cid)
-				}(client.ConsultationID)
-			}
-
+			h.handleRegister(client)
 		case client := <-h.unregister:
-			h.mu.Lock()
-			if clients, exists := h.rooms[client.ConsultationID]; exists {
-				if _, ok := clients[client]; ok {
-					delete(clients, client)
-					close(client.Send)
-					if len(clients) == 0 {
-						delete(h.rooms, client.ConsultationID)
-						if pubsub, hasSub := h.subscribers[client.ConsultationID]; hasSub {
-							_ = pubsub.Close()
-							delete(h.subscribers, client.ConsultationID)
-						}
-					}
-				}
-			}
-			h.mu.Unlock()
+			h.handleUnregister(client)
 		}
 	}
 }
 
-func (h *Hub) subscribeToRoom(consultationID uuid.UUID) {
-	ctx := context.Background()
-	channelName := "consultation:channel:" + consultationID.String()
-	pubsub := h.broker.Subscribe(ctx, channelName)
-
+func (h *Hub) shutdownRooms() {
 	h.mu.Lock()
-	h.subscribers[consultationID] = pubsub
+	defer h.mu.Unlock()
+	for cid, pubsub := range h.subscribers {
+		_ = pubsub.Close()
+		delete(h.subscribers, cid)
+	}
+	for cid, clients := range h.rooms {
+		for client := range clients {
+			client.closeSend()
+		}
+		delete(h.rooms, cid)
+	}
+}
+
+func (h *Hub) handleRegister(client *Client) {
+	h.mu.Lock()
+	if _, exists := h.rooms[client.ConsultationID]; !exists {
+		h.rooms[client.ConsultationID] = make(map[*Client]bool)
+		pubsub := h.subscribeRoomSync(client.ConsultationID)
+		if pubsub != nil {
+			h.subscribers[client.ConsultationID] = pubsub
+			go h.consumeRoomPubSub(client.ConsultationID, pubsub)
+		}
+	}
+	h.rooms[client.ConsultationID][client] = true
+
+	hasPatient := false
+	hasDoctor := false
+	for c := range h.rooms[client.ConsultationID] {
+		if c.Role == "DOCTOR" {
+			hasDoctor = true
+		} else {
+			hasPatient = true
+		}
+	}
 	h.mu.Unlock()
 
+	if hasPatient && hasDoctor {
+		go func(cid uuid.UUID) {
+			_ = h.service.EngageSession(context.Background(), cid)
+		}(client.ConsultationID)
+	}
+}
+
+func (h *Hub) handleUnregister(client *Client) {
+	h.mu.Lock()
+	if clients, exists := h.rooms[client.ConsultationID]; exists {
+		if _, ok := clients[client]; ok {
+			delete(clients, client)
+			client.closeSend()
+			if len(clients) == 0 {
+				delete(h.rooms, client.ConsultationID)
+				if pubsub, hasSub := h.subscribers[client.ConsultationID]; hasSub {
+					_ = pubsub.Close()
+					delete(h.subscribers, client.ConsultationID)
+				}
+			}
+		}
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) subscribeRoomSync(consultationID uuid.UUID) *redis.PubSub {
+	if h.broker == nil {
+		return nil
+	}
+	channelName := "consultation:channel:" + consultationID.String()
+	pubsub := h.broker.Subscribe(context.Background(), channelName)
+	if pubsub == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = pubsub.Receive(ctx)
+	return pubsub
+}
+
+func (h *Hub) consumeRoomPubSub(consultationID uuid.UUID, pubsub *redis.PubSub) {
 	ch := pubsub.Channel()
 	for msg := range ch {
 		var envelope realtime.EventEnvelope
 		if err := json.Unmarshal([]byte(msg.Payload), &envelope); err != nil {
 			continue
 		}
-
-		h.mu.RLock()
-		clients, exists := h.rooms[consultationID]
-		if !exists {
-			h.mu.RUnlock()
+		dataBytes := envelope.Payload
+		if len(dataBytes) == 0 {
+			dataBytes = json.RawMessage("{}")
+		}
+		clientMessage, err := json.Marshal(outboundWSEvent{
+			Event: envelope.Event,
+			Data:  dataBytes,
+		})
+		if err != nil {
 			continue
 		}
+		h.broadcastToRoom(consultationID, envelope.SenderID, envelope.Event == "SESSION_TERMINATED", clientMessage)
+	}
+}
 
-		clientMessage, _ := json.Marshal(map[string]any{
-			"event": envelope.Event,
-			"data":  envelope.Payload,
-		})
+func (h *Hub) broadcastToRoom(consultationID, senderID uuid.UUID, isTermination bool, clientMessage []byte) {
+	h.mu.RLock()
+	roomClients := h.rooms[consultationID]
+	targets := make([]*Client, 0, len(roomClients))
+	for client := range roomClients {
+		targets = append(targets, client)
+	}
+	h.mu.RUnlock()
 
-		for client := range clients {
-			if envelope.Event == "SESSION_TERMINATED" {
-				select {
-				case client.Send <- clientMessage:
-				default:
-				}
-				_ = client.Conn.WriteMessage(
-					websocket.CloseMessage,
-					websocket.FormatCloseMessage(websocket.CloseNormalClosure, "Session ended"),
-				)
-				continue
+	for _, client := range targets {
+		if isTermination {
+			if !client.enqueue(outboundFrame{
+				messageType: websocket.TextMessage,
+				payload:     clientMessage,
+				closeAfter:  true,
+			}) {
+				h.requestUnregister(client)
 			}
-
-			if envelope.SenderID == uuid.Nil || client.UserID != envelope.SenderID {
-				select {
-				case client.Send <- clientMessage:
-				default:
-					close(client.Send)
-					delete(clients, client)
-				}
+			continue
+		}
+		if senderID == uuid.Nil || client.UserID != senderID {
+			if !client.enqueue(outboundFrame{
+				messageType: websocket.TextMessage,
+				payload:     clientMessage,
+			}) {
+				h.requestUnregister(client)
 			}
 		}
-		h.mu.RUnlock()
+	}
+}
+
+func (h *Hub) requestUnregister(client *Client) {
+	select {
+	case h.unregister <- client:
+	case <-h.done:
+	default:
 	}
 }
 
@@ -160,122 +228,65 @@ func (h *Hub) HandleIncomingMessage(ctx context.Context, client *Client, raw []b
 	if err := json.Unmarshal(raw, &wsMsg); err != nil {
 		return
 	}
-
 	channelName := "consultation:channel:" + client.ConsultationID.String()
 
 	switch wsMsg.Event {
 	case "SEND_MESSAGE":
 		dataMap, ok := wsMsg.Data.(map[string]any)
-		if ok {
-			content, _ := dataMap["content"].(string)
-			msgType, _ := dataMap["message_type"].(string)
-			fileURL, _ := dataMap["file_url"].(string)
-			if msgType == "" {
-				msgType = "TEXT"
-			}
-
-			var payloadData map[string]any
-			if fileURL != "" {
-				payloadData = map[string]any{
-					"file_url": fileURL,
-				}
-			}
-
-			msg := &Message{
-				ID:             uuid.New(),
-				ConsultationID: client.ConsultationID,
-				SenderID:       client.UserID,
-				MessageType:    msgType,
-				Content:        content,
-				Payload:        payloadData,
-				SentAt:         time.Now(),
-			}
-
-			_ = h.service.SaveMessage(ctx, msg)
+		if !ok {
+			return
+		}
+		content, _ := dataMap["content"].(string)
+		msgType, _ := dataMap["message_type"].(string)
+		fileURL, _ := dataMap["file_url"].(string)
+		if msgType == "" {
+			msgType = "TEXT"
+		}
+		if strings.TrimSpace(content) == "" && strings.TrimSpace(fileURL) == "" {
+			return
+		}
+		var payloadData map[string]any
+		if fileURL != "" {
+			payloadData = map[string]any{"file_url": fileURL}
+		}
+		msg := &Message{
+			ID:             uuid.New(),
+			ConsultationID: client.ConsultationID,
+			SenderID:       client.UserID,
+			MessageType:    msgType,
+			Content:        content,
+			Payload:        payloadData,
+			SentAt:         time.Now().UTC(),
+		}
+		_ = h.service.SaveMessage(ctx, msg)
+		if h.broker != nil {
 			_ = h.broker.Publish(ctx, channelName, client.UserID, "SEND_MESSAGE", msg)
 		}
-
 	case "WEBRTC_SIGNAL":
-		_ = h.broker.Publish(ctx, channelName, client.UserID, "WEBRTC_SIGNAL", wsMsg.Data)
-	}
-}
-
-func (c *Client) ReadPump(ctx context.Context) {
-	defer func() {
-		c.Hub.unregister <- c
-		_ = c.Conn.Close()
-	}()
-
-	c.Conn.SetReadLimit(512 * 1024)
-	_ = c.Conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-	c.Conn.SetPongHandler(func(string) error {
-		_ = c.Conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		return nil
-	})
-
-	for {
-		_, message, err := c.Conn.ReadMessage()
-		if err != nil {
-			break
-		}
-		c.Hub.HandleIncomingMessage(ctx, c, message)
-	}
-}
-
-func (c *Client) WritePump() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer func() {
-		ticker.Stop()
-		_ = c.Conn.Close()
-	}()
-
-	for {
-		select {
-		case message, ok := <-c.Send:
-			_ = c.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if !ok {
-				_ = c.Conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
-
-			w, err := c.Conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				return
-			}
-			_, _ = w.Write(message)
-
-			if err := w.Close(); err != nil {
-				return
-			}
-
-		case <-ticker.C:
-			_ = c.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := c.Conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				return
-			}
+		if h.broker != nil {
+			_ = h.broker.Publish(ctx, channelName, client.UserID, "WEBRTC_SIGNAL", wsMsg.Data)
 		}
 	}
 }
 
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("token") != "" || r.URL.Query().Get("jwt") != "" {
+		http.Error(w, "Forbidden: JWT in query parameter is prohibited", http.StatusForbidden)
+		return
+	}
 	ticket := r.URL.Query().Get("ticket")
 	if ticket == "" {
 		http.Error(w, "Unauthorized: missing websocket ticket", http.StatusUnauthorized)
 		return
 	}
 
-	if r.URL.Query().Get("token") != "" || r.URL.Query().Get("jwt") != "" {
-		http.Error(w, "Forbidden: JWT in query parameter is prohibited", http.StatusForbidden)
-		return
-	}
-
-	userID, consultationID, role, err := h.service.ValidateAndConsumeWSTicketWithRole(r.Context(), ticket)
+	userID, consultationID, role, err := h.service.ValidateAndConsumeWSTicket(r.Context(), ticket)
 	if err != nil {
 		http.Error(w, "Unauthorized: invalid or expired ticket", http.StatusUnauthorized)
 		return
 	}
 
-	conn, err := upgrader.Upgrade(w, r, nil)
+	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		logger.Error("websocket upgrade error", "error", err.Error())
 		return
@@ -287,10 +298,15 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		UserID:         userID,
 		Role:           role,
 		ConsultationID: consultationID,
-		Send:           make(chan []byte, 256),
+		Send:           make(chan outboundFrame, 256),
 	}
 
-	client.Hub.register <- client
+	select {
+	case h.register <- client:
+	case <-h.done:
+		_ = conn.Close()
+		return
+	}
 
 	go client.WritePump()
 	go client.ReadPump(context.WithoutCancel(r.Context()))

@@ -108,8 +108,9 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	authService := auth.NewService(auth.NewRepository(pgPool), cfg, redisClient)
 	paymentService := payment.NewService(payment.NewRepository(pgPool), cfg, redisClient)
 	bookingService := booking.NewService(booking.NewRepository(pgPool), redisClient, paymentService)
-	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient)
-	wsHub := consultation.NewHub(consultationService, realtime.NewBroker(redisClient))
+	broker := realtime.NewBroker(redisClient)
+	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
+	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
 	go wsHub.Run()
 	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool))
 

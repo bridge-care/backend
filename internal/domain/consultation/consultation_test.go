@@ -1,175 +1,197 @@
-package consultation
+package consultation_test
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
+
+	"github.com/bridge-care/backend/internal/domain/consultation"
+	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/authz"
+	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/testutil"
 )
 
-type mockConsultationRepo struct {
-	consultations map[uuid.UUID]*Consultation
-	messages      []Message
+type stubPaymentInitiator struct{}
+
+func (s *stubPaymentInitiator) CreateTransaction(_ context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+	return &payment.CreateSnapTokenResponse{
+		OrderID:     req.OrderID,
+		Token:       "snap-" + req.OrderID,
+		RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + req.OrderID,
+	}, nil
 }
 
-func (m *mockConsultationRepo) CreateConsultation(ctx context.Context, c *Consultation) error {
-	m.consultations[c.ID] = c
-	return nil
+func (s *stubPaymentInitiator) CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+	return s.CreateTransaction(ctx, req)
 }
 
-func (m *mockConsultationRepo) GetConsultationByID(ctx context.Context, id uuid.UUID) (*Consultation, error) {
-	if c, ok := m.consultations[id]; ok {
-		return c, nil
-	}
-	return nil, ErrConsultationNotFound
+type failingPaymentInitiator struct{}
+
+func (f *failingPaymentInitiator) CreateSnapTransaction(_ context.Context, _ *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+	return nil, errors.New("gateway down")
 }
 
-func (m *mockConsultationRepo) UpdateConsultationStatus(ctx context.Context, id uuid.UUID, status string) error {
-	if c, ok := m.consultations[id]; ok {
-		c.Status = status
+func jakartaWeekdayDateTime(weekday time.Weekday, hour int) time.Time {
+	loc := time.FixedZone("Asia/Jakarta", 7*3600)
+	base := time.Now().In(loc).Add(24 * time.Hour)
+	for base.Weekday() != weekday {
+		base = base.Add(24 * time.Hour)
 	}
-	return nil
+	return time.Date(base.Year(), base.Month(), base.Day(), hour, 0, 0, 0, loc)
 }
 
-func (m *mockConsultationRepo) StartConsultationSession(ctx context.Context, id uuid.UUID) error {
-	if c, ok := m.consultations[id]; ok {
-		now := time.Now()
-		c.ActualStartedAt = &now
-		c.Status = "ACTIVE"
+func TestScheduleValidationHelpers(t *testing.T) {
+	if _, err := consultation.ParseScheduleDate("invalid"); !errors.Is(err, consultation.ErrValidation) {
+		t.Fatalf("expected ErrValidation for bad date, got %v", err)
 	}
-	return nil
-}
-
-func (m *mockConsultationRepo) ListConsultationsByUser(ctx context.Context, userID uuid.UUID, role string) ([]Consultation, error) {
-	var list []Consultation
-	for _, c := range m.consultations {
-		if role == "DOCTOR" && c.DoctorID == userID {
-			list = append(list, *c)
-		} else if role != "DOCTOR" && c.PatientID == userID {
-			list = append(list, *c)
-		}
-	}
-	return list, nil
-}
-
-func (m *mockConsultationRepo) SaveMessage(ctx context.Context, msg *Message) error {
-	m.messages = append(m.messages, *msg)
-	return nil
-}
-
-func (m *mockConsultationRepo) ListMessages(ctx context.Context, consultationID uuid.UUID, limit int) ([]Message, error) {
-	return m.messages, nil
-}
-
-func (m *mockConsultationRepo) FileSummary(ctx context.Context, id uuid.UUID, summary string, prescriptionJSON []byte) error {
-	if c, ok := m.consultations[id]; ok {
-		c.MedicalSummary = &summary
-		c.Status = "SUMMARY_FILED"
-	}
-	return nil
-}
-
-func TestCreateConsultation(t *testing.T) {
-	repo := &mockConsultationRepo{
-		consultations: make(map[uuid.UUID]*Consultation),
-	}
-	svc := NewService(repo, nil)
-
-	patientID := uuid.New()
-	doctorID := uuid.New()
-	req := &CreateConsultationRequest{
-		DoctorID: doctorID,
+	if _, err := consultation.ParseScheduleDate(""); err != nil {
+		t.Fatalf("expected empty date to default today, got %v", err)
 	}
 
-	res, err := svc.CreateConsultation(context.Background(), patientID, req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	_, err := consultation.NormalizeAndValidateSchedules([]consultation.UpsertScheduleItem{})
+	if !errors.Is(err, consultation.ErrValidation) {
+		t.Fatalf("expected ErrValidation for empty schedules")
 	}
 
-	if res.Status != "PENDING_PAYMENT" {
-		t.Fatalf("expected PENDING_PAYMENT, got %s", res.Status)
+	_, err = consultation.NormalizeAndValidateSchedules([]consultation.UpsertScheduleItem{
+		{DayOfWeek: 1, StartTime: "09:00", EndTime: "12:00", MaxQuota: 5, IsActive: true},
+		{DayOfWeek: 1, StartTime: "11:30", EndTime: "14:00", MaxQuota: 5, IsActive: true},
+	})
+	if !errors.Is(err, consultation.ErrValidation) {
+		t.Fatalf("expected overlap ErrValidation, got %v", err)
 	}
 
-	if !res.Price.Equal(decimal.NewFromInt(150000)) {
-		t.Fatalf("expected price 150000, got %s", res.Price.String())
-	}
-
-	c, err := svc.GetConsultation(context.Background(), res.ConsultationID)
-	if err != nil {
-		t.Fatalf("failed to retrieve consultation: %v", err)
-	}
-	if c.DoctorID != doctorID || c.PatientID != patientID {
-		t.Fatalf("mismatched ids in retrieved consultation")
+	norm, err := consultation.NormalizeAndValidateSchedules([]consultation.UpsertScheduleItem{
+		{DayOfWeek: 2, StartTime: "08:00", EndTime: "10:00", MaxQuota: 4, IsActive: true},
+	})
+	if err != nil || norm[0].StartTime != "08:00:00" {
+		t.Fatalf("unexpected normalization result: %+v err=%v", norm, err)
 	}
 }
 
-func TestSaveAndListMessages(t *testing.T) {
-	repo := &mockConsultationRepo{
-		consultations: make(map[uuid.UUID]*Consultation),
-	}
-	svc := NewService(repo, nil)
-
-	consultationID := uuid.New()
-	senderID := uuid.New()
-
-	msg := &Message{
-		ID:             uuid.New(),
-		ConsultationID: consultationID,
-		SenderID:       senderID,
-		MessageType:    "TEXT",
-		Content:        "Halo dokter",
+func TestGetICEServersHMACAndFallback(t *testing.T) {
+	userID := uuid.New()
+	svcNoTurn := consultation.NewService(nil, nil, nil, nil, &config.Config{})
+	stunOnly := svcNoTurn.GetICEServers(context.Background(), userID)
+	if len(stunOnly) != 1 || stunOnly[0].Username != "" {
+		t.Fatalf("expected STUN-only servers, got %+v", stunOnly)
 	}
 
-	if err := svc.SaveMessage(context.Background(), msg); err != nil {
-		t.Fatalf("failed to save message: %v", err)
+	secret := "coturn-shared-secret"
+	svcTurn := consultation.NewService(nil, nil, nil, nil, &config.Config{
+		TURNURLs:       []string{"turn:turn.bridgecare.local:3478?transport=udp"},
+		TURNSecret:     secret,
+		TURNTTLSeconds: 600,
+	})
+	servers := svcTurn.GetICEServers(context.Background(), userID)
+	if len(servers) != 2 {
+		t.Fatalf("expected STUN + TURN servers, got %d", len(servers))
 	}
-
-	messages, err := svc.ListMessages(context.Background(), consultationID, 10)
-	if err != nil || len(messages) != 1 {
-		t.Fatalf("expected 1 message, got %d", len(messages))
+	turn := servers[1]
+	if !strings.HasSuffix(turn.Username, ":"+userID.String()) {
+		t.Fatalf("unexpected TURN username format: %s", turn.Username)
 	}
-}
-
-func TestGetICEServers(t *testing.T) {
-	repo := &mockConsultationRepo{
-		consultations: make(map[uuid.UUID]*Consultation),
-	}
-	svc := NewService(repo, nil)
-
-	servers, err := svc.GetICEServers(context.Background())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(servers) == 0 {
-		t.Fatalf("expected non-empty ice servers")
+	mac := hmac.New(sha1.New, []byte(secret))
+	_, _ = mac.Write([]byte(turn.Username))
+	expectedCred := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	if turn.Credential != expectedCred {
+		t.Fatalf("TURN HMAC-SHA1 credential mismatch: expected %s got %s", expectedCred, turn.Credential)
 	}
 }
 
-func TestListUserConsultations(t *testing.T) {
-	patientID := uuid.New()
-	doctorID := uuid.New()
-	cID := uuid.New()
-	repo := &mockConsultationRepo{
-		consultations: map[uuid.UUID]*Consultation{
-			cID: {
-				ID:        cID,
-				PatientID: patientID,
-				DoctorID:  doctorID,
-				Status:    "PAID_WAITING_DOCTOR",
-			},
+func TestConsultationHybridScheduleQuotaAndPayment(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
+	}
+
+	doctorUserID := uuid.MustParse("20000000-0000-0000-0000-000000000002")
+	doctorProviderID := uuid.MustParse("21000000-0000-0000-0000-000000000002")
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+
+	cfg := &config.Config{MidtransServerKey: "test-key"}
+	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubPaymentInitiator{})
+	svc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, paySvc, realtime.NewBroker(env.RedisClient), cfg)
+
+	docSub := authz.Subject{UserID: doctorUserID, ProviderID: &doctorProviderID, Role: "DOCTOR", IsVerified: true}
+	_, err := svc.UpdateMySchedules(ctx, docSub, &consultation.UpsertDoctorSchedulesRequest{
+		Schedules: []consultation.UpsertScheduleItem{
+			{DayOfWeek: int(time.Monday), StartTime: "09:00", EndTime: "12:00", MaxQuota: 2, IsActive: true},
 		},
-	}
-	svc := NewService(repo, nil)
-
-	pList, err := svc.ListUserConsultations(context.Background(), patientID, "PATIENT")
-	if err != nil || len(pList) != 1 {
-		t.Fatalf("expected 1 consultation for patient, got %d", len(pList))
+	})
+	if err != nil {
+		t.Fatalf("update schedules error: %v", err)
 	}
 
-	dList, err := svc.ListUserConsultations(context.Background(), doctorID, "DOCTOR")
-	if err != nil || len(dList) != 1 {
-		t.Fatalf("expected 1 consultation for doctor, got %d", len(dList))
+	mondayTen := jakartaWeekdayDateTime(time.Monday, 10)
+	mondayNight := jakartaWeekdayDateTime(time.Monday, 21)
+
+	if _, err := svc.CreateConsultation(ctx, patientID, &consultation.CreateConsultationRequest{
+		DoctorID: doctorProviderID, ScheduledStart: &mondayNight,
+	}); !errors.Is(err, consultation.ErrDoctorUnavailable) {
+		t.Fatalf("expected ErrDoctorUnavailable outside schedule, got %v", err)
+	}
+
+	var okCount, quotaErrCount int64
+	var wg sync.WaitGroup
+	barrier := make(chan struct{})
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-barrier
+			slot := mondayTen.Add(time.Duration(idx) * time.Minute)
+			res, cErr := svc.CreateConsultation(ctx, patientID, &consultation.CreateConsultationRequest{
+				DoctorID: doctorProviderID, ScheduledStart: &slot,
+			})
+			if cErr == nil && res != nil {
+				if !res.Price.Equal(decimal.NewFromInt(150000)) {
+					t.Errorf("expected doctor rate 150000, got %s", res.Price.String())
+				}
+				atomic.AddInt64(&okCount, 1)
+			} else if errors.Is(cErr, consultation.ErrQuotaExceeded) {
+				atomic.AddInt64(&quotaErrCount, 1)
+			}
+		}(i)
+	}
+	close(barrier)
+	wg.Wait()
+
+	if okCount != 2 || quotaErrCount != 4 {
+		t.Fatalf("expected 2 succeeded and 4 quota exceeded, got ok=%d quota=%d", okCount, quotaErrCount)
+	}
+
+	schedules, err := svc.GetDoctorSchedules(ctx, doctorProviderID, mondayTen.Format("2006-01-02"))
+	if err != nil || len(schedules) != 1 || schedules[0].BookedCount != 2 || schedules[0].RemainingQuota != 0 {
+		t.Fatalf("unexpected remaining quota after 2 bookings: %+v err=%v", schedules, err)
+	}
+
+	failSvc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, &failingPaymentInitiator{}, nil, cfg)
+	if _, err := failSvc.UpdateMySchedules(ctx, docSub, &consultation.UpsertDoctorSchedulesRequest{
+		Schedules: []consultation.UpsertScheduleItem{
+			{DayOfWeek: int(time.Tuesday), StartTime: "09:00", EndTime: "12:00", MaxQuota: 3, IsActive: true},
+		},
+	}); err != nil {
+		t.Fatalf("update tuesday schedule error: %v", err)
+	}
+	tueTen := jakartaWeekdayDateTime(time.Tuesday, 10)
+	if _, err := failSvc.CreateConsultation(ctx, patientID, &consultation.CreateConsultationRequest{
+		DoctorID: doctorProviderID, ScheduledStart: &tueTen,
+	}); err == nil {
+		t.Fatalf("expected error when snap payment fails")
 	}
 }

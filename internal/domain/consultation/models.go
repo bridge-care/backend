@@ -12,6 +12,8 @@ type Consultation struct {
 	ConsultationCode   string          `json:"consultation_code"`
 	PatientID          uuid.UUID       `json:"patient_id"`
 	DoctorID           uuid.UUID       `json:"doctor_id"`
+	DoctorName         *string         `json:"doctor_name,omitempty"`
+	PatientName        *string         `json:"patient_name,omitempty"`
 	ScheduledStart     *time.Time      `json:"scheduled_start,omitempty"`
 	ActualStartedAt    *time.Time      `json:"actual_started_at,omitempty"`
 	ActualEndedAt      *time.Time      `json:"actual_ended_at,omitempty"`
@@ -34,6 +36,30 @@ type Message struct {
 	SentAt         time.Time `json:"sent_at"`
 }
 
+type DoctorSchedule struct {
+	ID             uuid.UUID `json:"id"`
+	DoctorID       uuid.UUID `json:"doctor_id"`
+	DayOfWeek      int       `json:"day_of_week"`
+	StartTime      string    `json:"start_time"`
+	EndTime        string    `json:"end_time"`
+	MaxQuota       int       `json:"max_quota"`
+	IsActive       bool      `json:"is_active"`
+	BookedCount    int       `json:"booked_count"`
+	RemainingQuota int       `json:"remaining_quota"`
+}
+
+type UpsertScheduleItem struct {
+	DayOfWeek int    `json:"day_of_week"`
+	StartTime string `json:"start_time"`
+	EndTime   string `json:"end_time"`
+	MaxQuota  int    `json:"max_quota"`
+	IsActive  bool   `json:"is_active"`
+}
+
+type UpsertDoctorSchedulesRequest struct {
+	Schedules []UpsertScheduleItem `json:"schedules"`
+}
+
 type CreateConsultationRequest struct {
 	DoctorID       uuid.UUID  `json:"doctor_id"`
 	ScheduledStart *time.Time `json:"scheduled_start,omitempty"`
@@ -51,6 +77,12 @@ type CreateConsultationResponse struct {
 	Status           string                     `json:"status"`
 	Price            decimal.Decimal            `json:"price"`
 	PaymentDetails   ConsultationPaymentDetails `json:"payment_details"`
+}
+
+type EndConsultationResponse struct {
+	ConsultationID uuid.UUID `json:"consultation_id"`
+	Status         string    `json:"status"`
+	EndedAt        time.Time `json:"ended_at"`
 }
 
 type WSTicketResponse struct {
@@ -73,4 +105,18 @@ type ICEServerConfig struct {
 	URLs       []string `json:"urls"`
 	Username   string   `json:"username,omitempty"`
 	Credential string   `json:"credential,omitempty"`
+}
+
+type DoctorProviderInfo struct {
+	ProviderID uuid.UUID
+	UserID     uuid.UUID
+	FullName   string
+	HourlyRate decimal.Decimal
+	IsVerified bool
+}
+
+type CustomerContact struct {
+	FullName string
+	Email    string
+	Phone    string
 }

@@ -1,0 +1,204 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
+
+	"github.com/bridge-care/backend/internal/domain/consultation"
+	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/testutil"
+)
+
+func TestWorkerZSetWarningAndTerminationOnce(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
+	}
+
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	doctorProviderID := uuid.MustParse("21000000-0000-0000-0000-000000000002")
+	cID := uuid.New()
+	startedAt := time.Now().UTC().Add(-29 * time.Minute)
+	_, err := env.PGPool.Exec(ctx, `
+		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, actual_started_at, max_duration_seconds, price, status)
+		VALUES ($1, $2, $3, $4, $5, 1800, $6, 'ACTIVE')
+	`, cID, "TC-WK-"+cID.String()[:8], patientID, doctorProviderID, startedAt, decimal.NewFromInt(150000))
+	if err != nil {
+		t.Fatalf("insert consultation error: %v", err)
+	}
+
+	broker := realtime.NewBroker(env.RedisClient)
+	pubsub := broker.Subscribe(ctx, "consultation:channel:"+cID.String())
+	defer func() { _ = pubsub.Close() }()
+	_, _ = pubsub.Receive(ctx)
+
+	runner := NewRunner(env.PGPool, env.RedisClient, broker)
+	consultation.ScheduleSessionTimers(ctx, env.RedisClient, cID, startedAt, 1800)
+
+	runner.ProcessDueSchedules(ctx, startedAt.Add(1741*time.Second))
+	runner.ProcessDueSchedules(ctx, startedAt.Add(1745*time.Second))
+
+	ch := pubsub.Channel()
+	var warnings, terminations int
+	collectDeadline := time.After(400 * time.Millisecond)
+collectLoop1:
+	for {
+		select {
+		case msg := <-ch:
+			var envl realtime.EventEnvelope
+			if json.Unmarshal([]byte(msg.Payload), &envl) == nil && envl.Event == "SESSION_WARNING" {
+				warnings++
+			}
+		case <-collectDeadline:
+			break collectLoop1
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("expected exactly 1 SESSION_WARNING, got %d", warnings)
+	}
+
+	runner.ProcessDueSchedules(ctx, startedAt.Add(1800*time.Second))
+	collectDeadline2 := time.After(400 * time.Millisecond)
+collectLoop2:
+	for {
+		select {
+		case msg := <-ch:
+			var envl realtime.EventEnvelope
+			if json.Unmarshal([]byte(msg.Payload), &envl) == nil && envl.Event == "SESSION_TERMINATED" {
+				terminations++
+			}
+		case <-collectDeadline2:
+			break collectLoop2
+		}
+	}
+	if terminations != 1 {
+		t.Fatalf("expected exactly 1 SESSION_TERMINATED, got %d", terminations)
+	}
+
+	var status string
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM consultations WHERE id = $1", cID).Scan(&status)
+	if status != "CONSULTATION_ENDED" {
+		t.Fatalf("expected CONSULTATION_ENDED, got %s", status)
+	}
+}
+
+func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
+	}
+
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	nurseProviderID := uuid.MustParse("31000000-0000-0000-0000-000000000003")
+	doctorProviderID := uuid.MustParse("21000000-0000-0000-0000-000000000002")
+
+	start := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Hour)
+	bID := uuid.New()
+	_, err := env.PGPool.Exec(ctx, `
+		INSERT INTO home_care_bookings (id, booking_code, patient_id, healthcare_provider_id, booking_period, service_address, service_latitude, service_longitude, base_price, total_price, status)
+		VALUES ($1, $2, $3, $4, tstzrange($5, $6, '[)'), 'Jakarta', -6.2, 106.8, 200000, 200000, 'PENDING_PAYMENT')
+	`, bID, "HC-EXP-"+bID.String()[:8], patientID, nurseProviderID, start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("insert booking error: %v", err)
+	}
+	_, err = env.PGPool.Exec(ctx, `
+		INSERT INTO payments (id, order_id, booking_id, gross_amount, currency, transaction_status, expiry_time)
+		VALUES ($1, $2, $3, 200000, 'IDR', 'PENDING', NOW() - INTERVAL '1 minute')
+	`, uuid.New(), "ORDER-HC-EXP-"+bID.String()[:8], bID)
+	if err != nil {
+		t.Fatalf("insert expired payment error: %v", err)
+	}
+	lockKey := fmt.Sprintf("lock:slot:%s:%d", nurseProviderID.String(), start.Unix())
+	if err := env.RedisClient.Set(ctx, lockKey, bID.String(), 15*time.Minute).Err(); err != nil {
+		t.Fatalf("set slot lock error: %v", err)
+	}
+
+	instantWaitID := uuid.New()
+	instantOrderID := "ORDER-TC-INST-" + instantWaitID.String()[:8]
+	_, err = env.PGPool.Exec(ctx, `
+		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, max_duration_seconds, price, status)
+		VALUES ($1, $2, $3, $4, 1800, 150000, 'PAID_WAITING_DOCTOR')
+	`, instantWaitID, "TC-INST-"+instantWaitID.String()[:8], patientID, doctorProviderID)
+	if err != nil {
+		t.Fatalf("insert instant wait consultation error: %v", err)
+	}
+	_, err = env.PGPool.Exec(ctx, `
+		INSERT INTO payments (id, order_id, consultation_id, gross_amount, currency, transaction_status, settlement_time, expiry_time)
+		VALUES ($1, $2, $3, 150000, 'IDR', 'SETTLEMENT', NOW() - INTERVAL '11 minutes', NOW() + INTERVAL '5 minutes')
+	`, uuid.New(), instantOrderID, instantWaitID)
+	if err != nil {
+		t.Fatalf("insert instant payment error: %v", err)
+	}
+
+	futureWaitID := uuid.New()
+	futureOrderID := "ORDER-TC-FUT-" + futureWaitID.String()[:8]
+	_, err = env.PGPool.Exec(ctx, `
+		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, scheduled_start, max_duration_seconds, price, status)
+		VALUES ($1, $2, $3, $4, NOW() + INTERVAL '2 hours', 1800, 150000, 'PAID_WAITING_DOCTOR')
+	`, futureWaitID, "TC-FUT-"+futureWaitID.String()[:8], patientID, doctorProviderID)
+	if err != nil {
+		t.Fatalf("insert future consultation error: %v", err)
+	}
+	_, err = env.PGPool.Exec(ctx, `
+		INSERT INTO payments (id, order_id, consultation_id, gross_amount, currency, transaction_status, settlement_time, expiry_time)
+		VALUES ($1, $2, $3, 150000, 'IDR', 'SETTLEMENT', NOW() - INTERVAL '15 minutes', NOW() + INTERVAL '5 minutes')
+	`, uuid.New(), futureOrderID, futureWaitID)
+	if err != nil {
+		t.Fatalf("insert future payment error: %v", err)
+	}
+
+	activeID := uuid.New()
+	_, err = env.PGPool.Exec(ctx, `
+		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, actual_started_at, max_duration_seconds, price, status)
+		VALUES ($1, $2, $3, $4, NOW() - INTERVAL '5 minutes', 1800, 150000, 'ACTIVE')
+	`, activeID, "TC-REC-"+activeID.String()[:8], patientID, doctorProviderID)
+	if err != nil {
+		t.Fatalf("insert active consultation error: %v", err)
+	}
+
+	runner := NewRunner(env.PGPool, env.RedisClient, realtime.NewBroker(env.RedisClient))
+	runner.RunReconciliation(ctx)
+
+	var bookingStatus, instantStatus, futureStatus string
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", bID).Scan(&bookingStatus)
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM consultations WHERE id = $1", instantWaitID).Scan(&instantStatus)
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM consultations WHERE id = $1", futureWaitID).Scan(&futureStatus)
+
+	if bookingStatus != "EXPIRED" {
+		t.Fatalf("expected expired booking EXPIRED, got %s", bookingStatus)
+	}
+	if exists, _ := env.RedisClient.Exists(ctx, lockKey).Result(); exists != 0 {
+		t.Fatalf("expected expired booking slot lock %s to be deleted", lockKey)
+	}
+	if instantStatus != "REQUIRES_REFUND" {
+		t.Fatalf("expected waiting room SLA timeout REQUIRES_REFUND, got %s", instantStatus)
+	}
+	if futureStatus != "PAID_WAITING_DOCTOR" {
+		t.Fatalf("expected future scheduled consultation to remain PAID_WAITING_DOCTOR, got %s", futureStatus)
+	}
+
+	var reason, entryType string
+	var balance decimal.Decimal
+	err = env.PGPool.QueryRow(ctx, `
+		SELECT entry_type::text, reason_code, balance_after
+		FROM financial_ledger_entries
+		WHERE order_id = $1
+	`, instantOrderID).Scan(&entryType, &reason, &balance)
+	if err != nil || entryType != "CREDIT" || reason != "WAITING_ROOM_SLA_TIMEOUT" || !balance.Equal(decimal.NewFromInt(150000)) {
+		t.Fatalf("expected CREDIT WAITING_ROOM_SLA_TIMEOUT ledger entry, got err=%v type=%s reason=%s balance=%s", err, entryType, reason, balance)
+	}
+
+	zScore, zErr := env.RedisClient.ZScore(ctx, consultation.TerminationScheduleZSetKey, activeID.String()).Result()
+	if zErr != nil || zScore <= 0 {
+		t.Fatalf("expected recovered active session in termination ZSET, score=%v err=%v", zScore, zErr)
+	}
+}
