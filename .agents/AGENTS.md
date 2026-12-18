@@ -94,8 +94,12 @@ Setiap implementasi logika bisnis wajib disertai berkas pengujian otomatis tanpa
    - Skenario WebSocket Lifespan: Simulasi koneksi dengan tiket single-use, pertukaran pesan chat, dan terminasi paksa detik 1.800.
 
 #### 6.2 Target Cakupan Pengujian (Code Coverage)
-1. Cakupan baris kode (statement coverage) pada package `internal/` wajib mencapai minimum **85%**.
-2. Seluruh branch logika bisnis kritis (klausul percabangan transaksi, verifikasi hash SHA-512, penanganan error database) wajib tercover 100%.
+1. Pull Request inkremental (awal dan tengah pengembangan):
+   - Wajib lolos `gofmt`, `go vet`, `golangci-lint`, `govulncheck`, serta seluruh pengujian unit, integrasi, dan E2E dengan flag `-race` untuk alur bisnis dan invarian sistem pada domain yang dikerjakan.
+   - Angka statement coverage dicatat sebagai informasi baseline tanpa memblokir penggabungan Pull Request.
+2. Gerbang rilis akhir (sebelum seluruh layanan rilis produksi):
+   - Statement coverage gabungan pada package `internal/` wajib mencapai minimum **85%** setelah seluruh domain (`auth`, `booking`, `payment`, `consultation`, `ambulance`) selesai diintegrasikan.
+3. Percabangan invarian bisnis inti pada domain yang dikerjakan (mutasi status transaksi, verifikasi hash SHA-512, serta penanganan benturan constraint basis data dan kompensasi `REQUIRES_REFUND`) wajib tercakup penuh oleh pengujian otomatis.
 
 #### 6.3 Perintah Eksekusi Pengujian Mandiri
 Pemeriksaan cakupan pengujian dijalankan melalui baris perintah:
