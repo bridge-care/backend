@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
 )
 
 type mockBookingRepo struct {
@@ -78,10 +79,10 @@ func (m *mockBookingRepo) UpdateBookingStatus(ctx context.Context, id uuid.UUID,
 func TestListServicesAndProviders(t *testing.T) {
 	repo := &mockBookingRepo{
 		services: []ServiceCatalog{
-			{ID: uuid.New(), ServiceName: "Perawatan Luka", BaseRate: 200000},
+			{ID: uuid.New(), ServiceName: "Perawatan Luka", BaseRate: decimal.NewFromInt(200000)},
 		},
 		providers: []ProviderSummary{
-			{ProviderID: uuid.New(), FullName: "Ns. Ratna", HourlyRate: 200000, IsVerified: true},
+			{ProviderID: uuid.New(), FullName: "Ns. Ratna", HourlyRate: decimal.NewFromInt(200000), IsVerified: true},
 		},
 		bookings: make(map[uuid.UUID]*HomeCareBooking),
 	}
@@ -133,7 +134,7 @@ func TestConcurrentBookingSlotLock(t *testing.T) {
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		t.Skip("skipping redis concurrency test: redis not reachable")
 	}
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	providerID := uuid.New()
 	slotStart := time.Now().Add(24 * time.Hour).Truncate(time.Hour)
@@ -146,7 +147,7 @@ func TestConcurrentBookingSlotLock(t *testing.T) {
 
 	repo := &mockBookingRepo{
 		providers: []ProviderSummary{
-			{ProviderID: providerID, FullName: "Ns. Ratna", HourlyRate: 150000, IsVerified: true},
+			{ProviderID: providerID, FullName: "Ns. Ratna", HourlyRate: decimal.NewFromInt(150000), IsVerified: true},
 		},
 		bookings: make(map[uuid.UUID]*HomeCareBooking),
 	}

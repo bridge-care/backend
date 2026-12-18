@@ -34,7 +34,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("worker failed to connect redis: %v", err)
 	}
-	defer redisClient.Close()
+	defer func() { _ = redisClient.Close() }()
 
 	log.Printf("bridge care background worker started")
 

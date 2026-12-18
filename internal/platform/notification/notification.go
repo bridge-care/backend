@@ -46,7 +46,7 @@ func NewNotificationService(ctx context.Context, cfg Config, db *pgxpool.Pool) *
 
 	if cfg.FirebaseCredentialsFile != "" {
 		if _, err := os.Stat(cfg.FirebaseCredentialsFile); err == nil {
-			opt := option.WithCredentialsFile(cfg.FirebaseCredentialsFile)
+			opt := option.WithAuthCredentialsFile(option.ServiceAccount, cfg.FirebaseCredentialsFile)
 			app, err := firebase.NewApp(ctx, nil, opt)
 			if err != nil {
 				slog.Warn("firebase_app_init_failed", slog.String("error", err.Error()))
@@ -169,7 +169,7 @@ func (s *NotificationService) SendEmail(ctx context.Context, toEmail, subject, h
 
 		var msgBuilder strings.Builder
 		for k, v := range headers {
-			msgBuilder.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
+			_, _ = fmt.Fprintf(&msgBuilder, "%s: %s\r\n", k, v)
 		}
 		msgBuilder.WriteString("\r\n")
 		msgBuilder.WriteString(htmlBody)

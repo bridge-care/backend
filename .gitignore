@@ -15,3 +15,5 @@ credentials/*
 !credentials/**/.gitkeep
 uploads/*
 !uploads/**/.gitkeep
+coverage
+coverage.out

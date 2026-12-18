@@ -28,7 +28,7 @@ func TestFileStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	storage := NewFileStorage(tmpDir, "/uploads", 1024*1024)
 

@@ -7,14 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"strconv"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/midtrans/midtrans-go"
 	"github.com/midtrans/midtrans-go/snap"
 	"github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/platform/config"
 )
@@ -91,7 +90,10 @@ func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWe
 	if err != nil {
 		if errors.Is(err, ErrPaymentNotFound) {
 			now := time.Now()
-			amount, _ := strconv.ParseFloat(payload.GrossAmount, 64)
+			amount, parseErr := decimal.NewFromString(payload.GrossAmount)
+			if parseErr != nil {
+				return nil, fmt.Errorf("invalid gross_amount format: %w", parseErr)
+			}
 			p = &Payment{
 				ID:                uuid.New(),
 				OrderID:           payload.OrderID,
@@ -109,11 +111,11 @@ func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWe
 		}
 	}
 
-	amount, err := strconv.ParseFloat(payload.GrossAmount, 64)
+	amount, err := decimal.NewFromString(payload.GrossAmount)
 	if err != nil {
 		return nil, fmt.Errorf("invalid gross_amount format: %w", err)
 	}
-	if p.GrossAmount > 0 && math.Abs(amount-p.GrossAmount) > 0.01 {
+	if p.GrossAmount.IsPositive() && !amount.Equal(p.GrossAmount) {
 		return nil, ErrGrossAmountMismatch
 	}
 
@@ -122,7 +124,7 @@ func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWe
 	if payload.TransactionStatus == "settlement" || payload.TransactionStatus == "capture" {
 		if err := s.repo.ConfirmTargetEntity(ctx, p); err != nil {
 			_ = s.repo.MarkTargetRequiresRefund(ctx, p)
-			_ = s.repo.RecordLedgerEntry(ctx, &p.ID, p.OrderID, "DEBIT", amount, 0.0, "REFUND_PENDING", "Slot conflict during late settlement compensation")
+			_ = s.repo.RecordLedgerEntry(ctx, &p.ID, p.OrderID, "DEBIT", amount, decimal.Zero, "REFUND_PENDING", "Slot conflict during late settlement compensation")
 			_ = s.repo.RecordWebhookEvent(ctx, payload.OrderID, payload.TransactionStatus, payloadHash, payloadBytes)
 			_ = s.repo.UpdatePaymentStatus(ctx, p.OrderID, "REFUND", payload.PaymentType, &now)
 
@@ -202,7 +204,7 @@ func (s *paymentService) CreateSnapTransaction(ctx context.Context, req *CreateS
 		snapReq := &snap.Request{
 			TransactionDetails: midtrans.TransactionDetails{
 				OrderID:  req.OrderID,
-				GrossAmt: int64(req.GrossAmount),
+				GrossAmt: req.GrossAmount.Round(0).IntPart(),
 			},
 			CustomerDetail: &midtrans.CustomerDetails{
 				FName: req.Customer.FullName,

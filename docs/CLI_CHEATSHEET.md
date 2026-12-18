@@ -7,6 +7,7 @@ Dokumen ini memuat kumpulan perintah operasional yang sering digunakan untuk pen
 ## 1. Menjalankan Aplikasi di Lingkungan Lokal
 
 ### A. Menjalankan Server HTTP API
+Biner otomatis membaca berkas `.env` pada direktori kerja (contoh `HTTP_PORT=28480` pada `127.0.0.1:28480`):
 ```bash
 go run cmd/api/main.go
 ```
@@ -50,9 +51,17 @@ go test -v ./internal/domain/payment/...
 ```
 
 ### C. Menghasilkan Laporan Cakupan Kode ke Berkas
+Mode bawaan memakai kontainer terisolasi via `testcontainers-go`:
 ```bash
-go test -coverprofile=coverage.out ./...
+go test -v -race -coverprofile=coverage.out ./...
 go tool cover -func=coverage.out
+```
+
+Mode basis data dan Redis shared lokal (memakai `TEST_DATABASE_URL` dan `TEST_REDIS_URL` yang terisolasi pada basis data uji):
+```bash
+TEST_DATABASE_URL="postgres://bridgecare_user:<password>@127.0.0.1:5432/bridgecare_test?sslmode=disable" \
+TEST_REDIS_URL="redis://127.0.0.1:6379/8" \
+go test -v -race -coverprofile=coverage.out ./...
 ```
 
 ---
@@ -122,9 +131,9 @@ docker compose logs -f backend
 
 ---
 
-## 6. Analisis Kode Statis & Pemformatan (Linting & Formatting)
+## 6. Analisis Kode Statis, Keamanan Dependensi & Pemformatan
 
-### A. Pemformatan Kode Otomatis (gofmt & goimports)
+### A. Pemformatan Kode Otomatis (gofmt)
 ```bash
 gofmt -s -w .
 ```
@@ -132,6 +141,16 @@ gofmt -s -w .
 ### B. Analisis Kode Statis Bawaan (go vet)
 ```bash
 go vet ./...
+```
+
+### C. Linter Kualitas & Keamanan (golangci-lint)
+```bash
+golangci-lint run
+```
+
+### D. Pemindaian Kerentanan Dependensi (govulncheck)
+```bash
+govulncheck ./...
 ```
 
 ## 7. Pembuatan Dokumentasi OpenAPI / Swagger

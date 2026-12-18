@@ -7,7 +7,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
@@ -44,7 +43,7 @@ func NewFileStorage(baseDir, urlPath string, maxSize int64) *FileStorage {
 	if maxSize <= 0 {
 		maxSize = 5 * 1024 * 1024
 	}
-	_ = os.MkdirAll(baseDir, 0755)
+	_ = os.MkdirAll(baseDir, 0750)
 	return &FileStorage{
 		baseDir: baseDir,
 		urlPath: urlPath,
@@ -64,7 +63,7 @@ func (s *FileStorage) Save(fileHeader *multipart.FileHeader) (*UploadedFile, err
 	if err != nil {
 		return nil, err
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 
 	headerBytes := make([]byte, 512)
 	n, err := src.Read(headerBytes)
@@ -91,13 +90,18 @@ func (s *FileStorage) Save(fileHeader *multipart.FileHeader) (*UploadedFile, err
 
 	fileID := uuid.New()
 	targetFilename := fmt.Sprintf("%s%s", fileID.String(), ext)
-	targetPath := filepath.Join(s.baseDir, targetFilename)
 
-	dst, err := os.Create(targetPath)
+	root, err := os.OpenRoot(s.baseDir)
 	if err != nil {
 		return nil, ErrStorageOperation
 	}
-	defer dst.Close()
+	defer func() { _ = root.Close() }()
+
+	dst, err := root.Create(targetFilename)
+	if err != nil {
+		return nil, ErrStorageOperation
+	}
+	defer func() { _ = dst.Close() }()
 
 	if _, err := io.Copy(dst, src); err != nil {
 		return nil, ErrStorageOperation

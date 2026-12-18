@@ -9,6 +9,7 @@ Dokumen ini mendefinisikan struktur amplop JSON standar, format penomoran determ
 ```json
 {
   "success": true,
+  "message": "Request successful",
   "data": {},
   "meta": {
     "timestamp": "2026-10-10T08:19:55Z",
@@ -16,6 +17,8 @@ Dokumen ini mendefinisikan struktur amplop JSON standar, format penomoran determ
   }
 }
 ```
+
+Seluruh nilai nominal moneter pada payload JSON diserialisasi sebagai angka desimal presisi tetap tanpa aproksimasi biner `float64`.
 
 ### 2. Struktur Respons Kesalahan Global
 
@@ -64,6 +67,7 @@ Format Meta Pagination pada Respons Sukses:
 ```json
 {
   "success": true,
+  "message": "Records retrieved successfully",
   "data": [],
   "meta": {
     "page": 1,
@@ -81,10 +85,17 @@ Format Meta Pagination pada Respons Sukses:
 | Kode Kesalahan | HTTP Status | Keterangan Fungsional |
 | :--- | :--- | :--- |
 | `UNAUTHORIZED` | 401 | Kredensial tidak valid atau token otentikasi kedaluwarsa |
+| `INVALID_TOKEN_TYPE` | 401 | Jenis token tidak sesuai untuk rute otorisasi |
+| `TOKEN_REVOKED` | 401 | Token sesi sudah dicabut saat keluar dari aplikasi |
+| `INVALID_SIGNATURE` | 401 | Tanda tangan SHA-512 webhook pembayaran tidak sah atau kunci server kosong |
 | `FORBIDDEN` | 403 | Pengguna tidak memiliki hak akses role terhadap operasi |
 | `NOT_FOUND` | 404 | Entitas data yang dicari tidak ditemukan di basis data |
 | `VALIDATION_ERROR` | 422 | Format payload JSON tidak memenuhi spesifikasi skema |
 | `OUT_OF_SERVICE_AREA` | 422 | Titik koordinat jemput berada di luar batas operasional |
+| `GROSS_AMOUNT_MISMATCH` | 422 | Nilai nominal tagihan webhook berbeda dengan nilai pesanan |
 | `RESOURCE_CONFLICT` | 409 | Benturan konkurensi (slot terkunci atau sudah terisi) |
+| `SLOT_ALREADY_LOCKED` | 409 | Slot waktu tenaga medis sedang dikunci atau sudah terkonfirmasi |
 | `RATE_LIMIT_EXCEEDED`| 429 | Batas kuota panggilan per unit waktu terlampaui |
 | `INTERNAL_SERVER_ERROR` | 500 | Kegagalan runtime yang tidak tertangani di sisi backend |
+| `SERVICE_UNAVAILABLE` | 503 | Salah satu layanan inti basis data atau Redis tidak dapat dijangkau |
+| `AUTH_STORE_UNAVAILABLE` | 503 | Penyimpanan status pencabutan token Redis tidak dapat dijangkau |

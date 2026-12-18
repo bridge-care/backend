@@ -4,23 +4,24 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 )
 
 type Consultation struct {
-	ID                 uuid.UUID  `json:"id"`
-	ConsultationCode   string     `json:"consultation_code"`
-	PatientID          uuid.UUID  `json:"patient_id"`
-	DoctorID           uuid.UUID  `json:"doctor_id"`
-	ScheduledStart     *time.Time `json:"scheduled_start,omitempty"`
-	ActualStartedAt    *time.Time `json:"actual_started_at,omitempty"`
-	ActualEndedAt      *time.Time `json:"actual_ended_at,omitempty"`
-	MaxDurationSeconds int        `json:"max_duration_seconds"`
-	Price              float64    `json:"price"`
-	Status             string     `json:"status"`
-	MedicalSummary     *string    `json:"medical_summary,omitempty"`
-	PrescriptionData   any        `json:"prescription_data,omitempty"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
+	ID                 uuid.UUID       `json:"id"`
+	ConsultationCode   string          `json:"consultation_code"`
+	PatientID          uuid.UUID       `json:"patient_id"`
+	DoctorID           uuid.UUID       `json:"doctor_id"`
+	ScheduledStart     *time.Time      `json:"scheduled_start,omitempty"`
+	ActualStartedAt    *time.Time      `json:"actual_started_at,omitempty"`
+	ActualEndedAt      *time.Time      `json:"actual_ended_at,omitempty"`
+	MaxDurationSeconds int             `json:"max_duration_seconds"`
+	Price              decimal.Decimal `json:"price"`
+	Status             string          `json:"status"`
+	MedicalSummary     *string         `json:"medical_summary,omitempty"`
+	PrescriptionData   any             `json:"prescription_data,omitempty"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
 }
 
 type Message struct {
@@ -48,7 +49,7 @@ type CreateConsultationResponse struct {
 	ConsultationID   uuid.UUID                  `json:"consultation_id"`
 	ConsultationCode string                     `json:"consultation_code"`
 	Status           string                     `json:"status"`
-	Price            float64                    `json:"price"`
+	Price            decimal.Decimal            `json:"price"`
 	PaymentDetails   ConsultationPaymentDetails `json:"payment_details"`
 }
 

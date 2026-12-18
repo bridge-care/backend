@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 )
 
 type mockConsultationRepo struct {
@@ -91,8 +92,8 @@ func TestCreateConsultation(t *testing.T) {
 		t.Fatalf("expected PENDING_PAYMENT, got %s", res.Status)
 	}
 
-	if res.Price != 150000.00 {
-		t.Fatalf("expected price 150000, got %f", res.Price)
+	if !res.Price.Equal(decimal.NewFromInt(150000)) {
+		t.Fatalf("expected price 150000, got %s", res.Price.String())
 	}
 
 	c, err := svc.GetConsultation(context.Background(), res.ConsultationID)

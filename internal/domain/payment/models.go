@@ -4,24 +4,25 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 )
 
 type Payment struct {
-	ID                 uuid.UUID  `json:"id"`
-	OrderID            string     `json:"order_id"`
-	BookingID          *uuid.UUID `json:"booking_id,omitempty"`
-	ConsultationID     *uuid.UUID `json:"consultation_id,omitempty"`
-	AmbulanceRequestID *uuid.UUID `json:"ambulance_request_id,omitempty"`
-	GrossAmount        float64    `json:"gross_amount"`
-	Currency           string     `json:"currency"`
-	PaymentType        *string    `json:"payment_type,omitempty"`
-	TransactionStatus  string     `json:"transaction_status"`
-	PaymentToken       *string    `json:"payment_token,omitempty"`
-	RedirectURL        *string    `json:"redirect_url,omitempty"`
-	SettlementTime     *time.Time `json:"settlement_time,omitempty"`
-	ExpiryTime         time.Time  `json:"expiry_time"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
+	ID                 uuid.UUID       `json:"id"`
+	OrderID            string          `json:"order_id"`
+	BookingID          *uuid.UUID      `json:"booking_id,omitempty"`
+	ConsultationID     *uuid.UUID      `json:"consultation_id,omitempty"`
+	AmbulanceRequestID *uuid.UUID      `json:"ambulance_request_id,omitempty"`
+	GrossAmount        decimal.Decimal `json:"gross_amount"`
+	Currency           string          `json:"currency"`
+	PaymentType        *string         `json:"payment_type,omitempty"`
+	TransactionStatus  string          `json:"transaction_status"`
+	PaymentToken       *string         `json:"payment_token,omitempty"`
+	RedirectURL        *string         `json:"redirect_url,omitempty"`
+	SettlementTime     *time.Time      `json:"settlement_time,omitempty"`
+	ExpiryTime         time.Time       `json:"expiry_time"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
 }
 
 type MidtransWebhookPayload struct {
@@ -44,11 +45,11 @@ type WebhookProcessingResult struct {
 }
 
 type CreateSnapTokenRequest struct {
-	OrderID            string     `json:"order_id"`
-	BookingID          *uuid.UUID `json:"booking_id,omitempty"`
-	ConsultationID     *uuid.UUID `json:"consultation_id,omitempty"`
-	AmbulanceRequestID *uuid.UUID `json:"ambulance_request_id,omitempty"`
-	GrossAmount        float64    `json:"gross_amount"`
+	OrderID            string          `json:"order_id"`
+	BookingID          *uuid.UUID      `json:"booking_id,omitempty"`
+	ConsultationID     *uuid.UUID      `json:"consultation_id,omitempty"`
+	AmbulanceRequestID *uuid.UUID      `json:"ambulance_request_id,omitempty"`
+	GrossAmount        decimal.Decimal `json:"gross_amount"`
 	Customer           struct {
 		FullName string `json:"full_name"`
 		Email    string `json:"email"`

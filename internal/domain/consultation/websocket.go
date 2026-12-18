@@ -200,10 +200,10 @@ func (h *Hub) HandleIncomingMessage(ctx context.Context, client *Client, raw []b
 	}
 }
 
-func (c *Client) ReadPump() {
+func (c *Client) ReadPump(ctx context.Context) {
 	defer func() {
 		c.Hub.unregister <- c
-		c.Conn.Close()
+		_ = c.Conn.Close()
 	}()
 
 	c.Conn.SetReadLimit(512 * 1024)
@@ -218,7 +218,7 @@ func (c *Client) ReadPump() {
 		if err != nil {
 			break
 		}
-		c.Hub.HandleIncomingMessage(context.Background(), c, message)
+		c.Hub.HandleIncomingMessage(ctx, c, message)
 	}
 }
 
@@ -226,7 +226,7 @@ func (c *Client) WritePump() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer func() {
 		ticker.Stop()
-		c.Conn.Close()
+		_ = c.Conn.Close()
 	}()
 
 	for {
@@ -293,5 +293,5 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	client.Hub.register <- client
 
 	go client.WritePump()
-	go client.ReadPump()
+	go client.ReadPump(context.WithoutCancel(r.Context()))
 }

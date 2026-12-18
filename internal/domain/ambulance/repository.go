@@ -39,7 +39,7 @@ func (r *postgresRepository) FindAndLockNearestFleet(ctx context.Context, lon fl
 	if err != nil {
 		return nil, "", "", fmt.Errorf("begin tx error: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	query := `
 		SELECT f.id, f.vehicle_plate_number, f.model_name, f.driver_id, f.operational_status,
@@ -222,7 +222,7 @@ func (r *postgresRepository) InsertTelemetry(ctx context.Context, fleetID uuid.U
 	if err != nil {
 		return fmt.Errorf("begin telemetry tx error: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	insertQuery := `
 		INSERT INTO ambulance_telemetry_locations (id, fleet_id, location, latitude, longitude, recorded_at)

@@ -3,8 +3,8 @@ package database
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -12,7 +12,8 @@ import (
 )
 
 func RunMigrations(ctx context.Context, pool *pgxpool.Pool, migrationsDir string) error {
-	entries, err := os.ReadDir(migrationsDir)
+	dirFS := os.DirFS(migrationsDir)
+	entries, err := fs.ReadDir(dirFS, ".")
 	if err != nil {
 		return fmt.Errorf("read migrations directory error: %w", err)
 	}
@@ -26,8 +27,7 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool, migrationsDir string
 	sort.Strings(upFiles)
 
 	for _, fileName := range upFiles {
-		filePath := filepath.Join(migrationsDir, fileName)
-		content, err := os.ReadFile(filePath)
+		content, err := fs.ReadFile(dirFS, fileName)
 		if err != nil {
 			return fmt.Errorf("read migration file %s error: %w", fileName, err)
 		}
