@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 )
 
 type Entry struct {
@@ -152,8 +153,8 @@ func FormatBookingCreated(patientName, serviceName, providerName string) string 
 	return fmt.Sprintf("Pasien %s melakukan reservasi layanan %s untuk perawat/nakes %s", patientName, serviceName, providerName)
 }
 
-func FormatPaymentSettled(payerName string, amount float64, orderID string) string {
-	return fmt.Sprintf("Pembayaran tagihan pesanan %s senilai Rp %.2f berhasil diverifikasi untuk %s", orderID, amount, payerName)
+func FormatPaymentSettled(payerName string, amount decimal.Decimal, orderID string) string {
+	return fmt.Sprintf("Pembayaran tagihan pesanan %s senilai Rp %s berhasil diverifikasi untuk %s", orderID, amount.StringFixed(2), payerName)
 }
 
 func FormatNakesVerified(adminName, nakesName, role string) string {

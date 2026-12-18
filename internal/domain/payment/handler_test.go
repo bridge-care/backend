@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/platform/middleware"
 )
@@ -35,7 +36,7 @@ func (m *mockPaymentService) GetPayment(ctx context.Context, orderID string) (*P
 	return &Payment{
 		ID:                uuid.New(),
 		OrderID:           orderID,
-		GrossAmount:       150000,
+		GrossAmount:       decimal.NewFromInt(150000),
 		TransactionStatus: "SETTLEMENT",
 	}, nil
 }
@@ -61,7 +62,7 @@ func TestPaymentHandler(t *testing.T) {
 
 	snapBody, _ := json.Marshal(CreateSnapTokenRequest{
 		OrderID:     "ORDER-02",
-		GrossAmount: 200000,
+		GrossAmount: decimal.NewFromInt(200000),
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/payments/snap-token", bytes.NewReader(snapBody))
 	claims := &middleware.UserClaims{UserID: uuid.New().String(), Role: "PATIENT"}

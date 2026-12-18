@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
 )
 
 var (
@@ -51,7 +52,7 @@ func (s *consultationService) CreateConsultation(ctx context.Context, patientID 
 	code := fmt.Sprintf("TC-%s-%s", now.Format("20060102"), consultationID.String()[:8])
 	orderID := fmt.Sprintf("ORDER-%s", code)
 
-	price := 150000.00
+	price := decimal.NewFromInt(150000)
 	c := &Consultation{
 		ID:                 consultationID,
 		ConsultationCode:   code,

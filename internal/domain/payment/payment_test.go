@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/platform/config"
 )
@@ -52,7 +53,7 @@ func (m *mockPaymentRepo) RecordWebhookEvent(ctx context.Context, orderID string
 	return nil
 }
 
-func (m *mockPaymentRepo) RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount float64, balanceAfter float64, reasonCode string, desc string) error {
+func (m *mockPaymentRepo) RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount decimal.Decimal, balanceAfter decimal.Decimal, reasonCode string, desc string) error {
 	m.ledger = append(m.ledger, reasonCode)
 	return nil
 }
@@ -145,7 +146,7 @@ func TestGrossAmountMismatch(t *testing.T) {
 			"ORDER-MISMATCH": {
 				ID:                pID,
 				OrderID:           "ORDER-MISMATCH",
-				GrossAmount:       200000,
+				GrossAmount:       decimal.NewFromInt(200000),
 				TransactionStatus: "PENDING",
 			},
 		},
@@ -179,7 +180,7 @@ func TestSlotConflictTriggersRefundCompensation(t *testing.T) {
 				ID:                uuid.New(),
 				OrderID:           "ORDER-CONFLICT",
 				BookingID:         &bID,
-				GrossAmount:       250000,
+				GrossAmount:       decimal.NewFromInt(250000),
 				TransactionStatus: "PENDING",
 			},
 		},

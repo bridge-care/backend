@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 )
 
 var (
@@ -21,7 +22,7 @@ type Repository interface {
 	UpdatePaymentStatus(ctx context.Context, orderID string, status string, paymentType string, settlementTime *time.Time) error
 	IsWebhookProcessed(ctx context.Context, orderID string, status string) (bool, error)
 	RecordWebhookEvent(ctx context.Context, orderID string, status string, payloadHash string, rawPayload []byte) error
-	RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount float64, balanceAfter float64, reasonCode string, desc string) error
+	RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount decimal.Decimal, balanceAfter decimal.Decimal, reasonCode string, desc string) error
 	ConfirmTargetEntity(ctx context.Context, p *Payment) error
 	MarkTargetRequiresRefund(ctx context.Context, p *Payment) error
 	GetBookingSlotInfo(ctx context.Context, bookingID uuid.UUID) (uuid.UUID, time.Time, error)
@@ -151,7 +152,7 @@ func (r *postgresRepository) RecordWebhookEvent(ctx context.Context, orderID str
 	return nil
 }
 
-func (r *postgresRepository) RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount float64, balanceAfter float64, reasonCode string, desc string) error {
+func (r *postgresRepository) RecordLedgerEntry(ctx context.Context, paymentID *uuid.UUID, orderID string, entryType string, amount decimal.Decimal, balanceAfter decimal.Decimal, reasonCode string, desc string) error {
 	query := `
 		INSERT INTO financial_ledger_entries (id, payment_id, order_id, entry_type, amount, balance_after, reason_code, description, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)

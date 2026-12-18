@@ -12,6 +12,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	"github.com/jackc/pgx/v5/pgxpool"
+	goredis "github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 
 	"github.com/bridge-care/backend/internal/domain/ambulance"
@@ -31,38 +34,65 @@ import (
 	"github.com/bridge-care/backend/internal/platform/storage"
 )
 
+type domainHandlers struct {
+	auth         *auth.Handler
+	booking      *booking.Handler
+	consultation *consultation.Handler
+	ambulance    *ambulance.Handler
+	payment      *payment.Handler
+	storage      *storage.Handler
+	audit        *audit.AuditService
+}
+
 func main() {
+	decimal.MarshalJSONWithoutQuotes = true
 	cfg := config.Load()
 	logger.Setup(cfg.AppEnv)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	pgPool, redisClient := initDependencies(ctx, cfg)
+	defer pgPool.Close()
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			logger.Warn("redis close error", "error", err.Error())
+		}
+	}()
+
+	handlers := wireDomains(ctx, cfg, pgPool, redisClient)
+	router := buildRouter(cfg, pgPool, redisClient, handlers)
+	serveWithGracefulShutdown(cfg.HTTPPort, router)
+}
+
+func initDependencies(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, *goredis.Client) {
 	pgPool, err := database.NewPostgresPool(ctx, cfg.DatabaseURL)
 	if err != nil {
-		logger.Warn("postgres pool initialization failed", "error", err.Error())
-	} else {
-		defer pgPool.Close()
-		logger.Info("postgres connection pool initialized successfully")
-
-		if err := database.RunMigrations(ctx, pgPool, "migrations"); err != nil {
-			logger.Warn("database migrations execution skipped or errored", "error", err.Error())
-		} else {
-			logger.Info("database migrations applied successfully")
-		}
+		logger.Error("postgres initialization failed", "error", err.Error())
+		os.Exit(1)
 	}
+	logger.Info("postgres connection pool initialized successfully")
+
+	if migErr := database.RunMigrations(ctx, pgPool, "migrations"); migErr != nil {
+		pgPool.Close()
+		logger.Error("database migrations failed", "error", migErr.Error())
+		os.Exit(1)
+	}
+	logger.Info("database migrations applied successfully")
 
 	redisClient, err := redis.NewRedisClient(ctx, cfg.RedisURL)
 	if err != nil {
-		logger.Warn("redis client initialization failed", "error", err.Error())
-	} else {
-		defer redisClient.Close()
-		logger.Info("redis client initialized successfully")
+		pgPool.Close()
+		logger.Error("redis initialization failed", "error", err.Error())
+		os.Exit(1)
 	}
+	logger.Info("redis client initialized successfully")
+	return pgPool, redisClient
+}
 
+func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client) *domainHandlers {
 	auditService := audit.NewAuditService(pgPool)
-
-	notifCfg := notification.Config{
+	_ = notification.NewNotificationService(ctx, notification.Config{
 		FirebaseCredentialsFile: cfg.FirebaseCredentialsFile,
 		SMTPHost:                cfg.SMTPHost,
 		SMTPPort:                cfg.SMTPPort,
@@ -70,39 +100,30 @@ func main() {
 		SMTPPassword:            cfg.SMTPPassword,
 		SMTPFromEmail:           cfg.SMTPFromEmail,
 		SMTPFromName:            cfg.SMTPFromName,
-	}
-	notifService := notification.NewNotificationService(ctx, notifCfg, pgPool)
-	_ = notifService
+	}, pgPool)
 
 	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/uploads", 5*1024*1024)
-	storageHandler := storage.NewHandler(fileStorage)
-
-	authRepo := auth.NewRepository(pgPool)
-	authService := auth.NewService(authRepo, cfg)
-	authHandler := auth.NewHandler(authService)
-
-	paymentRepo := payment.NewRepository(pgPool)
-	paymentService := payment.NewService(paymentRepo, cfg, redisClient)
-	paymentHandler := payment.NewHandler(paymentService)
-
-	bookingRepo := booking.NewRepository(pgPool)
-	bookingService := booking.NewService(bookingRepo, redisClient, paymentService)
-	bookingHandler := booking.NewHandler(bookingService)
-
-	realtimeBroker := realtime.NewBroker(redisClient)
-
-	consultationRepo := consultation.NewRepository(pgPool)
-	consultationService := consultation.NewService(consultationRepo, redisClient)
-	wsHub := consultation.NewHub(consultationService, realtimeBroker)
+	authService := auth.NewService(auth.NewRepository(pgPool), cfg)
+	paymentService := payment.NewService(payment.NewRepository(pgPool), cfg, redisClient)
+	bookingService := booking.NewService(booking.NewRepository(pgPool), redisClient, paymentService)
+	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient)
+	wsHub := consultation.NewHub(consultationService, realtime.NewBroker(redisClient))
 	go wsHub.Run()
-	consultationHandler := consultation.NewHandler(consultationService, wsHub)
+	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool))
 
-	ambulanceRepo := ambulance.NewRepository(pgPool)
-	ambulanceService := ambulance.NewService(ambulanceRepo)
-	ambulanceHandler := ambulance.NewHandler(ambulanceService)
+	return &domainHandlers{
+		auth:         auth.NewHandler(authService),
+		booking:      booking.NewHandler(bookingService),
+		consultation: consultation.NewHandler(consultationService, wsHub),
+		ambulance:    ambulance.NewHandler(ambulanceService),
+		payment:      payment.NewHandler(paymentService),
+		storage:      storage.NewHandler(fileStorage),
+		audit:        auditService,
+	}
+}
 
+func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, h *domainHandlers) *chi.Mux {
 	r := chi.NewRouter()
-
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Logger)
 	r.Use(chimiddleware.Recoverer)
@@ -115,23 +136,51 @@ func main() {
 		MaxAge:           300,
 	}))
 
-	r.Get("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+	r.Get("/api/v1/health", newHealthHandler(
+		func(ctx context.Context) error { return pgPool.Ping(ctx) },
+		func(ctx context.Context) error { return redisClient.Ping(ctx).Err() },
+	))
+	registerSwaggerRoutes(r)
+
+	authMiddleware := middleware.Authenticate(cfg.JWTSecret)
+	h.auth.RegisterRoutes(r, authMiddleware)
+	h.booking.RegisterRoutes(r, authMiddleware)
+	h.consultation.RegisterRoutes(r, authMiddleware)
+	h.ambulance.RegisterRoutes(r, authMiddleware)
+	h.payment.RegisterRoutes(r, authMiddleware)
+	h.storage.RegisterRoutes(r, authMiddleware)
+
+	r.Route("/api/v1/admin/audit-logs", func(sub chi.Router) {
+		sub.Use(authMiddleware, middleware.RequireRole("ADMIN"))
+		sub.Get("/", auditLogsHandler(h.audit))
+	})
+	return r
+}
+
+func newHealthHandler(pgCheck func(context.Context) error, redisCheck func(context.Context) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		pgStatus := "up"
-		if pgPool == nil || pgPool.Ping(r.Context()) != nil {
+		if pgCheck == nil || pgCheck(r.Context()) != nil {
 			pgStatus = "down"
 		}
 		redisStatus := "up"
-		if redisClient == nil || redisClient.Ping(r.Context()).Err() != nil {
+		if redisCheck == nil || redisCheck(r.Context()) != nil {
 			redisStatus = "down"
 		}
-
-		response.Success(w, http.StatusOK, "Bridge Care API is healthy", map[string]any{
+		status := map[string]string{
 			"postgres": pgStatus,
 			"redis":    redisStatus,
 			"version":  "1.0.0",
-		})
-	})
+		}
+		if pgStatus != "up" || redisStatus != "up" {
+			response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "One or more core dependencies are unavailable", status)
+			return
+		}
+		response.Success(w, http.StatusOK, "Bridge Care API is healthy", status)
+	}
+}
 
+func registerSwaggerRoutes(r *chi.Mux) {
 	r.Get("/swagger/doc.json", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "docs/swagger/swagger.json")
 	})
@@ -139,53 +188,47 @@ func main() {
 		http.Redirect(w, r, "/swagger/index.html", http.StatusMovedPermanently)
 	})
 	r.Get("/swagger/*", httpSwagger.Handler(httpSwagger.URL("/swagger/doc.json")))
+}
 
-	authMiddleware := middleware.Authenticate(cfg.JWTSecret)
+func auditLogsHandler(auditService *audit.AuditService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		limit := parseQueryInt(r.URL.Query().Get("limit"), 50, 1)
+		offset := parseQueryInt(r.URL.Query().Get("offset"), 0, 0)
+		records, err := auditService.List(r.Context(), limit, offset)
+		if err != nil {
+			response.Error(w, http.StatusInternalServerError, "AUDIT_QUERY_FAILED", err.Error(), nil)
+			return
+		}
+		response.Success(w, http.StatusOK, "Audit logs retrieved", records)
+	}
+}
 
-	authHandler.RegisterRoutes(r, authMiddleware)
-	bookingHandler.RegisterRoutes(r, authMiddleware)
-	consultationHandler.RegisterRoutes(r, authMiddleware)
-	ambulanceHandler.RegisterRoutes(r, authMiddleware)
-	paymentHandler.RegisterRoutes(r, authMiddleware)
-	storageHandler.RegisterRoutes(r, authMiddleware)
+func parseQueryInt(raw string, fallback int, minVal int) int {
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < minVal {
+		return fallback
+	}
+	return parsed
+}
 
-	r.Route("/api/v1/admin/audit-logs", func(sub chi.Router) {
-		sub.Use(authMiddleware, middleware.RequireRole("ADMIN"))
-		sub.Get("/", func(w http.ResponseWriter, r *http.Request) {
-			limit := 50
-			offset := 0
-			if val := r.URL.Query().Get("limit"); val != "" {
-				if parsed, err := strconv.Atoi(val); err == nil && parsed > 0 {
-					limit = parsed
-				}
-			}
-			if val := r.URL.Query().Get("offset"); val != "" {
-				if parsed, err := strconv.Atoi(val); err == nil && parsed >= 0 {
-					offset = parsed
-				}
-			}
-			records, err := auditService.List(r.Context(), limit, offset)
-			if err != nil {
-				response.Error(w, http.StatusInternalServerError, "AUDIT_QUERY_FAILED", err.Error(), nil)
-				return
-			}
-			response.Success(w, http.StatusOK, "Audit logs retrieved", records)
-		})
-	})
-
+func serveWithGracefulShutdown(port string, handler http.Handler) {
 	server := &http.Server{
-		Addr:         ":" + cfg.HTTPPort,
-		Handler:      r,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:              ":" + port,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	stopChan := make(chan os.Signal, 1)
 	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		logger.Info("bridge care HTTP server listening", "port", cfg.HTTPPort)
+		logger.Info("bridge care HTTP server listening", "port", port)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("listen and serve error", "error", err.Error())
 		}
@@ -200,6 +243,5 @@ func main() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("server forced to shutdown", "error", err.Error())
 	}
-
 	logger.Info("bridge care HTTP server exited gracefully")
 }

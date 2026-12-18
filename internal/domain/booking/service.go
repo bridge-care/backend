@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/payment"
 )
@@ -70,11 +71,11 @@ func (s *bookingService) CreateBooking(ctx context.Context, patientID uuid.UUID,
 		}
 	}
 
-	durationHours := math.Ceil(req.EndTime.Sub(req.StartTime).Hours())
+	durationHours := int64(math.Ceil(req.EndTime.Sub(req.StartTime).Hours()))
 	if durationHours < 1 {
 		durationHours = 1
 	}
-	totalPrice := provider.HourlyRate * durationHours
+	totalPrice := provider.HourlyRate.Mul(decimal.NewFromInt(durationHours))
 
 	now := time.Now()
 	bookingID := uuid.New()

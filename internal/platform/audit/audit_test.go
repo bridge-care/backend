@@ -3,6 +3,8 @@ package audit
 import (
 	"strings"
 	"testing"
+
+	"github.com/shopspring/decimal"
 )
 
 func TestNarrativeFormatters(t *testing.T) {
@@ -11,7 +13,7 @@ func TestNarrativeFormatters(t *testing.T) {
 		t.Fatalf("unexpected booking narrative: %s", bDesc)
 	}
 
-	pDesc := FormatPaymentSettled("Siti", 150000, "ORDER-123")
+	pDesc := FormatPaymentSettled("Siti", decimal.NewFromInt(150000), "ORDER-123")
 	if !strings.Contains(pDesc, "Siti") || !strings.Contains(pDesc, "ORDER-123") {
 		t.Fatalf("unexpected payment narrative: %s", pDesc)
 	}

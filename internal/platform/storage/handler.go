@@ -26,6 +26,7 @@ func (h *Handler) RegisterRoutes(r chi.Router, authMiddleware func(http.Handler)
 }
 
 func (h *Handler) UploadDocument(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, h.storage.maxSize+4096)
 	if err := r.ParseMultipartForm(h.storage.maxSize); err != nil {
 		response.Error(w, http.StatusBadRequest, "FILE_TOO_LARGE", "Uploaded file exceeds maximum limit of 5MB", nil)
 		return

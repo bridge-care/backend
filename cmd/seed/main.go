@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/bridge-care/backend/internal/platform/config"
@@ -71,8 +72,8 @@ func main() {
 		VALUES ($1, $2, $3, $4, $5, $6, true, $7, $7)
 		ON CONFLICT (user_id) DO NOTHING
 	`
-	_, _ = pool.Exec(ctx, insertProvider, doctorProviderID, doctorUserID, "STR-DOC-001122", "SIP-DOC-001122", "Spesialis Penyakit Dalam", 150000.00, now)
-	_, _ = pool.Exec(ctx, insertProvider, nurseProviderID, nurseUserID, "STR-NURSE-998877", "SIP-NURSE-998877", "Perawat Medis & Luka", 200000.00, now)
+	_, _ = pool.Exec(ctx, insertProvider, doctorProviderID, doctorUserID, "STR-DOC-001122", "SIP-DOC-001122", "Spesialis Penyakit Dalam", decimal.NewFromInt(150000), now)
+	_, _ = pool.Exec(ctx, insertProvider, nurseProviderID, nurseUserID, "STR-NURSE-998877", "SIP-NURSE-998877", "Perawat Medis & Luka", decimal.NewFromInt(200000), now)
 
 	insertFleet := `
 		INSERT INTO ambulance_fleets (
@@ -96,9 +97,9 @@ func main() {
 		VALUES ($1, $2, $3, $4, $5, true, $6, $6)
 		ON CONFLICT (service_name) DO NOTHING
 	`
-	_, _ = pool.Exec(ctx, insertService, service1ID, "Perawatan Luka Medis Pasca Operasi", "Nursing", "Perawatan luka steril dan penggantian perban di rumah", 180000.00, now)
-	_, _ = pool.Exec(ctx, insertService, service2ID, "Kunjungan Dokter Umum ke Rumah", "General Medical", "Pemeriksaan medis umum dan evaluasi kesehatan berkala", 250000.00, now)
-	_, _ = pool.Exec(ctx, insertService, service3ID, "Fisioterapi & Pemulihan Stroke", "Physiotherapy", "Sesi fisioterapi terpandu rehabilitasi fisik", 220000.00, now)
+	_, _ = pool.Exec(ctx, insertService, service1ID, "Perawatan Luka Medis Pasca Operasi", "Nursing", "Perawatan luka steril dan penggantian perban di rumah", decimal.NewFromInt(180000), now)
+	_, _ = pool.Exec(ctx, insertService, service2ID, "Kunjungan Dokter Umum ke Rumah", "General Medical", "Pemeriksaan medis umum dan evaluasi kesehatan berkala", decimal.NewFromInt(250000), now)
+	_, _ = pool.Exec(ctx, insertService, service3ID, "Fisioterapi & Pemulihan Stroke", "Physiotherapy", "Sesi fisioterapi terpandu rehabilitasi fisik", decimal.NewFromInt(220000), now)
 
 	insertProviderService := `
 		INSERT INTO provider_services (provider_id, service_id, custom_rate, created_at)

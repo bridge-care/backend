@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/platform/middleware"
 )
@@ -33,7 +34,7 @@ func (m *mockConsultationService) CreateConsultation(ctx context.Context, patien
 		ConsultationID:   uuid.New(),
 		ConsultationCode: "TC-001",
 		Status:           "PENDING_PAYMENT",
-		Price:            150000,
+		Price:            decimal.NewFromInt(150000),
 	}, nil
 }
 

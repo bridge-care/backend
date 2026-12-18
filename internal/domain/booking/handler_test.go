@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/platform/middleware"
 )
@@ -33,7 +34,7 @@ func (m *mockBookingService) CreateBooking(ctx context.Context, patientID uuid.U
 		BookingID:   uuid.New(),
 		BookingCode: "HC-20261010-001",
 		Status:      "PENDING_PAYMENT",
-		TotalPrice:  200000,
+		TotalPrice:  decimal.NewFromInt(200000),
 	}, nil
 }
 
@@ -56,10 +57,10 @@ func TestBookingHandler(t *testing.T) {
 	pID := uuid.New()
 	svc := &mockBookingService{
 		services: []ServiceCatalog{
-			{ID: uuid.New(), ServiceName: "Perawatan Luka", BaseRate: 150000},
+			{ID: uuid.New(), ServiceName: "Perawatan Luka", BaseRate: decimal.NewFromInt(150000)},
 		},
 		providers: []ProviderSummary{
-			{ProviderID: pID, FullName: "Ns. Ratna", HourlyRate: 200000},
+			{ProviderID: pID, FullName: "Ns. Ratna", HourlyRate: decimal.NewFromInt(200000)},
 		},
 		booking: &HomeCareBooking{
 			ID:          bID,
