@@ -225,6 +225,52 @@ func TestBookingStatusLifecycleAndSummary(t *testing.T) {
 	}
 }
 
+type failingPaymentInitiator struct{}
+
+func (f *failingPaymentInitiator) CreateSnapTransaction(_ context.Context, _ *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+	return nil, errors.New("gateway down")
+}
+
+func TestSnapFailureRollbackAndSummaryValidation(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
+	}
+	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &failingPaymentInitiator{})
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	nurseProviderID := uuid.MustParse("31000000-0000-0000-0000-000000000003")
+
+	start := jakartaTomorrowHour(8)
+	if _, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta",
+	}); err == nil {
+		t.Fatalf("expected error when snap initiator fails")
+	}
+	key := fmt.Sprintf("lock:slot:%s:%d", nurseProviderID, start.UTC().Unix())
+	if exists, _ := env.RedisClient.Exists(ctx, key).Result(); exists != 0 {
+		t.Fatalf("expected slot Redis lock released after snap initiation failure")
+	}
+
+	missingService := uuid.New()
+	if _, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, ServiceID: &missingService, StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta",
+	}); !errors.Is(err, booking.ErrServiceNotFound) {
+		t.Fatalf("expected ErrServiceNotFound, got %v", err)
+	}
+
+	nurseSub := authz.Subject{UserID: uuid.MustParse("30000000-0000-0000-0000-000000000003"), ProviderID: &nurseProviderID, Role: "NURSE", IsVerified: true}
+	_, _ = env.PGPool.Exec(ctx, "UPDATE home_care_bookings SET status = 'IN_SERVICE' WHERE patient_id = $1", patientID)
+	var bID uuid.UUID
+	_ = env.PGPool.QueryRow(ctx, "SELECT id FROM home_care_bookings WHERE patient_id = $1 LIMIT 1", patientID).Scan(&bID)
+	badO2 := 150
+	if _, err := svc.CreateActionSummary(ctx, nurseSub, bID, &booking.CreateSummaryRequest{
+		BloodPressure: "120/80", HeartRateBPM: 75, TemperatureCelsius: decimal.RequireFromString("36.5"), OxygenSaturation: &badO2, ClinicalNotes: "Note",
+	}); !errors.Is(err, booking.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid oxygen saturation, got %v", err)
+	}
+}
+
 func createExtraPatient(ctx context.Context, t *testing.T, env *testutil.TestEnv, id uuid.UUID) {
 	t.Helper()
 	hash, _ := bcrypt.GenerateFromPassword([]byte("Pass1234!"), bcrypt.MinCost)

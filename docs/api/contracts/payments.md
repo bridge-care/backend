@@ -1,8 +1,7 @@
-# Kontrak API: Webhook Pembayaran Midtrans
+# Kontrak API: Pembayaran & Webhook Midtrans
 
-## Endpoint: POST /api/v1/payments/midtrans-webhook
-
-Menerima callback asinkron notifikasi transaksi pembayaran dari Midtrans.
+## 1. POST /api/v1/payments/midtrans-webhook
+Menerima callback asinkron notifikasi transaksi pembayaran dari Midtrans. Titik akhir alias `/api/v1/payments/webhooks/midtrans` juga dilayani oleh handler yang sama. Verifikasi SHA-512 bersifat wajib (`HTTP 401` apabila `signature_key` tidak cocok atau kunci server kosong) serta mengembalikan `HTTP 404` untuk `order_id` yang tidak terdaftar dan `HTTP 422` bila nominal `gross_amount` tidak cocok secara eksak.
 
 Request Headers:
 ```text
@@ -29,6 +28,7 @@ Response (200 OK - Mutasi Berhasil):
 ```json
 {
   "success": true,
+  "message": "Webhook event processed",
   "data": {
     "order_id": "ORDER-HC-20261011-0001",
     "action": "MUTATION_APPLIED",
@@ -45,10 +45,11 @@ Response (200 OK - Idempotent Duplikat Diabaikan):
 ```json
 {
   "success": true,
+  "message": "Webhook event processed",
   "data": {
     "order_id": "ORDER-HC-20261011-0001",
     "action": "NOOP_DUPLICATE_EVENT_IGNORED",
-    "status": "CONFIRMED"
+    "status": "SETTLEMENT"
   },
   "meta": {
     "timestamp": "2026-10-10T08:20:05Z",
@@ -57,10 +58,11 @@ Response (200 OK - Idempotent Duplikat Diabaikan):
 }
 ```
 
-Response (200 OK - Rekonsiliasi Pengembalian Dana / Late Webhook):
+Response (200 OK - Kompensasi Late Webhook):
 ```json
 {
   "success": true,
+  "message": "Webhook event processed",
   "data": {
     "order_id": "ORDER-HC-20261011-0001",
     "action": "MUTATION_REQUIRES_REFUND",
@@ -72,4 +74,73 @@ Response (200 OK - Rekonsiliasi Pengembalian Dana / Late Webhook):
     "request_id": "req-09"
   }
 }
+```
+
+---
+
+## 2. GET /api/v1/payments
+Mengambil daftar pembayaran lintas layanan (`BOOKING`, `CONSULTATION`, `AMBULANCE`). Akun pasien hanya menerima tagihan miliknya sedangkan administrator dapat memantau seluruh transaksi.
+
+Request Headers:
+```text
+Authorization: Bearer <access_token>
+```
+
+Query Parameters:
+- `status`: Filter status gateway (`PENDING`, `SETTLEMENT`, `EXPIRE`, `CANCEL`, `REFUND`).
+- `service_type`: Filter jenis layanan (`BOOKING`, `CONSULTATION`, `AMBULANCE`).
+- `page`: Nomor halaman.
+- `limit`: Jumlah data per halaman.
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "message": "Payments retrieved successfully",
+  "data": [
+    {
+      "id": "a1eebc99-9c0b-4ef8-bb6d-6bb9bd380a99",
+      "order_id": "ORDER-HC-20261011-0001",
+      "booking_id": "c2eebc99-9c0b-4ef8-bb6d-6bb9bd380a33",
+      "gross_amount": 450000,
+      "currency": "IDR",
+      "payment_type": "bank_transfer",
+      "transaction_status": "SETTLEMENT",
+      "expiry_time": "2026-10-10T08:34:55Z",
+      "patient_id": "60000000-0000-0000-0000-000000000006",
+      "service_type": "BOOKING",
+      "target_status": "CONFIRMED",
+      "created_at": "2026-10-10T08:19:55Z"
+    }
+  ],
+  "meta": {
+    "page": 1,
+    "limit": 20,
+    "total_records": 1,
+    "total_pages": 1,
+    "timestamp": "2026-10-10T08:40:00Z",
+    "request_id": "req-pay-list-01"
+  }
+}
+```
+
+---
+
+## 3. GET /api/v1/payments/{order_id}
+Mengambil detail transaksi pembayaran berdasarkan `order_id` dengan otorisasi kepemilikan pasien pemilik atau administrator (`HTTP 403` bagi pihak ketiga).
+
+Request Headers:
+```text
+Authorization: Bearer <access_token>
+```
+
+---
+
+## 4. POST /api/v1/payments/snap-token
+Menerbitkan Snap Token Midtrans secara langsung untuk suatu tagihan layanan (`booking_id`, `consultation_id`, atau `ambulance_request_id`).
+
+Request Headers:
+```text
+Content-Type: application/json
+Authorization: Bearer <access_token>
 ```

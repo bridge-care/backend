@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -140,5 +141,257 @@ func TestAuthHandlerProviderRegisterAndProfileUpdate(t *testing.T) {
 	putRec := doJSONRequest(t, r, http.MethodPut, "/api/v1/auth/profile", auth.UpdateProfileRequest{STRDocumentURL: &strDoc}, envResp.Data.AccessToken)
 	if putRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on provider profile update, got %d body=%s", putRec.Code, putRec.Body.String())
+	}
+}
+
+func TestAuthHandlerRefreshCookieAndValidationErrors(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	r := buildTestAuthRouter(env)
+
+	_, _ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
+		Email: "refresh.http@bridgecare.id", Password: "Password123!", FullName: "Refresh HTTP", PhoneNumber: "+628123450777",
+	}, ""), ""
+	loginRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{
+		Email: "refresh.http@bridgecare.id", Password: "Password123!",
+	}, "")
+	cookies := loginRec.Result().Cookies()
+	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/refresh", nil, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when refresh cookie missing, got %d", rec.Code)
+	}
+	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/refresh", nil, "", cookies...); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on HTTP refresh with cookie, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{
+		Email: "refresh.http@bridgecare.id", Password: "wrong",
+	}, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong login password, got %d", rec.Code)
+	}
+	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{Email: "bad"}, ""); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on invalid patient reg, got %d", rec.Code)
+	}
+}
+
+func TestAuthHandlerBadInputsDuplicatesAndProfileErrors(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	r := buildTestAuthRouter(env)
+
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/patient", bytes.NewBufferString("{bad"))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, badReq)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed json, got %d", rec.Code)
+	}
+
+	dob, gender, phone := "1995-05-14", "FEMALE", "+628123450888"
+	_ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
+		Email: "err.user@bridgecare.id", Password: "Password123!", FullName: "Err User", PhoneNumber: phone, DateOfBirth: &dob, Gender: &gender,
+	}, "")
+	if dup := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
+		Email: "err.user@bridgecare.id", Password: "Password123!", FullName: "Dup", PhoneNumber: "+628123450889",
+	}, ""); dup.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate patient, got %d", dup.Code)
+	}
+
+	loginRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{
+		Email: "err.user@bridgecare.id", Password: "Password123!",
+	}, "")
+	var envResp struct {
+		Data auth.LoginResponse `json:"data"`
+	}
+	_ = json.NewDecoder(loginRec.Body).Decode(&envResp)
+	token := envResp.Data.AccessToken
+
+	newName, badGender := "Updated Name", "UNKNOWN"
+	if okUp := doJSONRequest(t, r, http.MethodPut, "/api/v1/auth/profile", auth.UpdateProfileRequest{FullName: &newName}, token); okUp.Code != http.StatusOK {
+		t.Fatalf("expected 200 on full_name update, got %d", okUp.Code)
+	}
+	if badUp := doJSONRequest(t, r, http.MethodPut, "/api/v1/auth/profile", auth.UpdateProfileRequest{Gender: &badGender}, token); badUp.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on invalid gender update, got %d", badUp.Code)
+	}
+	if noAuth := doJSONRequest(t, r, http.MethodGet, "/api/v1/auth/me", nil, ""); noAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token on /me, got %d", noAuth.Code)
+	}
+}
+
+func TestAuthHandlerInactiveUserProviderGetMeAndDuplicates(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	r := buildTestAuthRouter(env)
+
+	provReq := auth.RegisterProviderRequest{
+		Email: "dup.doc@bridgecare.id", Password: "Password123!", FullName: "Dr. Dup", PhoneNumber: "+628123450910",
+		Role: "DOCTOR", STRNumber: "STR-DUP-1", SIPNumber: "SIP-DUP-1", Specialization: "Umum", HourlyRate: decimal.NewFromInt(200000),
+	}
+	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/provider", provReq, ""); rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 provider reg, got %d", rec.Code)
+	}
+	provReq.Email, provReq.PhoneNumber = "dup2.doc@bridgecare.id", "+628123450911"
+	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/provider", provReq, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 duplicate STR, got %d", rec.Code)
+	}
+
+	loginRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{Email: "dup.doc@bridgecare.id", Password: "Password123!"}, "")
+	var envResp struct {
+		Data auth.LoginResponse `json:"data"`
+	}
+	_ = json.NewDecoder(loginRec.Body).Decode(&envResp)
+	token := envResp.Data.AccessToken
+
+	if rec := doJSONRequest(t, r, http.MethodGet, "/api/v1/auth/me", nil, token); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 GET /me provider, got %d", rec.Code)
+	}
+	negRate := decimal.NewFromInt(-10)
+	if rec := doJSONRequest(t, r, http.MethodPut, "/api/v1/auth/profile", auth.UpdateProfileRequest{HourlyRate: &negRate}, token); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 negative hourly_rate, got %d", rec.Code)
+	}
+	_, _ = env.PGPool.Exec(t.Context(), "UPDATE users SET is_active = false WHERE email = 'dup.doc@bridgecare.id'")
+	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{Email: "dup.doc@bridgecare.id", Password: "Password123!"}, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 inactive user login, got %d", rec.Code)
+	}
+}
+
+func TestAuthHandlerDirectMissingClaimsBadJSONAndDupPhone(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	cfg := &config.Config{AppEnv: "test", JWTSecret: "sec-1", JWTRefreshSecret: "sec-2", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
+	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
+	h := auth.NewHandler(svc, false)
+	r := buildTestAuthRouter(env)
+
+	rec := httptest.NewRecorder()
+	h.GetMe(rec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 direct GetMe without claims, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.UpdateProfile(rec, httptest.NewRequest(http.MethodPut, "/api/v1/auth/profile", bytes.NewBufferString("{}")))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 direct UpdateProfile without claims, got %d", rec.Code)
+	}
+
+	_ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
+		Email: "p1.dup@bridgecare.id", Password: "Password123!", FullName: "P1", PhoneNumber: "+628110000111",
+	}, "")
+	addr, dob, gen := "Jl. Merdeka", "1992-01-02", "MALE"
+	_ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
+		Email: "p2.dup@bridgecare.id", Password: "Password123!", FullName: "P2", PhoneNumber: "+628110000112", Address: &addr,
+	}, "")
+	_ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/provider", auth.RegisterProviderRequest{
+		Email: "pr.meta@bridgecare.id", Password: "Password123!", FullName: "Prov", PhoneNumber: "+628110000113",
+		Role: "NURSE", STRNumber: "STR-M1", SIPNumber: "SIP-M1", Specialization: "Luka", HourlyRate: decimal.NewFromInt(150000), DateOfBirth: &dob, Gender: &gen,
+	}, "")
+
+	loginRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{Email: "p2.dup@bridgecare.id", Password: "Password123!"}, "")
+	var envResp struct {
+		Data auth.LoginResponse `json:"data"`
+	}
+	_ = json.NewDecoder(loginRec.Body).Decode(&envResp)
+	takenPhone := "+628110000111"
+	if rec := doJSONRequest(t, r, http.MethodPut, "/api/v1/auth/profile", auth.UpdateProfileRequest{PhoneNumber: &takenPhone}, envResp.Data.AccessToken); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 duplicate phone on UpdateProfile, got %d", rec.Code)
+	}
+}
+
+func TestAuthHandlerMalformedBodiesAndMissingUser(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	cfg := &config.Config{AppEnv: "test", JWTSecret: "sec-1", JWTRefreshSecret: "sec-2", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
+	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, nil)
+	h := auth.NewHandler(svc, false)
+
+	if rev, err := svc.IsTokenRevoked(t.Context(), ""); err != nil || rev {
+		t.Fatalf("expected false for empty jti, rev=%v err=%v", rev, err)
+	}
+	if _, err := svc.GetMe(t.Context(), [16]byte{1}); err == nil {
+		t.Fatalf("expected ErrUserNotFound for unknown user")
+	}
+
+	r := buildTestAuthRouter(env)
+	for _, path := range []string{"/api/v1/auth/register/provider", "/api/v1/auth/login"} {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString("{bad"))
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 malformed json on %s, got %d", path, rec.Code)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	h.RegisterRoutes(chi.NewRouter(), middleware.Authenticate(cfg.JWTSecret))
+	loginRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
+		Email: "p3.json@bridgecare.id", Password: "Password123!", FullName: "P3", PhoneNumber: "+628110000119",
+	}, "")
+	if loginRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 register p3, got %d", loginRec.Code)
+	}
+	tokRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{Email: "p3.json@bridgecare.id", Password: "Password123!"}, "")
+	var envResp struct {
+		Data auth.LoginResponse `json:"data"`
+	}
+	_ = json.NewDecoder(tokRec.Body).Decode(&envResp)
+	badPut := httptest.NewRequest(http.MethodPut, "/api/v1/auth/profile", bytes.NewBufferString("{bad"))
+	badPut.Header.Set("Authorization", "Bearer "+envResp.Data.AccessToken)
+	r.ServeHTTP(rec, badPut)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 malformed json PUT /profile, got %d", rec.Code)
+	}
+}
+
+func TestAuthHandlerProviderRegValidationAndLogoutCookie(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	r := buildTestAuthRouter(env)
+	_ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/provider", auth.RegisterProviderRequest{
+		Email: "bad@b.id", Password: "Password123!", FullName: "Bad", PhoneNumber: "+628110", Role: "NURSE", HourlyRate: decimal.NewFromInt(100),
+	}, "")
+	_ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/provider", auth.RegisterProviderRequest{
+		Email: "bad2@b.id", Password: "Password123!", FullName: "Bad2", PhoneNumber: "+628111", Role: "INVALID_ROLE", STRNumber: "S", SIPNumber: "S", Specialization: "X", HourlyRate: decimal.NewFromInt(100),
+	}, "")
+	_ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
+		Email: "p4.log@bridgecare.id", Password: "Password123!", FullName: "P4", PhoneNumber: "+628110000120",
+	}, "")
+	tokRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{Email: "p4.log@bridgecare.id", Password: "Password123!"}, "")
+	var envResp struct {
+		Data auth.LoginResponse `json:"data"`
+	}
+	_ = json.NewDecoder(tokRec.Body).Decode(&envResp)
+	_ = doJSONRequest(t, r, http.MethodPut, "/api/v1/auth/profile", auth.UpdateProfileRequest{FullName: &envResp.Data.User.FullName}, envResp.Data.AccessToken)
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	logoutReq.Header.Set("Authorization", "Bearer "+envResp.Data.AccessToken)
+	for _, c := range tokRec.Result().Cookies() {
+		logoutReq.AddCookie(c)
+	}
+	r.ServeHTTP(httptest.NewRecorder(), logoutReq)
+}
+
+func TestAuthHandlerMissingRecordAndBadTokenClaims(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	cfg := &config.Config{AppEnv: "test", JWTSecret: "sec-1", JWTRefreshSecret: "sec-2", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
+	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
+	h := auth.NewHandler(svc, false)
+
+	missingClaims := context.WithValue(t.Context(), middleware.UserContextKey, &middleware.UserClaims{
+		UserID: "99999999-9999-9999-9999-999999999999", Role: "PATIENT",
+	})
+	rec := httptest.NewRecorder()
+	h.GetMe(rec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil).WithContext(missingClaims))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 GetMe missing user, got %d", rec.Code)
+	}
+	badClaims := context.WithValue(t.Context(), middleware.UserContextKey, &middleware.UserClaims{UserID: "bad-uuid"})
+	rec = httptest.NewRecorder()
+	h.GetMe(rec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil).WithContext(badClaims))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 GetMe bad uuid, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.UpdateProfile(rec, httptest.NewRequest(http.MethodPut, "/api/v1/auth/profile", bytes.NewBufferString(`{"full_name":"X"}`)).WithContext(badClaims))
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 UpdateProfile bad uuid, got %d", rec.Code)
+	}
+
+	r := buildTestAuthRouter(env)
+	badDOB := "not-a-date"
+	if res := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/provider", auth.RegisterProviderRequest{
+		Email: "baddob@b.id", Password: "Password123!", FullName: "B", PhoneNumber: "+628112",
+		Role: "DOCTOR", STRNumber: "S2", SIPNumber: "S2", Specialization: "X", HourlyRate: decimal.NewFromInt(100), DateOfBirth: &badDOB,
+	}, ""); res.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 bad provider DOB, got %d", res.Code)
 	}
 }

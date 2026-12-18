@@ -95,3 +95,23 @@ func TestErrorResponseIncludesMeta(t *testing.T) {
 		t.Fatalf("expected valid RFC3339 timestamp, got %q", raw.Meta.Timestamp)
 	}
 }
+
+func TestSuccessWithMetaAndExactPagination(t *testing.T) {
+	rec := httptest.NewRecorder()
+	SuccessWithMeta(rec, http.StatusCreated, "Created", map[string]string{"id": "1"}, map[string]any{"custom": true})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", rec.Code)
+	}
+
+	pageRec := httptest.NewRecorder()
+	SuccessPaginated(pageRec, http.StatusOK, "Empty", []string{}, 1, 0, 20)
+	var raw struct {
+		Meta PaginationMeta `json:"meta"`
+	}
+	if err := json.NewDecoder(pageRec.Body).Decode(&raw); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if raw.Meta.Limit != 20 || raw.Meta.TotalPages != 1 {
+		t.Fatalf("unexpected fallback limit/totalPages: %+v", raw.Meta)
+	}
+}

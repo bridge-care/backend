@@ -3,18 +3,20 @@ package payment
 import (
 	"context"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/midtrans/midtrans-go"
-	"github.com/midtrans/midtrans-go/snap"
+	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 
+	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 )
 
@@ -22,163 +24,192 @@ var (
 	ErrInvalidSignature    = errors.New("invalid midtrans webhook signature")
 	ErrGrossAmountMismatch = errors.New("gross_amount mismatch with order total_amount")
 	ErrWebhookLockAcquire  = errors.New("concurrent webhook processing in progress")
+	ErrValidation          = errors.New("invalid payment request payload")
 )
 
-type Service interface {
-	ProcessWebhook(ctx context.Context, payload *MidtransWebhookPayload) (*WebhookProcessingResult, error)
-	CreateSnapTransaction(ctx context.Context, req *CreateSnapTokenRequest) (*CreateSnapTokenResponse, error)
-	GetPayment(ctx context.Context, orderID string) (*Payment, error)
+type Service struct {
+	repo    *Repository
+	config  *config.Config
+	redis   *redis.Client
+	gateway SnapGateway
 }
 
-type paymentService struct {
-	repo   Repository
-	config *config.Config
-	redis  *redis.Client
-}
-
-func NewService(repo Repository, cfg *config.Config, redisClient *redis.Client) Service {
-	return &paymentService{
-		repo:   repo,
-		config: cfg,
-		redis:  redisClient,
+func NewService(repo *Repository, cfg *config.Config, redisClient *redis.Client, gateways ...SnapGateway) *Service {
+	var gw SnapGateway = NewMidtransSnapGateway(cfg)
+	if len(gateways) > 0 && gateways[0] != nil {
+		gw = gateways[0]
+	}
+	return &Service{
+		repo:    repo,
+		config:  cfg,
+		redis:   redisClient,
+		gateway: gw,
 	}
 }
 
-func (s *paymentService) verifySignature(orderID, statusCode, grossAmount, signatureKey string) bool {
+func (s *Service) VerifySignature(orderID, statusCode, grossAmount, signatureKey string) bool {
+	if strings.TrimSpace(s.config.MidtransServerKey) == "" {
+		return false
+	}
 	raw := orderID + statusCode + grossAmount + s.config.MidtransServerKey
 	hash := sha512.Sum512([]byte(raw))
 	expected := hex.EncodeToString(hash[:])
-	return expected == signatureKey
+	provided := strings.ToLower(strings.TrimSpace(signatureKey))
+	if len(expected) != len(provided) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
 }
 
-func (s *paymentService) ProcessWebhook(ctx context.Context, payload *MidtransWebhookPayload) (*WebhookProcessingResult, error) {
-	if s.redis != nil {
-		mutexKey := fmt.Sprintf("lock:webhook:%s", payload.OrderID)
-		acquired, err := s.redis.SetNX(ctx, mutexKey, "1", 30*time.Second).Result()
-		if err != nil {
-			return nil, fmt.Errorf("failed to acquire webhook mutex: %w", err)
-		}
-		if !acquired {
-			return nil, ErrWebhookLockAcquire
-		}
-		defer s.redis.Del(ctx, mutexKey)
+func (s *Service) ProcessWebhook(ctx context.Context, payload *MidtransWebhookPayload) (*WebhookProcessingResult, error) {
+	if !s.VerifySignature(payload.OrderID, payload.StatusCode, payload.GrossAmount, payload.SignatureKey) {
+		return nil, ErrInvalidSignature
+	}
+	amount, err := decimal.NewFromString(strings.TrimSpace(payload.GrossAmount))
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid gross_amount format", ErrValidation)
 	}
 
-	if s.config.MidtransServerKey != "" {
-		if !s.verifySignature(payload.OrderID, payload.StatusCode, payload.GrossAmount, payload.SignatureKey) {
-			return nil, ErrInvalidSignature
-		}
-	}
-
-	isDuplicate, err := s.repo.IsWebhookProcessed(ctx, payload.OrderID, payload.TransactionStatus)
+	token, err := s.acquireWebhookMutex(ctx, payload.OrderID)
 	if err != nil {
 		return nil, err
 	}
-	if isDuplicate {
-		return &WebhookProcessingResult{
-			OrderID: payload.OrderID,
-			Action:  "NOOP_DUPLICATE_EVENT_IGNORED",
-			Status:  "CONFIRMED",
-		}, nil
-	}
+	defer s.releaseWebhookMutex(ctx, payload.OrderID, token)
 
-	payloadBytes, _ := json.Marshal(payload)
-	payloadHashRaw := sha512.Sum512(payloadBytes)
-	payloadHash := hex.EncodeToString(payloadHashRaw[:])
+	return s.applyWebhookTx(ctx, payload, amount)
+}
 
-	p, err := s.repo.GetPaymentByOrderID(ctx, payload.OrderID)
+func (s *Service) applyWebhookTx(ctx context.Context, payload *MidtransWebhookPayload, amount decimal.Decimal) (*WebhookProcessingResult, error) {
+	tx, err := s.repo.BeginTx(ctx)
 	if err != nil {
-		if errors.Is(err, ErrPaymentNotFound) {
-			now := time.Now()
-			amount, parseErr := decimal.NewFromString(payload.GrossAmount)
-			if parseErr != nil {
-				return nil, fmt.Errorf("invalid gross_amount format: %w", parseErr)
-			}
-			p = &Payment{
-				ID:                uuid.New(),
-				OrderID:           payload.OrderID,
-				GrossAmount:       amount,
-				Currency:          payload.Currency,
-				PaymentType:       &payload.PaymentType,
-				TransactionStatus: "PENDING",
-				ExpiryTime:        now.Add(24 * time.Hour),
-				CreatedAt:         now,
-				UpdatedAt:         now,
-			}
-			_ = s.repo.CreatePayment(ctx, p)
-		} else {
-			return nil, err
-		}
+		return nil, fmt.Errorf("begin webhook tx error: %w", err)
 	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
 
-	amount, err := decimal.NewFromString(payload.GrossAmount)
+	p, err := s.repo.LockPaymentByOrderIDTx(ctx, tx, payload.OrderID)
 	if err != nil {
-		return nil, fmt.Errorf("invalid gross_amount format: %w", err)
+		return nil, err
 	}
-	if p.GrossAmount.IsPositive() && !amount.Equal(p.GrossAmount) {
+	if !amount.Equal(p.GrossAmount) {
 		return nil, ErrGrossAmountMismatch
 	}
 
-	now := time.Now()
+	payloadBytes, _ := json.Marshal(payload)
+	hashRaw := sha512.Sum512(payloadBytes)
+	payloadHash := hex.EncodeToString(hashRaw[:])
 
-	if payload.TransactionStatus == "settlement" || payload.TransactionStatus == "capture" {
-		if err := s.repo.ConfirmTargetEntity(ctx, p); err != nil {
-			_ = s.repo.MarkTargetRequiresRefund(ctx, p)
-			_ = s.repo.RecordLedgerEntry(ctx, &p.ID, p.OrderID, "DEBIT", amount, decimal.Zero, "REFUND_PENDING", "Slot conflict during late settlement compensation")
-			_ = s.repo.RecordWebhookEvent(ctx, payload.OrderID, payload.TransactionStatus, payloadHash, payloadBytes)
-			_ = s.repo.UpdatePaymentStatus(ctx, p.OrderID, "REFUND", payload.PaymentType, &now)
-
-			return &WebhookProcessingResult{
-				OrderID: payload.OrderID,
-				Action:  "MUTATION_REQUIRES_REFUND",
-				Status:  "REQUIRES_REFUND",
-				Reason:  "SLOT_OVERLAPPED_DURING_LATE_SETTLEMENT",
-			}, nil
-		}
-
-		_ = s.repo.UpdatePaymentStatus(ctx, p.OrderID, "SETTLEMENT", payload.PaymentType, &now)
-		_ = s.repo.RecordLedgerEntry(ctx, &p.ID, p.OrderID, "CREDIT", amount, amount, "PAYMENT_SETTLEMENT", "Payment verified via webhook")
-		_ = s.repo.RecordWebhookEvent(ctx, payload.OrderID, payload.TransactionStatus, payloadHash, payloadBytes)
-
-		if p.BookingID != nil && s.redis != nil {
-			if providerID, startTime, err := s.repo.GetBookingSlotInfo(ctx, *p.BookingID); err == nil {
-				slotKey := fmt.Sprintf("lock:slot:%s:%d", providerID, startTime.Unix())
-				_ = s.redis.Del(ctx, slotKey)
-			}
-		}
-
-		return &WebhookProcessingResult{
-			OrderID: payload.OrderID,
-			Action:  "MUTATION_APPLIED",
-			Status:  "CONFIRMED",
-		}, nil
+	isNew, err := s.repo.InsertWebhookEventIfNewTx(ctx, tx, payload.OrderID, payload.TransactionStatus, payloadHash, payloadBytes)
+	if err != nil {
+		return nil, err
+	}
+	if !isNew {
+		_ = tx.Commit(ctx)
+		return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "NOOP_DUPLICATE_EVENT_IGNORED", Status: p.TransactionStatus}, nil
 	}
 
-	statusMap := map[string]string{
-		"pending":    "PENDING",
-		"deny":       "DENY",
-		"cancel":     "CANCEL",
-		"expire":     "EXPIRE",
-		"refund":     "REFUND",
-		"chargeback": "CHARGEBACK",
+	res, slotInfo, err := s.mutatePaymentStateTx(ctx, tx, p, payload, amount)
+	if err != nil {
+		return nil, err
 	}
-	dbStatus := "PENDING"
-	if mapped, ok := statusMap[payload.TransactionStatus]; ok {
-		dbStatus = mapped
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit webhook tx error: %w", err)
 	}
-
-	_ = s.repo.UpdatePaymentStatus(ctx, p.OrderID, dbStatus, payload.PaymentType, nil)
-	_ = s.repo.RecordWebhookEvent(ctx, payload.OrderID, payload.TransactionStatus, payloadHash, payloadBytes)
-
-	return &WebhookProcessingResult{
-		OrderID: payload.OrderID,
-		Action:  "STATUS_UPDATED",
-		Status:  payload.TransactionStatus,
-	}, nil
+	if slotInfo != nil {
+		s.releaseOwnedBookingSlotLocks(ctx, slotInfo.providerID, *p.BookingID, slotInfo.start, slotInfo.end)
+	}
+	return res, nil
 }
 
-func (s *paymentService) CreateSnapTransaction(ctx context.Context, req *CreateSnapTokenRequest) (*CreateSnapTokenResponse, error) {
-	now := time.Now()
+type bookingSlotWindow struct {
+	providerID uuid.UUID
+	start      time.Time
+	end        time.Time
+}
+
+func (s *Service) mutatePaymentStateTx(ctx context.Context, tx pgx.Tx, p *Payment, payload *MidtransWebhookPayload, amount decimal.Decimal) (*WebhookProcessingResult, *bookingSlotWindow, error) {
+	txStatus := strings.ToLower(strings.TrimSpace(payload.TransactionStatus))
+	if txStatus == "settlement" || txStatus == "capture" {
+		return s.handleSettlementTx(ctx, tx, p, payload, amount)
+	}
+
+	mapped := mapGatewayStatus(txStatus)
+	if err := s.repo.UpdatePaymentStatusTx(ctx, tx, p.OrderID, mapped, payload.PaymentType, nil); err != nil {
+		return nil, nil, err
+	}
+
+	var slotInfo *bookingSlotWindow
+	if txStatus == "expire" || txStatus == "cancel" || txStatus == "deny" {
+		targetStatus := "CANCELLED"
+		if txStatus == "expire" {
+			targetStatus = "EXPIRED"
+		}
+		if err := s.repo.CancelOrExpireTargetPendingTx(ctx, tx, p, targetStatus); err != nil {
+			return nil, nil, err
+		}
+		slotInfo = s.loadBookingSlotInfo(ctx, tx, p)
+	}
+	return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "STATUS_UPDATED", Status: mapped}, slotInfo, nil
+}
+
+func (s *Service) handleSettlementTx(ctx context.Context, tx pgx.Tx, p *Payment, payload *MidtransWebhookPayload, amount decimal.Decimal) (*WebhookProcessingResult, *bookingSlotWindow, error) {
+	now := time.Now().UTC()
+	confirmed, err := s.repo.ConfirmTargetPendingTx(ctx, tx, p)
+	if err != nil && !errors.Is(err, ErrSlotOverlapConflict) {
+		return nil, nil, err
+	}
+	if err != nil || !confirmed {
+		if err := s.repo.MarkTargetRequiresRefundTx(ctx, tx, p); err != nil {
+			return nil, nil, err
+		}
+		if err := s.repo.UpdatePaymentStatusTx(ctx, tx, p.OrderID, "SETTLEMENT", payload.PaymentType, &now); err != nil {
+			return nil, nil, err
+		}
+		if err := s.repo.AppendChainedLedgerTx(
+			ctx, tx, &p.ID, p.OrderID, "CREDIT", amount,
+			"LATE_SETTLEMENT_OVERLAP_REFUND", "Late settlement or slot conflict requires manual refund",
+		); err != nil {
+			return nil, nil, err
+		}
+		return &WebhookProcessingResult{
+			OrderID: payload.OrderID,
+			Action:  "MUTATION_REQUIRES_REFUND",
+			Status:  "REQUIRES_REFUND",
+			Reason:  "SLOT_OVERLAPPED_DURING_LATE_SETTLEMENT",
+		}, nil, nil
+	}
+
+	if err := s.repo.UpdatePaymentStatusTx(ctx, tx, p.OrderID, "SETTLEMENT", payload.PaymentType, &now); err != nil {
+		return nil, nil, err
+	}
+	if err := s.repo.AppendChainedLedgerTx(ctx, tx, &p.ID, p.OrderID, "CREDIT", amount, "PAYMENT_SETTLEMENT", "Payment settled via webhook"); err != nil {
+		return nil, nil, err
+	}
+	slotInfo := s.loadBookingSlotInfo(ctx, tx, p)
+	return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "MUTATION_APPLIED", Status: "CONFIRMED"}, slotInfo, nil
+}
+
+func (s *Service) loadBookingSlotInfo(ctx context.Context, tx pgx.Tx, p *Payment) *bookingSlotWindow {
+	if p.BookingID == nil {
+		return nil
+	}
+	provID, st, en, err := s.repo.GetBookingSlotPeriodTx(ctx, tx, *p.BookingID)
+	if err != nil {
+		return nil
+	}
+	return &bookingSlotWindow{providerID: provID, start: st, end: en}
+}
+
+func (s *Service) CreateSnapTransaction(ctx context.Context, req *CreateSnapTokenRequest) (*CreateSnapTokenResponse, error) {
+	if err := validateSnapRequest(req); err != nil {
+		return nil, err
+	}
+	gwResp, err := s.gateway.CreateTransaction(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
 	p := &Payment{
 		ID:                 uuid.New(),
 		OrderID:            req.OrderID,
@@ -188,56 +219,100 @@ func (s *paymentService) CreateSnapTransaction(ctx context.Context, req *CreateS
 		GrossAmount:        req.GrossAmount,
 		Currency:           "IDR",
 		TransactionStatus:  "PENDING",
+		PaymentToken:       &gwResp.Token,
+		RedirectURL:        &gwResp.RedirectURL,
 		ExpiryTime:         now.Add(15 * time.Minute),
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
-
-	if s.config.MidtransServerKey != "" {
-		snapClient := snap.Client{}
-		env := midtrans.Sandbox
-		if s.config.MidtransIsProduction {
-			env = midtrans.Production
-		}
-		snapClient.New(s.config.MidtransServerKey, env)
-
-		snapReq := &snap.Request{
-			TransactionDetails: midtrans.TransactionDetails{
-				OrderID:  req.OrderID,
-				GrossAmt: req.GrossAmount.Round(0).IntPart(),
-			},
-			CustomerDetail: &midtrans.CustomerDetails{
-				FName: req.Customer.FullName,
-				Email: req.Customer.Email,
-				Phone: req.Customer.Phone,
-			},
-		}
-
-		snapResp, err := snapClient.CreateTransaction(snapReq)
-		if err == nil && snapResp != nil {
-			p.PaymentToken = &snapResp.Token
-			p.RedirectURL = &snapResp.RedirectURL
-			_ = s.repo.CreatePayment(ctx, p)
-			return &CreateSnapTokenResponse{
-				OrderID:     req.OrderID,
-				Token:       snapResp.Token,
-				RedirectURL: snapResp.RedirectURL,
-			}, nil
-		}
+	if err := s.repo.CreatePayment(ctx, p); err != nil {
+		return nil, err
 	}
-
-	token := "snap-token-mock-" + req.OrderID
-	redirectURL := "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + req.OrderID
-	p.PaymentToken = &token
-	p.RedirectURL = &redirectURL
-	_ = s.repo.CreatePayment(ctx, p)
-	return &CreateSnapTokenResponse{
-		OrderID:     req.OrderID,
-		Token:       token,
-		RedirectURL: redirectURL,
-	}, nil
+	return gwResp, nil
 }
 
-func (s *paymentService) GetPayment(ctx context.Context, orderID string) (*Payment, error) {
-	return s.repo.GetPaymentByOrderID(ctx, orderID)
+func (s *Service) ListPayments(ctx context.Context, sub authz.Subject, status string, serviceType string, page int, limit int) ([]PaymentOwnerInfo, int, error) {
+	page, limit = normalizePagination(page, limit)
+	filter := PaymentListFilter{
+		Status:      strings.ToUpper(strings.TrimSpace(status)),
+		ServiceType: strings.ToUpper(strings.TrimSpace(serviceType)),
+		Page:        page,
+		Limit:       limit,
+	}
+	switch sub.Role {
+	case "ADMIN":
+	case "PATIENT":
+		filter.PatientID = &sub.UserID
+	default:
+		return nil, 0, authz.ErrAccessDenied
+	}
+	return s.repo.ListPayments(ctx, filter)
+}
+
+func (s *Service) GetPaymentAuthorized(ctx context.Context, sub authz.Subject, orderID string) (*PaymentOwnerInfo, error) {
+	info, err := s.repo.GetPaymentWithOwnerByOrderID(ctx, orderID)
+	if err != nil {
+		return nil, err
+	}
+	if sub.Role == "ADMIN" {
+		return info, nil
+	}
+	if sub.Role == "PATIENT" && info.PatientID == sub.UserID {
+		return info, nil
+	}
+	return nil, authz.ErrAccessDenied
+}
+
+func validateSnapRequest(req *CreateSnapTokenRequest) error {
+	if strings.TrimSpace(req.OrderID) == "" || req.GrossAmount.LessThanOrEqual(decimal.Zero) {
+		return fmt.Errorf("%w: order_id and positive gross_amount are required", ErrValidation)
+	}
+	targets := 0
+	if req.BookingID != nil {
+		targets++
+	}
+	if req.ConsultationID != nil {
+		targets++
+	}
+	if req.AmbulanceRequestID != nil {
+		targets++
+	}
+	if targets != 1 {
+		return fmt.Errorf("%w: exactly one target service ID is required", ErrValidation)
+	}
+	return nil
+}
+
+func mapGatewayStatus(txStatus string) string {
+	switch txStatus {
+	case "settlement":
+		return "SETTLEMENT"
+	case "capture":
+		return "CAPTURE"
+	case "deny":
+		return "DENY"
+	case "cancel":
+		return "CANCEL"
+	case "expire":
+		return "EXPIRE"
+	case "refund":
+		return "REFUND"
+	case "chargeback":
+		return "CHARGEBACK"
+	default:
+		return "PENDING"
+	}
+}
+
+func normalizePagination(page int, limit int) (int, int) {
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	return page, limit
 }

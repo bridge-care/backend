@@ -25,6 +25,21 @@ type Payment struct {
 	UpdatedAt          time.Time       `json:"updated_at"`
 }
 
+type PaymentOwnerInfo struct {
+	Payment
+	PatientID    uuid.UUID `json:"patient_id"`
+	ServiceType  string    `json:"service_type"`
+	TargetStatus string    `json:"target_status"`
+}
+
+type PaymentListFilter struct {
+	PatientID   *uuid.UUID
+	Status      string
+	ServiceType string
+	Page        int
+	Limit       int
+}
+
 type MidtransWebhookPayload struct {
 	OrderID           string `json:"order_id"`
 	TransactionID     string `json:"transaction_id"`
