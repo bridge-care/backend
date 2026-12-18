@@ -1,7 +1,7 @@
 # Entity Relationship Diagram (ERD) & Kamus Data Relasional
 
 ## Repositori: bridge-care/backend
-Dokumen ini mendefinisikan visualisasi arsitektur relasional per proses bisnis, spesifikasi kamus data komprehensif, aturan peniadaan ID pada tabel pivoting, standarisasi UUID global, serta skrip DDL murni PostgreSQL 16.
+Dokumen ini mendefinisikan arsitektur relasional per proses bisnis, kamus data lengkap, aturan peniadaan ID pada tabel pivoting, standarisasi UUID global, serta skrip DDL PostgreSQL 16.
 
 ---
 
@@ -31,10 +31,13 @@ erDiagram
     USERS ||--o{ CONSULTATION_MESSAGES : writes
 
     HEALTHCARE_PROVIDERS ||--o{ PROVIDER_SERVICES : offers
+    HEALTHCARE_PROVIDERS ||--o{ DOCTOR_SCHEDULES : defines
     SERVICE_CATALOGS ||--o{ PROVIDER_SERVICES : categorized_in
 
     HEALTHCARE_PROVIDERS ||--o{ HOME_CARE_BOOKINGS : assigned_to
     SERVICE_CATALOGS ||--o{ HOME_CARE_BOOKINGS : includes_service
+    HOME_CARE_BOOKINGS ||--o| HOME_CARE_ACTION_SUMMARIES : summarizes
+    HEALTHCARE_PROVIDERS ||--o{ HOME_CARE_ACTION_SUMMARIES : records
     HEALTHCARE_PROVIDERS ||--o{ CONSULTATIONS : provides
 
     CONSULTATIONS ||--o{ CONSULTATION_MESSAGES : contains
@@ -77,6 +80,9 @@ erDiagram
         string emergency_contact_name
         string emergency_contact_phone
         text medical_notes
+        string blood_type
+        text allergies
+        text chronic_conditions
         timestamptz created_at
         timestamptz updated_at
     }
@@ -88,7 +94,27 @@ erDiagram
         string sip_number
         string specialization
         numeric hourly_rate
+        string str_document_url
+        string sip_document_url
+        text bio
+        numeric rating
+        int total_reviews
         boolean is_verified
+        string verification_status
+        timestamptz verified_at
+        text rejection_reason
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    DOCTOR_SCHEDULES {
+        uuid id PK
+        uuid doctor_id FK
+        smallint day_of_week
+        time start_time
+        time end_time
+        smallint max_quota
+        boolean is_active
         timestamptz created_at
         timestamptz updated_at
     }
@@ -114,6 +140,7 @@ erDiagram
     USERS ||--o| USER_PROFILES : profile_details
     USERS ||--o| HEALTHCARE_PROVIDERS : provider_credentials
     HEALTHCARE_PROVIDERS ||--o{ PROVIDER_SERVICES : provides
+    HEALTHCARE_PROVIDERS ||--o{ DOCTOR_SCHEDULES : defines
     SERVICE_CATALOGS ||--o{ PROVIDER_SERVICES : associates
 ```
 
@@ -127,7 +154,23 @@ erDiagram
     USERS ||--o{ HOME_CARE_BOOKINGS : places_order
     HEALTHCARE_PROVIDERS ||--o{ HOME_CARE_BOOKINGS : renders_service
     SERVICE_CATALOGS ||--o{ HOME_CARE_BOOKINGS : applies_service
+    HOME_CARE_BOOKINGS ||--o| HOME_CARE_ACTION_SUMMARIES : summarizes
     HOME_CARE_BOOKINGS ||--o| PAYMENTS : generates_invoice
+
+    HOME_CARE_ACTION_SUMMARIES {
+        uuid id PK
+        uuid booking_id FK, UK
+        uuid healthcare_provider_id FK
+        string blood_pressure
+        smallint heart_rate_bpm
+        numeric temperature_celsius
+        smallint oxygen_saturation
+        text clinical_notes
+        text recommendations
+        timestamptz recorded_at
+        timestamptz created_at
+        timestamptz updated_at
+    }
 
     HOME_CARE_BOOKINGS {
         uuid id PK
@@ -248,6 +291,19 @@ erDiagram
         geometry destination_geom
         ambulance_request_status_enum status
         numeric estimated_distance_km
+        numeric total_fare
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    AMBULANCE_COVERAGE_AREAS {
+        uuid id PK
+        string area_code UK
+        string area_name
+        geometry boundary
+        numeric base_fare
+        numeric per_km_fare
+        boolean is_active
         timestamptz created_at
         timestamptz updated_at
     }
@@ -305,7 +361,7 @@ erDiagram
 
 ---
 
-## 3. Kamus Data Relasional Komprehensif
+## 3. Kamus Data Relasional
 
 ### 3.1 Tabel `users`
 Menyimpan identitas autentikasi utama dan penentuan peran pengguna.
@@ -313,10 +369,10 @@ Menyimpan identitas autentikasi utama dan penentuan peran pengguna.
 | Nama Kolom | Tipe Data | Nullable | Nilai Default | Atribut & Constraint | Keterangan Fungsional |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik akun pengguna |
-| `email` | `VARCHAR(255)` | No | - | Unique Index | Alamat surat elektronik untuk login |
-| `password_hash` | `VARCHAR(255)` | No | - | - | Hash sandi keamanan |
-| `full_name` | `VARCHAR(255)` | No | - | - | Nama lengkap resmi pengguna |
-| `phone_number` | `VARCHAR(32)` | No | - | Unique Index | Nomor telepon aktif format E.164 |
+| `email` | `VARCHAR(100)` | No | - | Unique Index (`INCLUDE`) | Alamat surat elektronik untuk login |
+| `password_hash` | `CHAR(60)` | No | - | - | Hash sandi keamanan bcrypt |
+| `full_name` | `VARCHAR(100)` | No | - | - | Nama lengkap resmi pengguna |
+| `phone_number` | `VARCHAR(20)` | No | - | Unique Index | Nomor telepon aktif format E.164 |
 | `role` | `user_role_enum` | No | - | Enum Type | Peran otorisasi hak akses |
 | `is_active` | `BOOLEAN` | No | `TRUE` | - | Status keaktifan akses akun |
 | `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Stempel waktu pembuatan baris data |
@@ -333,9 +389,12 @@ Tabel ekstensi satu-ke-satu tanpa surrogate ID untuk informasi demografi dan kon
 | `date_of_birth` | `DATE` | Yes | - | - | Tanggal lahir pengguna |
 | `gender` | `gender_enum` | Yes | - | Enum Type | Jenis kelamin (`MALE`, `FEMALE`) |
 | `address_line` | `TEXT` | Yes | - | - | Alamat domisili lengkap |
-| `emergency_contact_name` | `VARCHAR(255)` | Yes | - | - | Nama kontak darurat keluarga |
-| `emergency_contact_phone` | `VARCHAR(32)` | Yes | - | - | Nomor telepon kontak darurat |
+| `emergency_contact_name` | `VARCHAR(100)` | Yes | - | - | Nama kontak darurat keluarga |
+| `emergency_contact_phone` | `VARCHAR(20)` | Yes | - | - | Nomor telepon kontak darurat |
 | `medical_notes` | `TEXT` | Yes | - | - | Riwayat alergi atau kondisi khusus |
+| `blood_type` | `VARCHAR(5)` | Yes | - | - | Golongan darah dan rhesus pasien |
+| `allergies` | `TEXT` | Yes | - | - | Daftar riwayat alergi obat/makanan |
+| `chronic_conditions` | `TEXT` | Yes | - | - | Catatan penyakit kronis atau penyerta |
 | `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Stempel waktu pembuatan baris |
 | `updated_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | Trigger Auto | Stempel waktu perubahan terakhir |
 
@@ -348,11 +407,19 @@ Menyimpan kredensial profesional tenaga medis.
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik mitra medis |
 | `user_id` | `UUID` | No | - | FK `users(id)`, Unique | Relasi ke entitas akun induk |
-| `str_number` | `VARCHAR(128)` | No | - | Unique Index | Nomor Surat Tanda Registrasi resmi |
-| `sip_number` | `VARCHAR(128)` | Yes | - | - | Nomor Surat Izin Praktik |
-| `specialization` | `VARCHAR(128)` | No | - | - | Bidang keahlian umum mitra |
+| `str_number` | `VARCHAR(50)` | No | - | Unique Index | Nomor Surat Tanda Registrasi resmi |
+| `sip_number` | `VARCHAR(50)` | Yes | - | - | Nomor Surat Izin Praktik |
+| `specialization` | `VARCHAR(50)` | No | - | - | Bidang keahlian umum mitra |
 | `hourly_rate` | `NUMERIC(12, 2)` | No | - | - | Tarif dasar layanan per jam |
-| `is_verified` | `BOOLEAN` | No | `FALSE` | - | Status verifikasi dokumen |
+| `str_document_url` | `VARCHAR(512)` | Yes | - | - | Lokasi berkas pindaian STR mitra |
+| `sip_document_url` | `VARCHAR(512)` | Yes | - | - | Lokasi berkas pindaian SIP mitra |
+| `bio` | `TEXT` | Yes | - | - | Biografi profesional singkat mitra |
+| `rating` | `NUMERIC(3, 2)` | No | `0.00` | `CHECK (0..5)` | Nilai ulasan rata-rata mitra |
+| `total_reviews` | `INTEGER` | No | `0` | `CHECK (>= 0)` | Jumlah ulasan pasien yang diterima |
+| `is_verified` | `BOOLEAN` | No | `FALSE` | Partial Index | Status verifikasi dokumen |
+| `verification_status` | `VARCHAR(20)` | No | `'PENDING'` | `CHECK (PENDING/VERIFIED/REJECTED)` | Status alur persetujuan verifikasi |
+| `verified_at` | `TIMESTAMPTZ` | Yes | - | - | Waktu persetujuan verifikasi oleh admin |
+| `rejection_reason` | `TEXT` | Yes | - | - | Alasan penolakan berkas verifikasi |
 | `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Waktu pendaftaran mitra |
 | `updated_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | Trigger Auto | Waktu perubahan data mitra |
 
@@ -501,6 +568,7 @@ Menyimpan transaksi panggilan ambulans darurat dan armada terpilih.
 | `destination_geom` | `GEOMETRY(Point, 4326)`| Yes| - | - | Titik spasial rumah sakit |
 | `status` | `ambulance_request_status_enum`| No| `'SEARCHING_FLEET'`| Index | Status penanganan ambulans |
 | `estimated_distance_km`| `NUMERIC(8, 2)` | Yes | - | - | Estimasi jarak tempuh armada |
+| `total_fare` | `NUMERIC(12, 2)` | No | `0.00` | `CHECK (>= 0)` | Total tarif layanan ambulans darurat |
 | `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Waktu panggilan masuk |
 | `updated_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | Trigger Auto | Waktu perubahan status penjemputan |
 
@@ -560,9 +628,63 @@ Mencatat audit mutasi finansial dan rekonsiliasi pengembalian dana berprinsip ap
 | `entry_type` | `ledger_entry_type_enum`| No| - | Enum Type | Sifat mutasi (`DEBIT` atau `CREDIT`) |
 | `amount` | `NUMERIC(12, 2)`| No | - | - | Nilai nominal dana transaksi |
 | `balance_after` | `NUMERIC(12, 2)`| No | - | - | Saldo buku kas platform pasca mutasi |
-| `reason_code` | `VARCHAR(64)` | No | - | - | Kode penyebab transaksi |
+| `reason_code` | `VARCHAR(50)` | No | - | - | Kode penyebab transaksi |
 | `description` | `TEXT` | Yes | - | - | Penjelasan rinci latar belakang mutasi |
 | `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Waktu mutasi dibukukan permanen |
+
+---
+
+### 3.15 Tabel `home_care_action_summaries`
+Menyimpan tanda vital pasien dan resume tindakan medis kunjungan home care.
+
+| Nama Kolom | Tipe Data | Nullable | Nilai Default | Atribut & Constraint | Keterangan Fungsional |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik resume kunjungan |
+| `booking_id` | `UUID` | No | - | Unique Index, FK `home_care_bookings(id)` ON DELETE CASCADE | Reservasi home care terkait |
+| `healthcare_provider_id` | `UUID` | No | - | Index, FK `healthcare_providers(id)` | Tenaga kesehatan pencatat resume |
+| `blood_pressure` | `VARCHAR(20)` | No | - | - | Pengukuran tekanan darah (contoh: `120/80 mmHg`) |
+| `heart_rate_bpm` | `SMALLINT` | No | - | `CHECK (1..300)` | Detak nadi per menit |
+| `temperature_celsius` | `NUMERIC(4, 1)` | No | - | `CHECK (30.0..45.0)` | Suhu tubuh dalam Celcius |
+| `oxygen_saturation` | `SMALLINT` | Yes | - | `CHECK (0..100)` | Saturasi oksigen darah (`SpO2`) |
+| `clinical_notes` | `TEXT` | No | - | - | Catatan tindakan medis di rumah pasien |
+| `recommendations` | `TEXT` | Yes | - | - | Rekomendasi perawatan lanjutan |
+| `recorded_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Stempel waktu pencatatan medis |
+| `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Stempel waktu pembuatan baris |
+| `updated_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | Trigger Auto | Stempel waktu perubahan terakhir |
+
+---
+
+### 3.16 Tabel `doctor_schedules`
+Menyimpan jadwal praktik mingguan dan batas kuota sesi dokter.
+
+| Nama Kolom | Tipe Data | Nullable | Nilai Default | Atribut & Constraint | Keterangan Fungsional |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik jadwal dokter |
+| `doctor_id` | `UUID` | No | - | Index, FK `healthcare_providers(id)` ON DELETE CASCADE | Dokter pemilik jadwal praktik |
+| `day_of_week` | `SMALLINT` | No | - | `CHECK (0..6)` | Indeks hari mingguan (`0`=Minggu .. `6`=Sabtu) |
+| `start_time` | `TIME` | No | - | Unique Komposit | Jam mulai sesi praktik |
+| `end_time` | `TIME` | No | - | `CHECK (end_time > start_time)` | Jam berakhir sesi praktik |
+| `max_quota` | `SMALLINT` | No | `10` | `CHECK (> 0)` | Kuota maksimal pasien per jendela |
+| `is_active` | `BOOLEAN` | No | `TRUE` | Composite Index | Status keaktifan jadwal |
+| `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Stempel waktu pembuatan jadwal |
+| `updated_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | Trigger Auto | Stempel waktu perubahan jadwal |
+
+---
+
+### 3.17 Tabel `ambulance_coverage_areas`
+Mendefinisikan poligon geospasial area operasional ambulans beserta tarif dasar dan tarif per kilometer.
+
+| Nama Kolom | Tipe Data | Nullable | Nilai Default | Atribut & Constraint | Keterangan Fungsional |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik zona cakupan |
+| `area_code` | `VARCHAR(30)` | No | - | Unique Index | Kode unik zona layanan |
+| `area_name` | `VARCHAR(100)` | No | - | - | Nama wilayah operasional |
+| `boundary` | `GEOMETRY(Polygon, 4326)` | No | - | Spatial Index GIST | Poligon batas koordinat layanan terlayani |
+| `base_fare` | `NUMERIC(12, 2)` | No | - | `CHECK (>= 0)` | Tarif dasar penjemputan dalam zona |
+| `per_km_fare` | `NUMERIC(12, 2)` | No | - | `CHECK (>= 0)` | Tarif jarak per kilometer |
+| `is_active` | `BOOLEAN` | No | `TRUE` | - | Status keaktifan area cakupan |
+| `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Stempel waktu pembuatan zona |
+| `updated_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | Trigger Auto | Stempel waktu perubahan zona |
 
 ---
 
@@ -597,7 +719,8 @@ CREATE TYPE booking_status_enum AS ENUM (
     'COMPLETED',
     'CANCELLED',
     'EXPIRED',
-    'REQUIRES_REFUND'
+    'REQUIRES_REFUND',
+    'REFUNDED'
 );
 
 CREATE TYPE consultation_status_enum AS ENUM (
@@ -607,7 +730,9 @@ CREATE TYPE consultation_status_enum AS ENUM (
     'CONSULTATION_ENDED',
     'SUMMARY_FILED',
     'CANCELLED',
-    'EXPIRED'
+    'EXPIRED',
+    'REQUIRES_REFUND',
+    'REFUNDED'
 );
 
 CREATE TYPE ambulance_request_status_enum AS ENUM (
@@ -625,6 +750,7 @@ CREATE TYPE ambulance_request_status_enum AS ENUM (
 CREATE TYPE ambulance_operational_status_enum AS ENUM (
     'AVAILABLE',
     'ASSIGNED',
+    'DISPATCHED',
     'MAINTENANCE',
     'OFF_DUTY'
 );
@@ -647,10 +773,10 @@ CREATE TYPE ledger_entry_type_enum AS ENUM (
 
 CREATE TABLE users (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    email VARCHAR(255) NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,
-    full_name VARCHAR(255) NOT NULL,
-    phone_number VARCHAR(32) NOT NULL,
+    email VARCHAR(100) NOT NULL,
+    password_hash CHAR(60) NOT NULL,
+    full_name VARCHAR(100) NOT NULL,
+    phone_number VARCHAR(20) NOT NULL,
     role user_role_enum NOT NULL,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -664,9 +790,12 @@ CREATE TABLE user_profiles (
     date_of_birth DATE,
     gender gender_enum,
     address_line TEXT,
-    emergency_contact_name VARCHAR(255),
-    emergency_contact_phone VARCHAR(32),
+    emergency_contact_name VARCHAR(100),
+    emergency_contact_phone VARCHAR(20),
     medical_notes TEXT,
+    blood_type VARCHAR(5),
+    allergies TEXT,
+    chronic_conditions TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_profiles_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
@@ -675,11 +804,19 @@ CREATE TABLE user_profiles (
 CREATE TABLE healthcare_providers (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     user_id UUID NOT NULL,
-    str_number VARCHAR(128) NOT NULL,
-    sip_number VARCHAR(128),
-    specialization VARCHAR(128) NOT NULL,
+    str_number VARCHAR(50) NOT NULL,
+    sip_number VARCHAR(50),
+    specialization VARCHAR(50) NOT NULL,
     hourly_rate NUMERIC(12, 2) NOT NULL,
+    str_document_url VARCHAR(512),
+    sip_document_url VARCHAR(512),
+    bio TEXT,
+    rating NUMERIC(3, 2) NOT NULL DEFAULT 0.00 CHECK (rating >= 0 AND rating <= 5.00),
+    total_reviews INTEGER NOT NULL DEFAULT 0 CHECK (total_reviews >= 0),
     is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    verification_status VARCHAR(20) NOT NULL DEFAULT 'PENDING' CHECK (verification_status IN ('PENDING', 'VERIFIED', 'REJECTED')),
+    verified_at TIMESTAMPTZ,
+    rejection_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_providers_user UNIQUE (user_id),
@@ -689,8 +826,8 @@ CREATE TABLE healthcare_providers (
 
 CREATE TABLE service_catalogs (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    service_name VARCHAR(128) NOT NULL,
-    category VARCHAR(64) NOT NULL,
+    service_name VARCHAR(100) NOT NULL,
+    category VARCHAR(50) NOT NULL,
     description TEXT,
     base_rate NUMERIC(12, 2) NOT NULL,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
@@ -809,6 +946,7 @@ CREATE TABLE ambulance_requests (
     destination_geom GEOMETRY(Point, 4326),
     status ambulance_request_status_enum NOT NULL DEFAULT 'SEARCHING_FLEET',
     estimated_distance_km NUMERIC(8, 2),
+    total_fare NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (total_fare >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_ambulance_request_code UNIQUE (request_code),
@@ -856,15 +994,73 @@ CREATE TABLE payment_webhook_events (
 CREATE TABLE financial_ledger_entries (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     payment_id UUID,
-    order_id VARCHAR(128) NOT NULL,
+    order_id VARCHAR(50) NOT NULL,
     entry_type ledger_entry_type_enum NOT NULL,
     amount NUMERIC(12, 2) NOT NULL,
     balance_after NUMERIC(12, 2) NOT NULL,
-    reason_code VARCHAR(64) NOT NULL,
+    reason_code VARCHAR(50) NOT NULL,
     description TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_ledger_payment FOREIGN KEY (payment_id) REFERENCES payments (id) ON DELETE SET NULL
 );
+
+CREATE TABLE home_care_action_summaries (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    booking_id UUID NOT NULL,
+    healthcare_provider_id UUID NOT NULL,
+    blood_pressure VARCHAR(20) NOT NULL,
+    heart_rate_bpm SMALLINT NOT NULL CHECK (heart_rate_bpm > 0 AND heart_rate_bpm <= 300),
+    temperature_celsius NUMERIC(4, 1) NOT NULL CHECK (temperature_celsius >= 30.0 AND temperature_celsius <= 45.0),
+    oxygen_saturation SMALLINT CHECK (oxygen_saturation IS NULL OR (oxygen_saturation >= 0 AND oxygen_saturation <= 100)),
+    clinical_notes TEXT NOT NULL,
+    recommendations TEXT,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_action_summaries_booking FOREIGN KEY (booking_id) REFERENCES home_care_bookings (id) ON DELETE CASCADE,
+    CONSTRAINT fk_action_summaries_provider FOREIGN KEY (healthcare_provider_id) REFERENCES healthcare_providers (id)
+);
+
+CREATE UNIQUE INDEX idx_action_summaries_booking ON home_care_action_summaries (booking_id);
+
+CREATE TABLE doctor_schedules (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    doctor_id UUID NOT NULL,
+    day_of_week SMALLINT NOT NULL CHECK (day_of_week BETWEEN 0 AND 6),
+    start_time TIME NOT NULL,
+    end_time TIME NOT NULL CHECK (end_time > start_time),
+    max_quota SMALLINT NOT NULL DEFAULT 10 CHECK (max_quota > 0),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_doctor_schedule_window UNIQUE (doctor_id, day_of_week, start_time),
+    CONSTRAINT fk_doctor_schedules_doctor FOREIGN KEY (doctor_id) REFERENCES healthcare_providers (id) ON DELETE CASCADE
+);
+
+CREATE TABLE ambulance_coverage_areas (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    area_code VARCHAR(30) NOT NULL,
+    area_name VARCHAR(100) NOT NULL,
+    boundary GEOMETRY(Polygon, 4326) NOT NULL,
+    base_fare NUMERIC(12, 2) NOT NULL CHECK (base_fare >= 0),
+    per_km_fare NUMERIC(12, 2) NOT NULL CHECK (per_km_fare >= 0),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_ambulance_coverage_code UNIQUE (area_code)
+);
+
+CREATE INDEX idx_provider_services_service ON provider_services (service_id);
+CREATE INDEX idx_consultation_messages_sender ON consultation_messages (sender_id);
+CREATE INDEX idx_ambulance_requests_patient ON ambulance_requests (patient_id);
+CREATE INDEX idx_ambulance_requests_fleet ON ambulance_requests (assigned_fleet_id);
+CREATE INDEX idx_payments_booking ON payments (booking_id);
+CREATE INDEX idx_payments_consultation ON payments (consultation_id);
+CREATE INDEX idx_payments_ambulance_request ON payments (ambulance_request_id);
+CREATE INDEX idx_financial_ledger_payment ON financial_ledger_entries (payment_id);
+CREATE INDEX idx_action_summaries_provider ON home_care_action_summaries (healthcare_provider_id);
+CREATE INDEX idx_doctor_schedules_doctor ON doctor_schedules (doctor_id, is_active, day_of_week);
+CREATE INDEX idx_ambulance_coverage_boundary ON ambulance_coverage_areas USING GIST (boundary);
 
 CREATE INDEX idx_bookings_patient ON home_care_bookings (patient_id);
 CREATE INDEX idx_bookings_provider ON home_care_bookings (healthcare_provider_id);
@@ -924,5 +1120,17 @@ FOR EACH ROW EXECUTE FUNCTION update_timestamp_column();
 
 CREATE TRIGGER trg_payments_updated_at
 BEFORE UPDATE ON payments
+FOR EACH ROW EXECUTE FUNCTION update_timestamp_column();
+
+CREATE TRIGGER trg_home_care_action_summaries_updated_at
+BEFORE UPDATE ON home_care_action_summaries
+FOR EACH ROW EXECUTE FUNCTION update_timestamp_column();
+
+CREATE TRIGGER trg_doctor_schedules_updated_at
+BEFORE UPDATE ON doctor_schedules
+FOR EACH ROW EXECUTE FUNCTION update_timestamp_column();
+
+CREATE TRIGGER trg_ambulance_coverage_areas_updated_at
+BEFORE UPDATE ON ambulance_coverage_areas
 FOR EACH ROW EXECUTE FUNCTION update_timestamp_column();
 ```
