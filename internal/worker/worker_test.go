@@ -215,15 +215,33 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 		t.Fatalf("expected future scheduled consultation to remain PAID_WAITING_DOCTOR, got %s", futureStatus)
 	}
 
-	var reason, entryType string
-	var balance decimal.Decimal
-	err = env.PGPool.QueryRow(ctx, `
-		SELECT entry_type::text, reason_code, balance_after
+	var reason string
+	var ledgerCount int
+	_ = env.PGPool.QueryRow(ctx, `
+		SELECT COUNT(*)
 		FROM financial_ledger_entries
 		WHERE order_id = $1
-	`, instantOrderID).Scan(&entryType, &reason, &balance)
-	if err != nil || entryType != "CREDIT" || reason != "WAITING_ROOM_SLA_TIMEOUT" || !balance.Equal(decimal.NewFromInt(150000)) {
-		t.Fatalf("expected CREDIT WAITING_ROOM_SLA_TIMEOUT ledger entry, got err=%v type=%s reason=%s balance=%s", err, entryType, reason, balance)
+	`, instantOrderID).Scan(&ledgerCount)
+	if ledgerCount != 0 {
+		t.Fatalf("expected no duplicate CREDIT ledger entry in ReconcileWaitingRoomSLA, got %d (%s)", ledgerCount, reason)
+	}
+
+	otherStart := start.Add(6 * time.Hour)
+	otherBID := uuid.New()
+	_, _ = env.PGPool.Exec(ctx, `
+		INSERT INTO home_care_bookings (id, booking_code, patient_id, healthcare_provider_id, booking_period, service_address, service_latitude, service_longitude, base_price, total_price, status)
+		VALUES ($1, $2, $3, $4, tstzrange($5, $6, '[)'), 'Jakarta', -6.2, 106.8, 200000, 200000, 'PENDING_PAYMENT')
+	`, otherBID, "HC-OWN-"+otherBID.String()[:8], patientID, nurseProviderID, otherStart, otherStart.Add(time.Hour))
+	_, _ = env.PGPool.Exec(ctx, `
+		INSERT INTO payments (id, order_id, booking_id, gross_amount, currency, transaction_status, expiry_time)
+		VALUES ($1, $2, $3, 200000, 'IDR', 'PENDING', NOW() - INTERVAL '1 minute')
+	`, uuid.New(), "ORDER-HC-OWN-"+otherBID.String()[:8], otherBID)
+	otherLockKey := fmt.Sprintf("lock:slot:%s:%d", nurseProviderID.String(), otherStart.Unix())
+	differentOwner := uuid.NewString()
+	_ = env.RedisClient.Set(ctx, otherLockKey, differentOwner, 15*time.Minute).Err()
+	runner.ReconcileExpiredPayments(ctx)
+	if val, _ := env.RedisClient.Get(ctx, otherLockKey).Result(); val != differentOwner {
+		t.Fatalf("expected worker not to delete slot lock owned by another booking, got %q", val)
 	}
 
 	zScore, zErr := env.RedisClient.ZScore(ctx, consultation.TerminationScheduleZSetKey, activeID.String()).Result()

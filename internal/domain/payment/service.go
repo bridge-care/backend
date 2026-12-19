@@ -111,12 +111,23 @@ func (s *Service) applyWebhookTx(ctx context.Context, payload *MidtransWebhookPa
 	if !amount.Equal(p.GrossAmount) {
 		return nil, ErrGrossAmountMismatch
 	}
+	targetAmount, err := s.repo.GetTargetAuthoritativeAmountTx(ctx, tx, p)
+	if err != nil {
+		return nil, err
+	}
+	if !amount.Equal(targetAmount) {
+		return nil, ErrGrossAmountMismatch
+	}
+	if cur := strings.TrimSpace(payload.Currency); cur != "" && !strings.EqualFold(cur, strings.TrimSpace(p.Currency)) {
+		return nil, fmt.Errorf("%w: currency mismatch", ErrValidation)
+	}
 
+	txStatus := strings.ToLower(strings.TrimSpace(payload.TransactionStatus))
 	payloadBytes, _ := json.Marshal(payload)
 	hashRaw := sha512.Sum512(payloadBytes)
 	payloadHash := hex.EncodeToString(hashRaw[:])
 
-	isNew, err := s.repo.InsertWebhookEventIfNewTx(ctx, tx, payload.OrderID, payload.TransactionStatus, payloadHash, payloadBytes)
+	isNew, err := s.repo.InsertWebhookEventIfNewTx(ctx, tx, payload.OrderID, txStatus, payloadHash, payloadBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -124,8 +135,12 @@ func (s *Service) applyWebhookTx(ctx context.Context, payload *MidtransWebhookPa
 		_ = tx.Commit(ctx)
 		return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "NOOP_DUPLICATE_EVENT_IGNORED", Status: p.TransactionStatus}, nil
 	}
+	if isIgnoredTransition(p.TransactionStatus, txStatus) {
+		_ = tx.Commit(ctx)
+		return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "NOOP_DUPLICATE_EVENT_IGNORED", Status: p.TransactionStatus}, nil
+	}
 
-	res, slotInfo, err := s.mutatePaymentStateTx(ctx, tx, p, payload, amount)
+	res, slotInfo, err := s.mutatePaymentStateTx(ctx, tx, p, payload, txStatus, amount)
 	if err != nil {
 		return nil, err
 	}
@@ -144,10 +159,34 @@ type bookingSlotWindow struct {
 	end        time.Time
 }
 
-func (s *Service) mutatePaymentStateTx(ctx context.Context, tx pgx.Tx, p *Payment, payload *MidtransWebhookPayload, amount decimal.Decimal) (*WebhookProcessingResult, *bookingSlotWindow, error) {
-	txStatus := strings.ToLower(strings.TrimSpace(payload.TransactionStatus))
-	if txStatus == "settlement" || txStatus == "capture" {
+func isIgnoredTransition(currentStatus, nextEvent string) bool {
+	if currentStatus == "REFUND" || currentStatus == "CHARGEBACK" {
+		return true
+	}
+	if currentStatus == "SETTLEMENT" || currentStatus == "CAPTURE" {
+		return nextEvent != "refund" && nextEvent != "chargeback"
+	}
+	return false
+}
+
+func (s *Service) mutatePaymentStateTx(ctx context.Context, tx pgx.Tx, p *Payment, payload *MidtransWebhookPayload, txStatus string, amount decimal.Decimal) (*WebhookProcessingResult, *bookingSlotWindow, error) {
+	statusCode := strings.TrimSpace(payload.StatusCode)
+	fraudStatus := strings.ToLower(strings.TrimSpace(payload.FraudStatus))
+	if txStatus == "settlement" {
+		if statusCode != "200" {
+			return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "STATUS_UPDATED", Status: p.TransactionStatus}, nil, nil
+		}
 		return s.handleSettlementTx(ctx, tx, p, payload, amount)
+	}
+	if txStatus == "capture" {
+		switch {
+		case statusCode == "200" && fraudStatus == "accept":
+			return s.handleSettlementTx(ctx, tx, p, payload, amount)
+		case fraudStatus == "deny":
+			txStatus = "deny"
+		default:
+			return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "STATUS_UPDATED", Status: "PENDING"}, nil, nil
+		}
 	}
 
 	mapped := mapGatewayStatus(txStatus)
@@ -220,6 +259,7 @@ func (s *Service) loadBookingSlotInfo(ctx context.Context, tx pgx.Tx, p *Payment
 }
 
 func (s *Service) CreateSnapTransaction(ctx context.Context, req *CreateSnapTokenRequest) (*CreateSnapTokenResponse, error) {
+	req.GrossAmount = req.GrossAmount.Round(0)
 	if err := validateSnapRequest(req); err != nil {
 		return nil, err
 	}

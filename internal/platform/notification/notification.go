@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/mail"
 	"net/smtp"
 	"os"
 	"strings"
@@ -132,7 +133,7 @@ func (s *NotificationService) SendPush(ctx context.Context, userID uuid.UUID, ti
 				Data: data,
 			}
 			if _, err := s.fcmClient.Send(ctx, msg); err != nil {
-				slog.Warn("fcm_send_token_failed", slog.String("error", err.Error()), slog.String("token", tok))
+				slog.Warn("fcm_send_token_failed", slog.String("error", err.Error()), slog.String("token_hint", redactToken(tok)))
 				status = "FAILED"
 				errReason = err.Error()
 			}
@@ -150,6 +151,14 @@ func (s *NotificationService) SendPush(ctx context.Context, userID uuid.UUID, ti
 }
 
 func (s *NotificationService) SendEmail(ctx context.Context, toEmail, subject, htmlBody string) error {
+	cleanTo, err := validateEmailAddress(toEmail)
+	if err != nil {
+		return err
+	}
+	if hasCRLF(subject) || hasCRLF(s.cfg.SMTPFromName) {
+		return fmt.Errorf("invalid email header characters")
+	}
+
 	status := "SENT"
 	var errReason string
 
@@ -159,10 +168,14 @@ func (s *NotificationService) SendEmail(ctx context.Context, toEmail, subject, h
 		if from == "" {
 			from = s.cfg.SMTPUser
 		}
+		cleanFrom, fromErr := validateEmailAddress(from)
+		if fromErr != nil {
+			return fromErr
+		}
 
 		headers := make(map[string]string)
-		headers["From"] = fmt.Sprintf("%s <%s>", s.cfg.SMTPFromName, from)
-		headers["To"] = toEmail
+		headers["From"] = fmt.Sprintf("%s <%s>", s.cfg.SMTPFromName, cleanFrom)
+		headers["To"] = cleanTo
 		headers["Subject"] = subject
 		headers["MIME-Version"] = "1.0"
 		headers["Content-Type"] = "text/html; charset=UTF-8"
@@ -179,23 +192,46 @@ func (s *NotificationService) SendEmail(ctx context.Context, toEmail, subject, h
 			auth = smtp.PlainAuth("", s.cfg.SMTPUser, s.cfg.SMTPPassword, s.cfg.SMTPHost)
 		}
 
-		err := smtp.SendMail(addr, auth, from, []string{toEmail}, []byte(msgBuilder.String()))
+		err := smtp.SendMail(addr, auth, cleanFrom, []string{cleanTo}, []byte(msgBuilder.String()))
 		if err != nil {
-			slog.Warn("smtp_send_email_failed", slog.String("error", err.Error()), slog.String("to", toEmail))
+			slog.Warn("smtp_send_email_failed", slog.String("error", err.Error()), slog.String("to", cleanTo))
 			status = "FAILED"
 			errReason = err.Error()
 		} else {
-			slog.Info("smtp_email_sent_successfully", slog.String("to", toEmail), slog.String("subject", subject))
+			slog.Info("smtp_email_sent_successfully", slog.String("to", cleanTo), slog.String("subject", subject))
 		}
 	} else {
 		slog.Info("smtp_simulated_dispatch",
-			slog.String("to", toEmail),
+			slog.String("to", cleanTo),
 			slog.String("subject", subject),
 		)
 	}
 
-	s.logNotification(ctx, nil, "EMAIL", toEmail, subject, htmlBody, status, errReason)
+	s.logNotification(ctx, nil, "EMAIL", cleanTo, subject, htmlBody, status, errReason)
 	return nil
+}
+
+func validateEmailAddress(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || hasCRLF(trimmed) {
+		return "", fmt.Errorf("invalid email address")
+	}
+	parsed, err := mail.ParseAddress(trimmed)
+	if err != nil || parsed.Address != trimmed {
+		return "", fmt.Errorf("invalid email address")
+	}
+	return trimmed, nil
+}
+
+func hasCRLF(s string) bool {
+	return strings.ContainsAny(s, "\r\n")
+}
+
+func redactToken(tok string) string {
+	if len(tok) <= 6 {
+		return "[redacted]"
+	}
+	return "..." + tok[len(tok)-6:]
 }
 
 func (s *NotificationService) logNotification(ctx context.Context, userID *uuid.UUID, channel, recipient, title, content, status, errReason string) {

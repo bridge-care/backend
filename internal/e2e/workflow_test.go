@@ -50,6 +50,7 @@ func (s *stubE2ESnapGateway) CreateTransaction(_ context.Context, req *payment.C
 
 func setupE2ESuite(t *testing.T) *e2eSuite {
 	t.Helper()
+	t.Setenv("USER_DEFAULT_PASSWORD", "E2ETestPass123!")
 	env := testutil.SetupTestEnv(t)
 	if err := database.SeedAll(context.Background(), env.PGPool); err != nil {
 		t.Fatalf("seed e2e db error: %v", err)
@@ -68,7 +69,7 @@ func setupE2ESuite(t *testing.T) *e2eSuite {
 
 	r := chi.NewRouter()
 	authMW := middleware.Authenticate(cfg.JWTSecret, authSvc)
-	auth.NewHandler(authSvc, false).RegisterRoutes(r, authMW)
+	auth.NewHandler(authSvc, false, cfg.RefreshTokenExpiryDays).RegisterRoutes(r, authMW)
 	booking.NewHandler(bkgSvc).RegisterRoutes(r, authMW)
 	payment.NewHandler(paySvc).RegisterRoutes(r, authMW)
 
@@ -91,7 +92,7 @@ func (s *e2eSuite) doRequest(method string, path string, body any, bearer string
 }
 
 func (s *e2eSuite) loginSeededPatient(t *testing.T) string {
-	return s.loginE2EUser(t, "sarah.santoso@bridgecare.id", "Patient123!")
+	return s.loginE2EUser(t, "sarah.santoso@bridgecare.id", "E2ETestPass123!")
 }
 
 func (s *e2eSuite) loginE2EUser(t *testing.T, email, password string) string {
@@ -325,6 +326,7 @@ func buildSignedHook(orderID string, amount decimal.Decimal, key string) payment
 }
 
 func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
+	t.Setenv("USER_DEFAULT_PASSWORD", "E2ETestPass123!")
 	env := testutil.SetupTestEnv(t)
 	ctx := context.Background()
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
@@ -350,13 +352,13 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 
 	r := chi.NewRouter()
 	authMW := middleware.Authenticate(cfg.JWTSecret, authSvc)
-	auth.NewHandler(authSvc, false).RegisterRoutes(r, authMW)
+	auth.NewHandler(authSvc, false, cfg.RefreshTokenExpiryDays).RegisterRoutes(r, authMW)
 	payment.NewHandler(paySvc).RegisterRoutes(r, authMW)
 	consultation.NewHandler(consSvc, hub).RegisterRoutes(r, authMW)
 
 	s := &e2eSuite{env: env, router: r, serverKey: cfg.MidtransServerKey}
-	patientTok := s.loginE2EUser(t, "sarah.santoso@bridgecare.id", "Patient123!")
-	doctorTok := s.loginE2EUser(t, "doctor.handoko@bridgecare.id", "Doctor123!")
+	patientTok := s.loginE2EUser(t, "sarah.santoso@bridgecare.id", "E2ETestPass123!")
+	doctorTok := s.loginE2EUser(t, "doctor.handoko@bridgecare.id", "E2ETestPass123!")
 
 	loc := time.FixedZone("Asia/Jakarta", 7*3600)
 	nowJKT := time.Now().In(loc)

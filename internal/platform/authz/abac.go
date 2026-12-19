@@ -77,7 +77,10 @@ func (e *Evaluator) authorizeRead(sub Subject, res Resource) error {
 	}
 
 	if sub.Role == "DISPATCHER" {
-		return nil
+		if res.Type == "ambulance" {
+			return nil
+		}
+		return ErrAccessDenied
 	}
 
 	return ErrAccessDenied
@@ -96,7 +99,7 @@ func (e *Evaluator) authorizeMutateStatus(sub Subject, res Resource) error {
 		return ErrUnassignedProvider
 	}
 
-	if res.Status == "COMPLETED" || res.Status == "CANCELLED" {
+	if isTerminalStatus(res.Status) {
 		return ErrInvalidStatusMutation
 	}
 
@@ -108,7 +111,7 @@ func (e *Evaluator) authorizeCancel(sub Subject, res Resource) error {
 		if res.OwnerID != sub.UserID {
 			return ErrAccessDenied
 		}
-		if res.Status == "IN_SERVICE" || res.Status == "COMPLETED" || res.Status == "CANCELLED" {
+		if res.Status == "IN_SERVICE" || isTerminalStatus(res.Status) {
 			return ErrInvalidStatusMutation
 		}
 		return nil
@@ -121,6 +124,10 @@ func (e *Evaluator) authorizeDispatch(sub Subject) error {
 		return nil
 	}
 	return ErrAccessDenied
+}
+
+func isTerminalStatus(status string) bool {
+	return status == "COMPLETED" || status == "CANCELLED" || status == "EXPIRED" || status == "REQUIRES_REFUND" || status == "REFUNDED"
 }
 
 func isMedicalRole(role string) bool {

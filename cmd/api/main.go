@@ -51,6 +51,10 @@ func main() {
 	decimal.MarshalJSONWithoutQuotes = true
 	cfg := config.Load()
 	logger.Setup(cfg.AppEnv)
+	if err := cfg.Validate(); err != nil {
+		logger.Error("invalid application configuration", "error", err.Error())
+		os.Exit(1)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -105,9 +109,11 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 		SMTPFromName:            cfg.SMTPFromName,
 	}, pgPool)
 
-	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/uploads", 5*1024*1024)
+	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/api/v1/uploads", 5*1024*1024)
+	storageRepo := storage.NewRepository(pgPool)
 	authService := auth.NewService(auth.NewRepository(pgPool), cfg, redisClient)
 	authService.SetAuditLogger(auditService)
+	authService.SetFileOwnershipChecker(storageRepo)
 	paymentService := payment.NewService(payment.NewRepository(pgPool), cfg, redisClient)
 	paymentService.SetAuditLogger(auditService)
 	bookingService := booking.NewService(booking.NewRepository(pgPool), redisClient, paymentService)
@@ -115,6 +121,7 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	broker := realtime.NewBroker(redisClient)
 	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
 	consultationService.SetAuditLogger(auditService)
+	consultationService.SetFileOwnershipChecker(storageRepo)
 	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
 	go wsHub.Run()
 	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
@@ -122,15 +129,16 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	ambHub := ambulance.NewHub(ambulanceService, broker, cfg.AllowedOrigins)
 	go ambHub.Run()
 	adminService := admin.NewService(admin.NewRepository(pgPool), auditService)
+	adminService.SetTokenRevoker(authService, time.Duration(cfg.RefreshTokenExpiryDays)*24*time.Hour)
 
 	return &domainHandlers{
-		auth:         auth.NewHandler(authService, cfg.AppEnv == "production"),
+		auth:         auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
 		authChecker:  authService,
 		booking:      booking.NewHandler(bookingService),
 		consultation: consultation.NewHandler(consultationService, wsHub),
 		ambulance:    ambulance.NewHandler(ambulanceService, ambHub),
 		payment:      payment.NewHandler(paymentService),
-		storage:      storage.NewHandler(fileStorage),
+		storage:      storage.NewHandler(fileStorage, storageRepo),
 		admin:        admin.NewHandler(adminService),
 	}
 }
@@ -138,6 +146,8 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, h *domainHandlers) *chi.Mux {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
+	r.Use(middleware.SecurityHeaders(cfg.CookieSecure))
+	r.Use(middleware.MaxJSONBody(1 << 20))
 	r.Use(middleware.Logger)
 	r.Use(chimiddleware.Recoverer)
 	r.Use(cors.Handler(cors.Options{
@@ -148,6 +158,7 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		AllowCredentials: true,
 		MaxAge:           300,
 	}))
+	r.Use(scopedRateLimit(redisClient))
 
 	r.Get("/api/v1/health", newHealthHandler(
 		func(ctx context.Context) error {
@@ -169,9 +180,10 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		return r
 	}
 
-	authMiddleware := middleware.Authenticate(cfg.JWTSecret, h.authChecker)
+	baseAuthMW := middleware.Authenticate(cfg.JWTSecret, h.authChecker)
+	authMiddleware := withAuthAndIdempotency(baseAuthMW, middleware.Idempotency(redisClient, 24*time.Hour))
 	if h.auth != nil {
-		h.auth.RegisterRoutes(r, authMiddleware)
+		h.auth.RegisterRoutes(r, baseAuthMW)
 	}
 	if h.booking != nil {
 		h.booking.RegisterRoutes(r, authMiddleware)
@@ -183,16 +195,65 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		h.ambulance.RegisterRoutes(r, authMiddleware)
 	}
 	if h.payment != nil {
-		h.payment.RegisterRoutes(r, authMiddleware)
+		h.payment.RegisterRoutes(r, baseAuthMW)
 	}
 	if h.storage != nil {
-		h.storage.RegisterRoutes(r, authMiddleware)
+		h.storage.RegisterRoutes(r, baseAuthMW)
 	}
 
 	if h.admin != nil {
 		h.admin.RegisterRoutes(r, authMiddleware)
 	}
 	return r
+}
+
+func scopedRateLimit(redisClient *goredis.Client) func(http.Handler) http.Handler {
+	loginRL := middleware.RateLimit(redisClient, middleware.RateLimitConfig{Name: "auth-login", Limit: 20, Window: time.Minute, ByMail: true})
+	registerRL := middleware.RateLimit(redisClient, middleware.RateLimitConfig{Name: "auth-register", Limit: 10, Window: time.Minute})
+	refreshRL := middleware.RateLimit(redisClient, middleware.RateLimitConfig{Name: "auth-refresh", Limit: 30, Window: time.Minute})
+	uploadRL := middleware.RateLimit(redisClient, middleware.RateLimitConfig{Name: "upload", Limit: 20, Window: time.Minute})
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				switch r.URL.Path {
+				case "/api/v1/auth/login":
+					loginRL(next).ServeHTTP(w, r)
+					return
+				case "/api/v1/auth/register/patient", "/api/v1/auth/register/provider":
+					registerRL(next).ServeHTTP(w, r)
+					return
+				case "/api/v1/auth/refresh":
+					refreshRL(next).ServeHTTP(w, r)
+					return
+				case "/api/v1/uploads/documents":
+					uploadRL(next).ServeHTTP(w, r)
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func withAuthAndIdempotency(authMW, idemMW func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return authMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && isIdempotentEndpoint(r.URL.Path) {
+				idemMW(next).ServeHTTP(w, r)
+				return
+			}
+			next.ServeHTTP(w, r)
+		}))
+	}
+}
+
+func isIdempotentEndpoint(path string) bool {
+	switch path {
+	case "/api/v1/bookings", "/api/v1/consultations", "/api/v1/ambulance/requests", "/api/v1/admin/refunds":
+		return true
+	default:
+		return false
+	}
 }
 
 func newHealthHandler(pgCheck func(context.Context) error, redisCheck func(context.Context) error) http.HandlerFunc {

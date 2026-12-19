@@ -96,12 +96,26 @@ func TestPostGISCoverageValidationAndConcurrentSkipLockedDispatch(t *testing.T) 
 	var wg sync.WaitGroup
 	barrier := make(chan struct{})
 
+	patientIDs := make([]uuid.UUID, 5)
+	for i := range patientIDs {
+		pid := uuid.New()
+		patientIDs[i] = pid
+		_, err := env.PGPool.Exec(ctx, `
+			INSERT INTO users (id, email, password_hash, full_name, phone_number, role, is_active)
+			VALUES ($1, $2, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'Amb Test', $3, 'PATIENT', true)
+		`, pid, "amb.test."+pid.String()[:8]+"@bridgecare.id", "+62818"+pid.String()[:7])
+		if err != nil {
+			t.Fatalf("insert test patient error: %v", err)
+		}
+	}
+
+	var assignedPatientID uuid.UUID
 	for i := 0; i < 5; i++ {
 		wg.Add(1)
-		go func() {
+		go func(pid uuid.UUID) {
 			defer wg.Done()
 			<-barrier
-			res, err := svc.CreateRequest(ctx, patientID, &ambulance.CreateAmbulanceRequest{
+			res, err := svc.CreateRequest(ctx, pid, &ambulance.CreateAmbulanceRequest{
 				PickupAddress:           "Menteng, Jakarta Pusat",
 				PickupLatitude:          -6.1912,
 				PickupLongitude:         106.8415,
@@ -115,17 +129,26 @@ func TestPostGISCoverageValidationAndConcurrentSkipLockedDispatch(t *testing.T) 
 				atomic.AddInt64(&assignedCount, 1)
 				mu.Lock()
 				assignedFleets[res.AssignedFleet.FleetID] = true
+				assignedPatientID = pid
 				mu.Unlock()
 			} else if res.Status == "NO_FLEET_AVAILABLE" {
 				atomic.AddInt64(&noFleetCount, 1)
 			}
-		}()
+		}(patientIDs[i])
 	}
 	close(barrier)
 	wg.Wait()
 
 	if assignedCount != 2 || noFleetCount != 3 || len(assignedFleets) != 2 {
 		t.Fatalf("expected 2 unique fleets assigned and 3 NO_FLEET_AVAILABLE, got assigned=%d noFleet=%d unique=%d", assignedCount, noFleetCount, len(assignedFleets))
+	}
+
+	if _, err := svc.CreateRequest(ctx, assignedPatientID, &ambulance.CreateAmbulanceRequest{
+		PickupAddress:   "Menteng, Jakarta Pusat",
+		PickupLatitude:  -6.1912,
+		PickupLongitude: 106.8415,
+	}); !errors.Is(err, ambulance.ErrActiveRequestExists) {
+		t.Fatalf("expected ErrActiveRequestExists for duplicate active request by same patient, got %v", err)
 	}
 }
 
@@ -173,10 +196,13 @@ func TestTelemetryIsolationAndPostServicePaymentLifecycle(t *testing.T) {
 	var fleetLatBefore float64
 	_ = env.PGPool.QueryRow(ctx, "SELECT updated_at, latitude FROM ambulance_fleets WHERE id = $1", fleetID).Scan(&fleetUpdatedBefore, &fleetLatBefore)
 
-	time.Sleep(20 * time.Millisecond)
 	if _, err := svc.SubmitDriverLocation(ctx, driverSub, -6.1920, 106.8420); err != nil {
 		t.Fatalf("submit driver location 1 failed: %v", err)
 	}
+	if _, err := svc.SubmitDriverLocation(ctx, driverSub, -6.2050, 106.8550); !errors.Is(err, ambulance.ErrValidation) {
+		t.Fatalf("expected unrealistic telemetry speed spike rejected, got %v", err)
+	}
+	_, _ = env.PGPool.Exec(ctx, "UPDATE ambulance_telemetry_locations SET recorded_at = NOW() - INTERVAL '3 minutes' WHERE fleet_id = $1", fleetID)
 	if _, err := svc.SubmitDriverLocation(ctx, driverSub, -6.2050, 106.8550); err != nil {
 		t.Fatalf("submit driver location 2 failed: %v", err)
 	}
@@ -207,5 +233,20 @@ func TestTelemetryIsolationAndPostServicePaymentLifecycle(t *testing.T) {
 	_ = env.PGPool.QueryRow(ctx, "SELECT COUNT(*) FROM payments WHERE order_id = $1 AND ambulance_request_id = $2", arrivedRes.PaymentDetails.OrderID, res.RequestID).Scan(&payCount)
 	if payCount != 1 {
 		t.Fatalf("expected persisted payment row for post-service billing, count=%d", payCount)
+	}
+
+	if _, err := svc.UpdateStatus(ctx, driverSub, res.RequestID, "COMPLETED"); !errors.Is(err, authz.ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied for driver completing ARRIVED_HOSPITAL, got %v", err)
+	}
+	if _, err := svc.UpdateStatus(ctx, authz.Subject{UserID: uuid.New(), Role: "DISPATCHER"}, res.RequestID, "COMPLETED"); !errors.Is(err, authz.ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied for dispatcher completing ARRIVED_HOSPITAL, got %v", err)
+	}
+	adminSub := authz.Subject{UserID: uuid.MustParse("10000000-0000-0000-0000-000000000001"), Role: "ADMIN"}
+	if _, err := svc.UpdateStatus(ctx, adminSub, res.RequestID, "COMPLETED"); !errors.Is(err, ambulance.ErrInvalidTransition) {
+		t.Fatalf("expected admin denied COMPLETED without SETTLEMENT payment, got %v", err)
+	}
+	_, _ = env.PGPool.Exec(ctx, "UPDATE payments SET transaction_status = 'SETTLEMENT' WHERE order_id = $1", arrivedRes.PaymentDetails.OrderID)
+	if _, err := svc.UpdateStatus(ctx, adminSub, res.RequestID, "COMPLETED"); err != nil {
+		t.Fatalf("expected admin COMPLETED allowed after SETTLEMENT, got %v", err)
 	}
 }

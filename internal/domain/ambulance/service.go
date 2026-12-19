@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,7 +22,10 @@ import (
 	"github.com/bridge-care/backend/internal/platform/realtime"
 )
 
+const maxTelemetrySpeedKMPH = 180.0
+
 var (
+	wsTicketHexRegex    = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	ErrOutOfServiceArea = errors.New("coordinates provided are outside the operational bounding box")
 	ErrValidation       = errors.New("invalid ambulance request parameters")
 	ErrInvalidWSTicket  = errors.New("invalid or expired ambulance websocket ticket")
@@ -73,6 +78,15 @@ func (s *Service) ValidateCoverageFallback(lat, lon float64) bool {
 func (s *Service) CreateRequest(ctx context.Context, patientID uuid.UUID, req *CreateAmbulanceRequest) (*CreateAmbulanceResponse, error) {
 	if strings.TrimSpace(req.PickupAddress) == "" {
 		return nil, fmt.Errorf("%w: pickup_address is required", ErrValidation)
+	}
+	if !isValidCoordinate(req.PickupLatitude, req.PickupLongitude) {
+		return nil, fmt.Errorf("%w: invalid pickup coordinates", ErrValidation)
+	}
+	if (req.DestinationLatitude != nil) != (req.DestinationLongitude != nil) {
+		return nil, fmt.Errorf("%w: destination latitude and longitude must be provided together", ErrValidation)
+	}
+	if req.DestinationLatitude != nil && !isValidCoordinate(*req.DestinationLatitude, *req.DestinationLongitude) {
+		return nil, fmt.Errorf("%w: invalid destination coordinates", ErrValidation)
 	}
 	if _, err := s.repo.FindCoverageArea(ctx, req.PickupLongitude, req.PickupLatitude); err != nil {
 		return nil, err
@@ -169,9 +183,23 @@ func (s *Service) SubmitDriverLocation(ctx context.Context, sub authz.Subject, l
 	if sub.Role != "AMBULANCE_DRIVER" {
 		return time.Time{}, authz.ErrAccessDenied
 	}
+	if !isValidCoordinate(lat, lon) {
+		return time.Time{}, fmt.Errorf("%w: invalid WGS84 coordinates", ErrValidation)
+	}
 	fleet, err := s.repo.GetFleetByDriverID(ctx, sub.UserID)
 	if err != nil {
 		return time.Time{}, err
+	}
+	if prev, prevErr := s.repo.GetLatestTelemetryPoint(ctx, fleet.ID); prevErr == nil && prev != nil {
+		distKM := HaversineKM(prev.Latitude, prev.Longitude, lat, lon)
+		elapsed := time.Since(prev.RecordedAt)
+		if elapsed > 0 {
+			if distKM/elapsed.Hours() > maxTelemetrySpeedKMPH {
+				return time.Time{}, fmt.Errorf("%w: unrealistic telemetry speed spike", ErrValidation)
+			}
+		} else if distKM > 0.5 {
+			return time.Time{}, fmt.Errorf("%w: unrealistic telemetry jump", ErrValidation)
+		}
 	}
 	recordedAt, err := s.repo.InsertTelemetryOnly(ctx, fleet.ID, lat, lon)
 	if err != nil {
@@ -350,6 +378,9 @@ func (s *Service) resolveWSScope(ctx context.Context, sub authz.Subject, req *Am
 }
 
 func (s *Service) ValidateAndConsumeWSTicket(ctx context.Context, token string) (uuid.UUID, string, string, error) {
+	if !wsTicketHexRegex.MatchString(token) {
+		return uuid.Nil, "", "", ErrInvalidWSTicket
+	}
 	key := "ticket:ws:ambulance:" + token
 	luaScript := `
 		local val = redis.call('GET', KEYS[1])
@@ -377,6 +408,13 @@ func (s *Service) ValidateAndConsumeWSTicket(ctx context.Context, token string) 
 		return uuid.Nil, "", "", ErrInvalidWSTicket
 	}
 	return userUUID, parts[1], parts[2], nil
+}
+
+func isValidCoordinate(lat, lon float64) bool {
+	if math.IsNaN(lat) || math.IsInf(lat, 0) || math.IsNaN(lon) || math.IsInf(lon, 0) {
+		return false
+	}
+	return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180
 }
 
 func authorizeRequestRead(sub authz.Subject, req *Request, driverID *uuid.UUID) error {

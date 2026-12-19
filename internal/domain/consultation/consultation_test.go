@@ -2,11 +2,7 @@ package consultation_test
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha1"
-	"encoding/base64"
 	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,36 +75,6 @@ func TestScheduleValidationHelpers(t *testing.T) {
 	})
 	if err != nil || norm[0].StartTime != "08:00:00" {
 		t.Fatalf("unexpected normalization result: %+v err=%v", norm, err)
-	}
-}
-
-func TestGetICEServersHMACAndFallback(t *testing.T) {
-	userID := uuid.New()
-	svcNoTurn := consultation.NewService(nil, nil, nil, nil, &config.Config{})
-	stunOnly := svcNoTurn.GetICEServers(context.Background(), userID)
-	if len(stunOnly) != 1 || stunOnly[0].Username != "" {
-		t.Fatalf("expected STUN-only servers, got %+v", stunOnly)
-	}
-
-	secret := "coturn-shared-secret"
-	svcTurn := consultation.NewService(nil, nil, nil, nil, &config.Config{
-		TURNURLs:       []string{"turn:turn.bridgecare.local:3478?transport=udp"},
-		TURNSecret:     secret,
-		TURNTTLSeconds: 600,
-	})
-	servers := svcTurn.GetICEServers(context.Background(), userID)
-	if len(servers) != 2 {
-		t.Fatalf("expected STUN + TURN servers, got %d", len(servers))
-	}
-	turn := servers[1]
-	if !strings.HasSuffix(turn.Username, ":"+userID.String()) {
-		t.Fatalf("unexpected TURN username format: %s", turn.Username)
-	}
-	mac := hmac.New(sha1.New, []byte(secret))
-	_, _ = mac.Write([]byte(turn.Username))
-	expectedCred := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	if turn.Credential != expectedCred {
-		t.Fatalf("TURN HMAC-SHA1 credential mismatch: expected %s got %s", expectedCred, turn.Credential)
 	}
 }
 

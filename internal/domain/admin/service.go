@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
@@ -11,13 +12,26 @@ import (
 	"github.com/bridge-care/backend/internal/platform/audit"
 )
 
+type TokenRevoker interface {
+	RevokeUserTokensBefore(ctx context.Context, userID string, ttl time.Duration) error
+}
+
 type Service struct {
-	repo  *Repository
-	audit audit.Logger
+	repo         *Repository
+	audit        audit.Logger
+	tokenRevoker TokenRevoker
+	revokeTTL    time.Duration
 }
 
 func NewService(repo *Repository, auditLogger audit.Logger) *Service {
-	return &Service{repo: repo, audit: auditLogger}
+	return &Service{repo: repo, audit: auditLogger, revokeTTL: 7 * 24 * time.Hour}
+}
+
+func (s *Service) SetTokenRevoker(revoker TokenRevoker, ttl time.Duration) {
+	s.tokenRevoker = revoker
+	if ttl > 0 {
+		s.revokeTTL = ttl
+	}
 }
 
 func (s *Service) record(actor Actor, action, desc, entityType, entityID string, changes map[string]any) {
@@ -74,6 +88,11 @@ func (s *Service) VerifyProvider(ctx context.Context, id uuid.UUID, actor Actor,
 	if status == "VERIFIED" {
 		s.record(actor, "PROVIDER_VERIFIED", audit.FormatNakesVerified(actor.Name, item.FullName, item.Role), "HEALTHCARE_PROVIDER", item.ID.String(), map[string]any{"verification_status": status})
 	} else {
+		if s.tokenRevoker != nil {
+			if err := s.tokenRevoker.RevokeUserTokensBefore(ctx, item.UserID.String(), s.revokeTTL); err != nil {
+				return nil, fmt.Errorf("revoke rejected provider session error: %w", err)
+			}
+		}
 		s.record(actor, "PROVIDER_REJECTED", audit.FormatProviderRejected(actor.Name, item.FullName, *cleanReason), "HEALTHCARE_PROVIDER", item.ID.String(), map[string]any{"verification_status": status, "reason": *cleanReason})
 	}
 	return item, nil
@@ -179,8 +198,8 @@ func validateServicePayload(req *UpsertServiceRequest) error {
 	if strings.TrimSpace(req.ServiceName) == "" || strings.TrimSpace(req.Category) == "" {
 		return fmt.Errorf("%w: service_name and category are required", ErrValidation)
 	}
-	if req.BaseRate.LessThan(decimal.Zero) {
-		return fmt.Errorf("%w: base_rate cannot be negative", ErrValidation)
+	if req.BaseRate.LessThanOrEqual(decimal.Zero) {
+		return fmt.Errorf("%w: base_rate must be positive", ErrValidation)
 	}
 	return nil
 }

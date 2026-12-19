@@ -56,17 +56,21 @@ func (r *Repository) ProcessManualRefundTx(ctx context.Context, orderID, reason 
 	var paymentID uuid.UUID
 	var bookingID, consultationID *uuid.UUID
 	var grossAmount decimal.Decimal
+	var txStatus string
 	err = tx.QueryRow(ctx, `
-		SELECT id, booking_id, consultation_id, gross_amount
+		SELECT id, booking_id, consultation_id, gross_amount, transaction_status::text
 		FROM payments
 		WHERE order_id = $1
 		FOR UPDATE
-	`, orderID).Scan(&paymentID, &bookingID, &consultationID, &grossAmount)
+	`, orderID).Scan(&paymentID, &bookingID, &consultationID, &grossAmount, &txStatus)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRefundNotFound
 		}
 		return nil, fmt.Errorf("lock payment for refund error: %w", err)
+	}
+	if txStatus != "SETTLEMENT" && txStatus != "CAPTURE" {
+		return nil, ErrRefundNotEligible
 	}
 
 	if err := transitionRefundTargetTx(ctx, tx, bookingID, consultationID); err != nil {
@@ -120,14 +124,12 @@ func insertRefundDebitLedgerTx(ctx context.Context, tx pgx.Tx, paymentID uuid.UU
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, ledgerLockID); err != nil {
 		return err
 	}
-	prevBalance := decimal.Zero
-	_ = tx.QueryRow(ctx, `
-		SELECT balance_after
-		FROM financial_ledger_entries
-		WHERE order_id = $1
-		ORDER BY created_at DESC, id DESC
-		LIMIT 1
-	`, orderID).Scan(&prevBalance)
+	var prevBalance decimal.Decimal
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE((SELECT balance_after FROM financial_ledger_entries ORDER BY created_at DESC, id DESC LIMIT 1), 0)
+	`).Scan(&prevBalance); err != nil {
+		return fmt.Errorf("query latest global ledger balance error: %w", err)
+	}
 
 	newBalance := prevBalance.Sub(amount)
 	_, err := tx.Exec(ctx, `

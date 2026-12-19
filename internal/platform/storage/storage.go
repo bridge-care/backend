@@ -7,10 +7,13 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
 )
+
+var storedFilenameRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(pdf|jpg|png)$`)
 
 var (
 	ErrFileTooLarge     = errors.New("file size exceeds maximum allowed limit")
@@ -38,7 +41,7 @@ func NewFileStorage(baseDir, urlPath string, maxSize int64) *FileStorage {
 		baseDir = "/var/data/uploads"
 	}
 	if urlPath == "" {
-		urlPath = "/uploads"
+		urlPath = "/api/v1/uploads"
 	}
 	if maxSize <= 0 {
 		maxSize = 5 * 1024 * 1024
@@ -112,6 +115,30 @@ func (s *FileStorage) Save(fileHeader *multipart.FileHeader) (*UploadedFile, err
 		Filename:  targetFilename,
 		MIMEType:  detectedMIME,
 		SizeBytes: fileHeader.Size,
-		URL:       fmt.Sprintf("%s/%s", s.urlPath, targetFilename),
+		URL:       fmt.Sprintf("%s/%s", strings.TrimRight(s.urlPath, "/"), fileID.String()),
 	}, nil
+}
+
+func (s *FileStorage) OpenFile(storedFilename string) (*os.File, error) {
+	if !storedFilenameRegex.MatchString(storedFilename) {
+		return nil, ErrInvalidFileType
+	}
+	root, err := os.OpenRoot(s.baseDir)
+	if err != nil {
+		return nil, ErrStorageOperation
+	}
+	defer func() { _ = root.Close() }()
+	return root.Open(storedFilename)
+}
+
+func (s *FileStorage) DeleteFile(storedFilename string) error {
+	if !storedFilenameRegex.MatchString(storedFilename) {
+		return ErrInvalidFileType
+	}
+	root, err := os.OpenRoot(s.baseDir)
+	if err != nil {
+		return ErrStorageOperation
+	}
+	defer func() { _ = root.Close() }()
+	return root.Remove(storedFilename)
 }

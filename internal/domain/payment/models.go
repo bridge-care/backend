@@ -48,6 +48,7 @@ type MidtransWebhookPayload struct {
 	PaymentType       string `json:"payment_type"`
 	TransactionTime   string `json:"transaction_time"`
 	TransactionStatus string `json:"transaction_status"`
+	FraudStatus       string `json:"fraud_status,omitempty"`
 	StatusCode        string `json:"status_code"`
 	SignatureKey      string `json:"signature_key"`
 }

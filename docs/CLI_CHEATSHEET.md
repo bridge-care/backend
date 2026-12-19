@@ -16,9 +16,10 @@ go run cmd/api/main.go
 go run cmd/worker/main.go
 ```
 
-### C. Menjalankan Seeder Data Awal
+### C. Menjalankan Seeder Data Awal (Non-Produksi)
+Setel `USER_DEFAULT_PASSWORD` (8-72 byte) sebelum menjalankan seeder; ditolak saat `APP_ENV=production`:
 ```bash
-go run cmd/seed/main.go
+USER_DEFAULT_PASSWORD="<kata_sandi_uji>" go run cmd/seed/main.go
 ```
 
 ### D. Menjalankan dengan Live Reload (Air)
@@ -30,10 +31,15 @@ air
 ## 2. Pengujian Otomatis dan Cakupan Kode
 
 ### A. Pengujian Unit & Integrasi via testcontainers-go
-`testutil.SetupTestEnv` selalu menjalankan kontainer PostGIS 16 dan Redis secara terisolasi melalui `testcontainers-go`:
+`testutil.SetupTestEnv` memakai ulang 1 pasang kontainer PostGIS 16 dan Redis per paket melalui singleton `sync.Once` serta menjalankan `TRUNCATE`/`FLUSHDB` sebelum tiap tes; uji migrasi dan rollback skema memakai `SetupIsolatedTestEnv`:
 ```bash
-GOMAXPROCS=4 go test -p 2 -parallel 2 -v -race -coverprofile=coverage.out ./internal/...
+GOMAXPROCS=4 go test -p 2 -parallel 2 -race -coverprofile=coverage.out ./internal/... ./cmd/...
 go tool cover -func=coverage.out
+```
+
+Bila `TEST_DATABASE_URL` dan `TEST_REDIS_URL` diekspor eksplisit di proses (tanpa auto-load `.env`), wajib pakai `-p 1`:
+```bash
+TEST_DATABASE_URL="<dsn_uji>" TEST_REDIS_URL="<redis_uji>" GOMAXPROCS=4 go test -p 1 -parallel 1 -race ./internal/... ./cmd/...
 ```
 
 ### B. Pengujian pada Paket Domain Spesifik

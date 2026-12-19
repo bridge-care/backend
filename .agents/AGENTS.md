@@ -102,14 +102,22 @@ Setiap implementasi logika bisnis wajib disertai berkas pengujian otomatis tanpa
 3. Percabangan invarian bisnis inti pada domain yang dikerjakan (mutasi status transaksi, verifikasi hash SHA-512, serta penanganan benturan constraint basis data dan kompensasi `REQUIRES_REFUND`) wajib tercakup penuh oleh pengujian otomatis.
 
 #### 6.3 Perintah Eksekusi Pengujian Mandiri
-Untuk mencegah saturasi CPU bersama kontainer Docker di mesin host lokal, pengujian lokal wajib membatasi penggunaan core dan paralelisme paket (`GOMAXPROCS=4`, `-p 2 -parallel 2`):
+Untuk mencegah saturasi CPU bersama kontainer Docker di mesin host lokal, pengujian lokal wajib mengikuti profil kapasitas host (pada kondisi normal 8 thread: `GOMAXPROCS=4`, `-p 2 -parallel 2`). Jangan menurunkan konkurensi di bawah profil terhitung tanpa alasan terukur.
+
+1. Saat memperbaiki kegagalan, jalankan ulang paket terdampak atau gagal terlebih dahulu:
 
 ```bash
-GOMAXPROCS=4 go test -p 2 -parallel 2 -v -race -coverprofile=coverage.out ./internal/...
+GOMAXPROCS=4 go test -p 2 -parallel 2 -race ./internal/domain/<nama_paket>
+```
+
+2. Setelah hijau, jalankan suite penuh dengan `-race` sekali sebagai gerbang akhir sebelum PR:
+
+```bash
+GOMAXPROCS=4 go test -p 2 -parallel 2 -race -coverprofile=coverage.out ./internal/... ./cmd/...
 go tool cover -func=coverage.out
 ```
 
-Bila memakai `TEST_DATABASE_URL` dan `TEST_REDIS_URL` shared lokal, wajib gunakan `-p 1` agar pembersihan tabel antarpaket tidak saling bertabrakan.
+`internal/testutil.SetupTestEnv` memakai ulang 1 pasang kontainer PostGIS + Redis per paket melalui singleton `sync.Once` dan menjalankan reset state (`TRUNCATE`/`FLUSHDB`) sebelum tiap tes. Uji migrasi atau rollback skema wajib memakai `SetupIsolatedTestEnv`. Bila `TEST_DATABASE_URL` dan `TEST_REDIS_URL` diekspor eksplisit di proses (tanpa auto-load `.env`), wajib gunakan `-p 1` agar pembersihan tabel antar paket tidak bertabrakan.
 
 ### 7. Kewajiban Pembaruan Berkelanjutan CLI Cheatsheet
 

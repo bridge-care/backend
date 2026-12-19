@@ -171,7 +171,8 @@ func TestOpenAPISpecValid31(t *testing.T) {
 		"/api/v1/consultations:",
 		"/api/v1/consultations/{id}/end:",
 		"/api/v1/consultations/{id}/summary:",
-		"/api/v1/consultations/ice-servers:",
+		"/api/v1/consultations/{id}/ice-servers:",
+		"/api/v1/uploads/{id}:",
 		"/ws/consultations:",
 		"/api/v1/ambulance/requests:",
 		"/api/v1/ambulance/fleets:",
@@ -189,6 +190,9 @@ func TestOpenAPISpecValid31(t *testing.T) {
 		if !strings.Contains(content, p) {
 			t.Fatalf("expected path %s in openapi.yaml", p)
 		}
+	}
+	if strings.Contains(content, "/api/v1/payments/snap-token:") {
+		t.Fatalf("expected removed path /api/v1/payments/snap-token: absent from openapi.yaml")
 	}
 
 	reRef := regexp.MustCompile(`\$ref:\s*'#/components/([a-zA-Z]+)/([^']+)'`)

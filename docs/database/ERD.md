@@ -29,6 +29,7 @@ erDiagram
     USERS ||--o{ AMBULANCE_REQUESTS : initiates
     USERS ||--o{ AMBULANCE_FLEETS : drives
     USERS ||--o{ CONSULTATION_MESSAGES : writes
+    USERS ||--o{ UPLOADED_FILES : uploads
 
     HEALTHCARE_PROVIDERS ||--o{ PROVIDER_SERVICES : offers
     HEALTHCARE_PROVIDERS ||--o{ DOCTOR_SCHEDULES : defines
@@ -688,6 +689,28 @@ Mendefinisikan poligon geospasial area operasional ambulans beserta tarif dasar 
 
 ---
 
+### 3.18 Tabel `uploaded_files`
+Menyimpan kepemilikan dan metadata berkas terunggah yang didistribusikan melalui `GET /api/v1/uploads/{id}` terautentikasi.
+
+| Nama Kolom | Tipe Data | Nullable | Nilai Default | Atribut & Constraint | Keterangan Fungsional |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `id` | `UUID` | No | - | Primary Key | Identifier unik berkas |
+| `uploader_id` | `UUID` | No | - | FK `users(id)` ON DELETE CASCADE, Index | Pemilik akun pengunggah berkas |
+| `stored_filename` | `VARCHAR(64)` | No | - | Unique (`uq_uploaded_files_filename`) | Nama berkas `<uuid>.(pdf/jpg/png)` di disk |
+| `mime_type` | `VARCHAR(64)` | No | - | - | Tipe MIME hasil deteksi biner |
+| `size_bytes` | `BIGINT` | No | - | `CHECK (> 0)` | Ukuran berkas dalam byte |
+| `purpose` | `VARCHAR(30)` | No | `'GENERAL'` | - | Tujuan berkas (`STR`, `SIP`, `CONSULTATION_ATTACHMENT`, `GENERAL`) |
+| `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Waktu unggah berkas |
+
+Constraint tambahan migrasi `000010_security_hardening_constraints`:
+- Partial unique index `uq_payments_active_booking`, `uq_payments_active_consultation`, dan `uq_payments_active_ambulance` untuk satu pembayaran aktif/lunas per target.
+- Partial unique index `uq_financial_ledger_settlement_credit` untuk mencegah duplikasi kredit penyelesaian pada `payment_id` yang sama.
+- Partial unique index `uq_ambulance_active_patient` untuk membatasi satu panggilan ambulans aktif per pasien.
+- Perluasan constraint GiST `exclude_provider_overlapping_confirmed_bookings` mencakup status `'COMPLETED'`.
+- Constraint `CHECK (> 0)` pada kolom moneter (`gross_amount`, `amount`, `base_price`, `total_price`, `price`, `hourly_rate`, `base_rate`, serta `custom_rate IS NULL OR custom_rate > 0`).
+
+---
+
 ## 4. Definisi Skrip DDL PostgreSQL 16 Murni
 
 ```sql
@@ -1049,6 +1072,24 @@ CREATE TABLE ambulance_coverage_areas (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_ambulance_coverage_code UNIQUE (area_code)
 );
+
+CREATE TABLE uploaded_files (
+    id UUID PRIMARY KEY,
+    uploader_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    stored_filename VARCHAR(64) NOT NULL,
+    mime_type VARCHAR(64) NOT NULL,
+    size_bytes BIGINT NOT NULL CHECK (size_bytes > 0),
+    purpose VARCHAR(30) NOT NULL DEFAULT 'GENERAL',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_uploaded_files_filename UNIQUE (stored_filename)
+);
+
+CREATE INDEX idx_uploaded_files_uploader ON uploaded_files (uploader_id);
+CREATE UNIQUE INDEX uq_payments_active_booking ON payments (booking_id) WHERE booking_id IS NOT NULL AND transaction_status IN ('PENDING', 'SETTLEMENT', 'CAPTURE');
+CREATE UNIQUE INDEX uq_payments_active_consultation ON payments (consultation_id) WHERE consultation_id IS NOT NULL AND transaction_status IN ('PENDING', 'SETTLEMENT', 'CAPTURE');
+CREATE UNIQUE INDEX uq_payments_active_ambulance ON payments (ambulance_request_id) WHERE ambulance_request_id IS NOT NULL AND transaction_status IN ('PENDING', 'SETTLEMENT', 'CAPTURE');
+CREATE UNIQUE INDEX uq_financial_ledger_settlement_credit ON financial_ledger_entries (payment_id) WHERE payment_id IS NOT NULL AND entry_type = 'CREDIT' AND reason_code IN ('PAYMENT_SETTLEMENT', 'LATE_SETTLEMENT_OVERLAP_REFUND');
+CREATE UNIQUE INDEX uq_ambulance_active_patient ON ambulance_requests (patient_id) WHERE status IN ('SEARCHING_FLEET', 'FLEET_ASSIGNED', 'EN_ROUTE_PICKUP', 'ON_SCENE', 'EN_ROUTE_HOSPITAL');
 
 CREATE INDEX idx_provider_services_service ON provider_services (service_id);
 CREATE INDEX idx_consultation_messages_sender ON consultation_messages (sender_id);

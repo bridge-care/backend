@@ -30,6 +30,31 @@ type Client struct {
 	Send           chan outboundFrame
 	sendMu         sync.RWMutex
 	closed         bool
+	rateMu         sync.Mutex
+	chatWinStart   time.Time
+	chatWinCount   int
+	sigWinStart    time.Time
+	sigWinCount    int
+}
+
+func (c *Client) allowEvent(event string, limit int, window time.Duration) bool {
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	now := time.Now()
+	if event == "WEBRTC_SIGNAL" {
+		if now.Sub(c.sigWinStart) >= window {
+			c.sigWinStart = now
+			c.sigWinCount = 0
+		}
+		c.sigWinCount++
+		return c.sigWinCount <= limit
+	}
+	if now.Sub(c.chatWinStart) >= window {
+		c.chatWinStart = now
+		c.chatWinCount = 0
+	}
+	c.chatWinCount++
+	return c.chatWinCount <= limit
 }
 
 func (c *Client) closeSend() {

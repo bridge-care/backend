@@ -127,6 +127,7 @@ func TestApplyDotEnvBytes(t *testing.T) {
 func TestSwaggerEnabledAndTURNConfig(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("SWAGGER_ENABLED", "")
+	t.Setenv("COOKIE_SECURE", "")
 	t.Setenv("CORS_ALLOWED_ORIGINS", " http://127.0.0.1:28481 , https://app.bridgecare.id ")
 	t.Setenv("TURN_URLS", " turn:turn1.bridgecare.local:3478?transport=udp , turns:turn2.bridgecare.local:5349 ")
 	t.Setenv("TURN_SECRET", " my-turn-secret ")
@@ -135,6 +136,9 @@ func TestSwaggerEnabledAndTURNConfig(t *testing.T) {
 	cfg := Load()
 	if cfg.SwaggerEnabled {
 		t.Fatalf("expected SwaggerEnabled false by default in production")
+	}
+	if !cfg.CookieSecure {
+		t.Fatalf("expected CookieSecure true by default in production")
 	}
 	if len(cfg.AllowedOrigins) != 2 || cfg.AllowedOrigins[0] != "http://127.0.0.1:28481" || cfg.AllowedOrigins[1] != "https://app.bridgecare.id" {
 		t.Fatalf("unexpected trimmed AllowedOrigins: %v", cfg.AllowedOrigins)
@@ -169,5 +173,47 @@ func TestSwaggerEnabledAndTURNConfig(t *testing.T) {
 	}
 	if got := splitCommaTrimmed(" , , "); len(got) != 0 {
 		t.Fatalf("expected empty slice for blank csv, got %v", got)
+	}
+}
+
+func TestConfigValidateAndStagingDefaults(t *testing.T) {
+	t.Setenv("APP_ENV", "staging")
+	t.Setenv("SWAGGER_ENABLED", "")
+	t.Setenv("COOKIE_SECURE", "")
+	cfgStaging := Load()
+	if cfgStaging.SwaggerEnabled || !cfgStaging.CookieSecure {
+		t.Fatalf("expected staging SwaggerEnabled=false and CookieSecure=true, got swagger=%v cookie=%v", cfgStaging.SwaggerEnabled, cfgStaging.CookieSecure)
+	}
+	if err := cfgStaging.Validate(); err == nil {
+		t.Fatalf("expected Validate error for default JWT secrets in staging")
+	}
+
+	valid := &Config{
+		AppEnv:           "production",
+		DatabaseURL:      "postgres://user:pass@127.0.0.1:28482/db",
+		JWTSecret:        "prod-access-secret-value-at-least-32-bytes",
+		JWTRefreshSecret: "prod-refresh-secret-value-at-least-32-bytes",
+		AllowedOrigins:   []string{"https://app.bridgecare.id"},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid production config, got %v", err)
+	}
+
+	identical := *valid
+	identical.JWTRefreshSecret = identical.JWTSecret
+	if err := identical.Validate(); err == nil {
+		t.Fatalf("expected error when JWT_SECRET equals JWT_REFRESH_SECRET")
+	}
+
+	wildcard := *valid
+	wildcard.AllowedOrigins = []string{"*"}
+	if err := wildcard.Validate(); err == nil {
+		t.Fatalf("expected error when CORS origin contains wildcard")
+	}
+
+	short := *valid
+	short.JWTSecret = "short"
+	if err := short.Validate(); err == nil {
+		t.Fatalf("expected error when JWT_SECRET is too short")
 	}
 }

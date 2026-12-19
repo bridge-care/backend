@@ -1,7 +1,7 @@
 # Kontrak API: Logistik & Dispatch Ambulans
 
 ## 1. POST /api/v1/ambulance/requests
-Memvalidasi titik jemput terhadap poligon PostGIS aktif (beserta cadangan ray-casting Go), mengunci armada terdekat secara atomik via `FOR UPDATE SKIP LOCKED`, serta mencatat permintaan darurat beserta estimasi jarak kilometer dan ETA menit tanpa blokir pembayaran di muka.
+Memvalidasi hak akses peran (`PATIENT` atau `ADMIN`), rentang koordinat WGS84, serta titik jemput terhadap poligon PostGIS aktif. Setiap pasien dibatasi maksimal satu panggilan aktif (`HTTP 409 ACTIVE_REQUEST_EXISTS` bila sudah ada permintaan aktif). Armada terdekat dikunci secara atomik via `FOR UPDATE SKIP LOCKED` beserta estimasi jarak kilometer dan ETA menit tanpa blokir pembayaran di muka.
 
 Request Headers:
 ```text
@@ -103,7 +103,7 @@ Response (200 OK):
 ---
 
 ## 3. POST /api/v1/ambulance/driver/location
-Pengemudi mengirimkan telemetri koordinat GPS berkala untuk pencatatan posisi armada (disimpan di tabel terisolasi `ambulance_telemetry_locations`).
+Pengemudi mengirimkan telemetri koordinat GPS berkala untuk pencatatan posisi armada (disimpan di tabel terisolasi `ambulance_telemetry_locations`). Server menolak nilai `NaN`/`Inf`, koordinat di luar batas WGS84, serta lonjakan kecepatan di atas 180 km/jam dibanding titik sebelumnya (`HTTP 422`).
 
 Request Headers:
 ```text
@@ -157,7 +157,7 @@ Nilai `status` yang diizinkan untuk transisi:
 - `ON_SCENE`: Armada tiba di lokasi penjemputan pasien.
 - `EN_ROUTE_HOSPITAL`: Pasien berada di dalam ambulans menuju rumah sakit.
 - `ARRIVED_HOSPITAL`: Tiba di instalasi gawat darurat; armada beralih kembali ke `AVAILABLE`, jarak aktual dari telemetri dihitung ke `total_fare`, dan tagihan Midtrans pasca-layanan diterbitkan di `payment_details`.
-- `COMPLETED`: Tugas selesai penuh setelah pembayaran pasca-layanan dilunasi melalui webhook.
+- `COMPLETED`: Tugas selesai penuh setelah pembayaran pasca-layanan dilunasi melalui webhook Midtrans. Transisi `ARRIVED_HOSPITAL -> COMPLETED` melalui REST API ditolak (`HTTP 403`) bagi `AMBULANCE_DRIVER` dan `DISPATCHER`; khusus `ADMIN` diizinkan hanya bila baris pembayaran terkait berstatus `SETTLEMENT` atau `CAPTURE`.
 - `CANCELLED`: Pembatalan tugas darurat (melepaskan armada kembali ke `AVAILABLE`).
 
 Response (200 OK - Transisi ARRIVED_HOSPITAL):

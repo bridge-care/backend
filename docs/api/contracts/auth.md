@@ -62,11 +62,11 @@ Request Payload:
   "sip_number": "SIP-NURSE-7788",
   "specialization": "Perawat Medis",
   "hourly_rate": 185000,
-  "str_document_url": "/uploads/str-7788.pdf",
-  "sip_document_url": "/uploads/sip-7788.pdf",
   "bio": "Perawat medis berpengalaman perawatan rumah."
 }
 ```
+
+Dokumen STR/SIP wajib diunggah setelah autentikasi lewat `POST /api/v1/uploads/documents`, kemudian ditautkan lewat `PUT /api/v1/auth/profile` menggunakan URL format `/api/v1/uploads/{id}` milik akun terkait.
 
 Response (201 Created):
 ```json
@@ -209,7 +209,7 @@ Response Payload (200 OK):
 ---
 
 ## 6. PUT /api/v1/auth/profile
-Memperbarui biodata kontak, rekam medis dasar pasien, maupun biografi serta berkas dokumen STR/SIP tenaga kesehatan tanpa mengizinkan perubahan status verifikasi mandiri.
+Memperbarui biodata kontak, rekam medis dasar pasien, maupun biografi serta berkas dokumen STR/SIP tenaga kesehatan tanpa mengizinkan perubahan status verifikasi mandiri. URL `str_document_url` dan `sip_document_url` wajib berformat `/api/v1/uploads/{id}` dan dimiliki akun pemanggil. Perubahan pada `str_document_url`, `sip_document_url`, atau `specialization` milik tenaga kesehatan berstatus `VERIFIED` secara atomik mereset status menjadi `PENDING` (`is_verified = false`) dan mencabut sesi token aktif sampai administrator memverifikasi ulang.
 
 Request Headers:
 ```text
@@ -281,4 +281,14 @@ Response Payload (200 OK):
     "request_id": "req-logout-01"
   }
 }
+```
+
+---
+
+## 8. GET /api/v1/uploads/{id}
+Menyajikan berkas terunggah secara terautentikasi khusus pemilik berkas, administrator, atau peserta sesi telekonsultasi yang menautkan berkas terkait. Rute publik `/uploads/*` telah dihapus. Respons menyertakan `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: private, no-store`, dan `Content-Disposition: attachment` untuk dokumen PDF (`inline` untuk JPEG/PNG).
+
+Request Headers:
+```text
+Authorization: Bearer <access_token>
 ```

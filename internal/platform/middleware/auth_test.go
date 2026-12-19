@@ -12,12 +12,17 @@ import (
 )
 
 type stubRevocationChecker struct {
-	revoked bool
-	err     error
+	revoked     bool
+	userRevoked bool
+	err         error
 }
 
 func (s *stubRevocationChecker) IsTokenRevoked(_ context.Context, _ string) (bool, error) {
 	return s.revoked, s.err
+}
+
+func (s *stubRevocationChecker) IsUserTokenRevoked(_ context.Context, _ string, _ time.Time) (bool, error) {
+	return s.userRevoked, s.err
 }
 
 func signTestJWT(t *testing.T, secret string, claims *UserClaims) string {
@@ -137,10 +142,12 @@ func TestAuthMiddlewareRejectsRevokedOrFailedJTI(t *testing.T) {
 func TestRequireRole(t *testing.T) {
 	jwtSecret := "test-secret"
 	claims := &UserClaims{
-		UserID: "doctor-123",
-		Email:  "doc@bridgecare.id",
-		Role:   "DOCTOR",
+		UserID:    "doctor-123",
+		Email:     "doc@bridgecare.id",
+		Role:      "DOCTOR",
+		TokenType: "access",
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        "jti-doc-1",
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(10 * time.Minute)),
 		},
 	}
@@ -165,8 +172,11 @@ func TestRequireRole(t *testing.T) {
 func TestRequireRoleForbiddenAndRequestMiddlewares(t *testing.T) {
 	jwtSecret := "test-secret"
 	tokenStr := signTestJWT(t, jwtSecret, &UserClaims{
-		UserID: "p-1", Role: "PATIENT",
-		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))},
+		UserID: "p-1", Role: "PATIENT", TokenType: "access",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        "jti-pat-1",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute)),
+		},
 	})
 	handler := RequestID(Logger(Authenticate(jwtSecret)(RequireRole("ADMIN")(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -178,5 +188,55 @@ func TestRequireRoleForbiddenAndRequestMiddlewares(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden || rec.Header().Get("X-Request-ID") == "" {
 		t.Fatalf("expected 403 and generated X-Request-ID, got code=%d reqID=%q", rec.Code, rec.Header().Get("X-Request-ID"))
+	}
+}
+
+func TestAuthMiddlewareRejectsMissingTypeJTIAndUserRevoked(t *testing.T) {
+	jwtSecret := "test-secret"
+	missingType := signTestJWT(t, jwtSecret, &UserClaims{
+		UserID:           "u-1",
+		Role:             "PATIENT",
+		RegisteredClaims: jwt.RegisteredClaims{ID: "jti-1", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))},
+	})
+	missingJTI := signTestJWT(t, jwtSecret, &UserClaims{
+		UserID:           "u-1",
+		Role:             "PATIENT",
+		TokenType:        "access",
+		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))},
+	})
+	validTok := signTestJWT(t, jwtSecret, &UserClaims{
+		UserID:    "u-1",
+		Role:      "PATIENT",
+		TokenType: "access",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        "jti-ok",
+			IssuedAt:  jwt.NewNumericDate(time.Now().Add(-time.Minute)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute)),
+		},
+	})
+	hs384Tok, _ := jwt.NewWithClaims(jwt.SigningMethodHS384, &UserClaims{
+		UserID:           "u-1",
+		Role:             "PATIENT",
+		TokenType:        "access",
+		RegisteredClaims: jwt.RegisteredClaims{ID: "jti-384", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))},
+	}).SignedString([]byte(jwtSecret))
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	for _, tok := range []string{missingType, missingJTI, hs384Tok} {
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		Authenticate(jwtSecret)(okHandler).ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 rejecting token, got %d", rec.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set("Authorization", "Bearer "+validTok)
+	rec := httptest.NewRecorder()
+	Authenticate(jwtSecret, &stubRevocationChecker{userRevoked: true})(okHandler).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when user token revoked timestamp active, got %d", rec.Code)
 	}
 }

@@ -117,11 +117,8 @@ func TestPaymentHandlerSnapAndErrorBranches(t *testing.T) {
 	snapHandler.RegisterRoutes(snapRouter, middleware.Authenticate(jwtSecret))
 	if rec := doPaymentHTTP(t, snapRouter, http.MethodPost, "/api/v1/payments/snap-token", payment.CreateSnapTokenRequest{
 		OrderID: "ORDER-SNAP-NEW", BookingID: &bID, GrossAmount: decimal.NewFromInt(200000),
-	}, patientToken); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on create snap token, got %d body=%s", rec.Code, rec.Body.String())
-	}
-	if rec := doPaymentHTTP(t, snapRouter, http.MethodPost, "/api/v1/payments/snap-token", payment.CreateSnapTokenRequest{OrderID: ""}, patientToken); rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 on invalid snap request, got %d", rec.Code)
+	}, patientToken); rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected public /payments/snap-token removed (404/405), got %d body=%s", rec.Code, rec.Body.String())
 	}
 
 	if rec := doPaymentHTTP(t, r, http.MethodGet, "/api/v1/payments", nil, driverToken); rec.Code != http.StatusForbidden {
@@ -176,11 +173,6 @@ func TestPaymentHandlerWebhookMutexConflictAndMissingClaims(t *testing.T) {
 	h.ListPayments(rec, httptest.NewRequest(http.MethodGet, "/api/v1/payments", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 ListPayments without claims, got %d", rec.Code)
-	}
-	rec = httptest.NewRecorder()
-	h.CreateSnapToken(rec, httptest.NewRequest(http.MethodPost, "/api/v1/payments/snap-token", bytes.NewBufferString("{bad")))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 CreateSnapToken malformed json, got %d", rec.Code)
 	}
 
 	_ = env.RedisClient.Set(ctx, "lock:webhook:"+orderID, "other-worker-token", 30*time.Second).Err()

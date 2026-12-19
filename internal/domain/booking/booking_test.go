@@ -264,6 +264,42 @@ func TestSnapFailureRollbackAndSummaryValidation(t *testing.T) {
 		t.Fatalf("expected ErrServiceNotFound, got %v", err)
 	}
 
+	unlinkedServiceID := uuid.MustParse("70000000-0000-0000-0000-000000000002")
+	if _, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, ServiceID: &unlinkedServiceID, StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta",
+	}); !errors.Is(err, booking.ErrValidation) {
+		t.Fatalf("expected ErrValidation for unlinked provider service, got %v", err)
+	}
+
+	pastStart := jakartaTomorrowHour(9).Add(-48 * time.Hour)
+	if _, err := svc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, StartTime: pastStart, EndTime: pastStart.Add(time.Hour), ServiceAddress: "Jakarta",
+	}); !errors.Is(err, booking.ErrInvalidTimeRange) {
+		t.Fatalf("expected ErrInvalidTimeRange for past slot, got %v", err)
+	}
+
+	if err := authz.NewEvaluator().Authorize(
+		authz.Subject{UserID: uuid.New(), Role: "DISPATCHER"},
+		authz.Resource{Type: "booking", OwnerID: patientID, AssignedProviderID: &nurseProviderID, Status: "CONFIRMED"},
+		authz.ActionRead,
+	); !errors.Is(err, authz.ErrAccessDenied) {
+		t.Fatalf("expected DISPATCHER denied reading booking PHI, got %v", err)
+	}
+
+	confirmedStart := jakartaTomorrowHour(15)
+	confirmedSvc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
+	cb, err := confirmedSvc.CreateBooking(ctx, patientID, &booking.CreateBookingRequest{
+		HealthcareProviderID: nurseProviderID, StartTime: confirmedStart, EndTime: confirmedStart.Add(time.Hour), ServiceAddress: "Jakarta",
+	})
+	if err != nil {
+		t.Fatalf("create confirmed booking test failed: %v", err)
+	}
+	_, _ = env.PGPool.Exec(ctx, "UPDATE home_care_bookings SET status = 'CONFIRMED' WHERE id = $1", cb.BookingID)
+	cancelRes, err := confirmedSvc.MutateBookingStatus(ctx, authz.Subject{UserID: patientID, Role: "PATIENT"}, cb.BookingID, "CANCELLED")
+	if err != nil || cancelRes.CurrentStatus != "REQUIRES_REFUND" {
+		t.Fatalf("expected cancelling CONFIRMED booking to yield REQUIRES_REFUND, got res=%+v err=%v", cancelRes, err)
+	}
+
 	nurseSub := authz.Subject{UserID: uuid.MustParse("30000000-0000-0000-0000-000000000003"), ProviderID: &nurseProviderID, Role: "NURSE", IsVerified: true}
 	_, _ = env.PGPool.Exec(ctx, "UPDATE home_care_bookings SET status = 'IN_SERVICE' WHERE patient_id = $1", patientID)
 	var bID uuid.UUID

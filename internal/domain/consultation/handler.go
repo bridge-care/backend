@@ -34,9 +34,9 @@ func (h *Handler) RegisterRoutes(r chi.Router, authMiddleware func(http.Handler)
 		r.Use(authMiddleware)
 		r.Put("/api/v1/doctors/me/schedules", h.UpdateMySchedules)
 		r.Get("/api/v1/consultations", h.ListConsultations)
-		r.Get("/api/v1/consultations/ice-servers", h.GetICEServers)
 		r.Post("/api/v1/consultations", h.CreateConsultation)
 		r.Get("/api/v1/consultations/{id}", h.GetConsultation)
+		r.Get("/api/v1/consultations/{id}/ice-servers", h.GetICEServers)
 		r.Get("/api/v1/consultations/{id}/messages", h.ListMessages)
 		r.Post("/api/v1/consultations/{id}/end", h.EndConsultation)
 		r.Post("/api/v1/consultations/{id}/summary", h.FileSummary)
@@ -79,6 +79,10 @@ func (h *Handler) UpdateMySchedules(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) CreateConsultation(w http.ResponseWriter, r *http.Request) {
 	sub, ok := subjectFromRequest(w, r)
 	if !ok {
+		return
+	}
+	if sub.Role != "PATIENT" && sub.Role != "ADMIN" {
+		response.Error(w, http.StatusForbidden, "FORBIDDEN", "Only PATIENT or ADMIN can create consultations", nil)
 		return
 	}
 	var req CreateConsultationRequest
@@ -197,7 +201,16 @@ func (h *Handler) GetICEServers(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	servers := h.service.GetICEServers(r.Context(), sub.UserID)
+	consultationID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		response.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid consultation ID", nil)
+		return
+	}
+	servers, err := h.service.GetICEServers(r.Context(), sub, consultationID)
+	if err != nil {
+		handleConsultationError(w, err)
+		return
+	}
 	response.Success(w, http.StatusOK, "ICE servers retrieved successfully", servers)
 }
 

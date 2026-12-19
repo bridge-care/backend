@@ -78,7 +78,7 @@ Response (200 OK):
 ---
 
 ## 3. POST /api/v1/bookings
-Menginisiasi pemesanan home care untuk slot 1 atau 2 jam tepat pada pergantian jam dalam rentang operasional `08:00` hingga `18:00` `Asia/Jakarta`, mengamankan seluruh ember kunci Redis multi-jam selama 15 menit via Lua, menghitung tarif berbasis katalog/layanan mitra, serta menerbitkan transaksi pembayaran.
+Menginisiasi pemesanan home care khusus peran `PATIENT` atau `ADMIN` untuk slot 1 atau 2 jam di masa mendatang tepat pada pergantian jam dalam rentang operasional `08:00` hingga `18:00` `Asia/Jakarta` (maksimal 3 pesanan `PENDING_PAYMENT` aktif per pasien). Apabila `service_id` diisi, layanan wajib aktif dan terhubung dengan penyedia pada `provider_services` (`HTTP 422` bila tidak terhubung, `HTTP 404` bila tidak ada). Apabila `service_id` bernilai `null`, tarif dihitung memakai `hourly_rate` penyedia.
 
 Request Headers:
 ```text
@@ -208,7 +208,7 @@ Response (200 OK):
 ---
 
 ## 6. PATCH /api/v1/bookings/{id}/status
-Memutasi status pelaksanaan kunjungan rumah sesuai transisi yang sah (`PENDING_PAYMENT` -> `CANCELLED`, `CONFIRMED` -> `IN_TRANSIT` / `CANCELLED`, `IN_TRANSIT` -> `IN_SERVICE`, `IN_SERVICE` -> `COMPLETED`). Pembatalan melepaskan seluruh ember kunci Redis pada rentang jadwal terkait.
+Memutasi status pelaksanaan kunjungan rumah sesuai transisi yang sah (`PENDING_PAYMENT` -> `CANCELLED`, `CONFIRMED` -> `IN_TRANSIT` / `REQUIRES_REFUND`, `IN_TRANSIT` -> `IN_SERVICE`, `IN_SERVICE` -> `COMPLETED`). Permintaan `CANCELLED` pada pesanan berstatus `CONFIRMED` otomatis dipetakan ke `REQUIRES_REFUND` agar masuk antrean refund manual administrator. Pembatalan melepaskan seluruh ember kunci Redis milik pesanan tersebut secara bersyarat.
 
 Request Headers:
 ```text

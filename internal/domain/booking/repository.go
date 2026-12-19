@@ -115,7 +115,7 @@ func (r *Repository) GetProviderByID(ctx context.Context, providerID uuid.UUID) 
 		       hp.hourly_rate, hp.bio, hp.rating, hp.total_reviews, hp.is_verified
 		FROM healthcare_providers hp
 		JOIN users u ON u.id = hp.user_id
-		WHERE hp.id = $1
+		WHERE hp.id = $1 AND u.is_active = true
 	`
 	var p ProviderSummary
 	err := r.pool.QueryRow(ctx, query, providerID).Scan(
@@ -135,21 +135,40 @@ func (r *Repository) ResolveHourlyRate(ctx context.Context, providerID uuid.UUID
 	if serviceID == nil {
 		return fallback, nil
 	}
+	var exists bool
+	if err := r.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM service_catalogs WHERE id = $1 AND is_active = true)", *serviceID).Scan(&exists); err != nil {
+		return decimal.Zero, fmt.Errorf("check service catalog error: %w", err)
+	}
+	if !exists {
+		return decimal.Zero, ErrServiceNotFound
+	}
 	query := `
 		SELECT COALESCE(ps.custom_rate, sc.base_rate)
 		FROM service_catalogs sc
-		LEFT JOIN provider_services ps
+		INNER JOIN provider_services ps
 			ON ps.service_id = sc.id AND ps.provider_id = $1
 		WHERE sc.id = $2 AND sc.is_active = true
 	`
 	var rate decimal.Decimal
 	if err := r.pool.QueryRow(ctx, query, providerID, *serviceID).Scan(&rate); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return decimal.Zero, ErrServiceNotFound
+			return decimal.Zero, fmt.Errorf("%w: selected service is not offered by this provider", ErrValidation)
 		}
 		return decimal.Zero, fmt.Errorf("resolve hourly rate error: %w", err)
 	}
 	return rate, nil
+}
+
+func (r *Repository) CountPendingBookingsByPatient(ctx context.Context, patientID uuid.UUID) (int, error) {
+	var count int
+	if err := r.pool.QueryRow(
+		ctx,
+		"SELECT COUNT(*) FROM home_care_bookings WHERE patient_id = $1 AND status = 'PENDING_PAYMENT'",
+		patientID,
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count pending bookings error: %w", err)
+	}
+	return count, nil
 }
 
 func (r *Repository) GetCustomerContact(ctx context.Context, userID uuid.UUID) (CustomerContact, error) {

@@ -57,6 +57,15 @@ func doAdminHTTP(t *testing.T, r http.Handler, method, path string, body any, be
 	return rec
 }
 
+type stubTokenRevoker struct {
+	revokedUserID string
+}
+
+func (s *stubTokenRevoker) RevokeUserTokensBefore(_ context.Context, userID string, _ time.Duration) error {
+	s.revokedUserID = userID
+	return nil
+}
+
 func setupAdminRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, string, string, *audit.AuditService) {
 	t.Helper()
 	if err := database.SeedAll(context.Background(), env.PGPool); err != nil {
@@ -65,6 +74,7 @@ func setupAdminRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, string, st
 	secret := "admin-domain-test-secret-32-chars"
 	auditSvc := audit.NewAuditService(env.PGPool)
 	svc := admin.NewService(admin.NewRepository(env.PGPool), auditSvc)
+	svc.SetTokenRevoker(&stubTokenRevoker{}, 24*time.Hour)
 	r := chi.NewRouter()
 	admin.NewHandler(svc).RegisterRoutes(r, middleware.Authenticate(secret))
 	adminTok := signAdminJWT(t, secret, "10000000-0000-0000-0000-000000000001", "admin@bridgecare.id", "ADMIN")

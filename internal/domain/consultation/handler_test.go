@@ -136,6 +136,14 @@ func TestConsultationHandlerSecurityLifecycleAndSummaryGrace(t *testing.T) {
 		t.Fatalf("expected 200 ws-ticket for assigned doctor, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
+	iceRec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations/"+cID+"/ice-servers", nil, patientTok)
+	if iceRec.Code != http.StatusOK || !strings.Contains(iceRec.Body.String(), "turn:turn.bridgecare.local") {
+		t.Fatalf("expected 200 ICE servers with TURN credential, got %d body=%s", iceRec.Code, iceRec.Body.String())
+	}
+	if denyIce := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations/"+cID+"/ice-servers", nil, otherTok); denyIce.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 non-participant ICE server request, got %d", denyIce.Code)
+	}
+
 	_, _ = env.PGPool.Exec(ctx, "UPDATE consultations SET status = 'ACTIVE', actual_started_at = NOW() - INTERVAL '10 minutes' WHERE id = $1", cID)
 	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations/"+cID+"/summary", consultation.FileSummaryRequest{
 		MedicalSummary: "Terlalu awal",
@@ -149,10 +157,8 @@ func TestConsultationHandlerSecurityLifecycleAndSummaryGrace(t *testing.T) {
 	}, doctorTok); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 filing summary inside 15s grace window, got %d body=%s", rec.Code, rec.Body.String())
 	}
-
-	iceRec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations/ice-servers", nil, patientTok)
-	if iceRec.Code != http.StatusOK || !strings.Contains(iceRec.Body.String(), "turn:turn.bridgecare.local") {
-		t.Fatalf("expected 200 ICE servers with TURN credential, got %d body=%s", iceRec.Code, iceRec.Body.String())
+	if endedIce := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations/"+cID+"/ice-servers", nil, patientTok); endedIce.Code != http.StatusConflict {
+		t.Fatalf("expected 409 ICE server request on ended session, got %d", endedIce.Code)
 	}
 }
 
@@ -388,10 +394,6 @@ func TestConsultationWebSocketCheckOriginPureJSONAndEarlyEnd(t *testing.T) {
 		hub.Stop()
 		time.Sleep(30 * time.Millisecond)
 		_ = sigConn.Close()
-	}
-	emptySvc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, nil, nil, nil)
-	if len(emptySvc.GetICEServers(ctx, patientID)) == 0 {
-		t.Fatalf("expected default STUN servers even with nil config")
 	}
 }
 

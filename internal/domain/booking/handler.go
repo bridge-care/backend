@@ -83,6 +83,10 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if sub.Role != "PATIENT" && sub.Role != "ADMIN" {
+		response.Error(w, http.StatusForbidden, "FORBIDDEN", "Only PATIENT or ADMIN can create bookings", nil)
+		return
+	}
 	var req CreateBookingRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		response.Error(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid request body", nil)
@@ -214,7 +218,7 @@ func parsePageLimit(rawPage string, rawLimit string) (int, int) {
 
 func handleCreateBookingError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ErrSlotAlreadyLocked):
+	case errors.Is(err, ErrSlotAlreadyLocked), errors.Is(err, ErrTooManyPendingBookings):
 		response.Error(w, http.StatusConflict, "SLOT_ALREADY_LOCKED", err.Error(), nil)
 	case errors.Is(err, ErrProviderNotFound), errors.Is(err, ErrServiceNotFound):
 		response.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error(), nil)

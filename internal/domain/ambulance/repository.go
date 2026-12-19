@@ -9,14 +9,16 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var (
-	ErrRequestNotFound   = errors.New("ambulance request not found")
-	ErrNoFleetAvailable  = errors.New("no available ambulance fleet in service area")
-	ErrFleetNotFound     = errors.New("ambulance fleet not found")
-	ErrInvalidTransition = errors.New("invalid ambulance request status transition")
+	ErrRequestNotFound     = errors.New("ambulance request not found")
+	ErrNoFleetAvailable    = errors.New("no available ambulance fleet in service area")
+	ErrFleetNotFound       = errors.New("ambulance fleet not found")
+	ErrInvalidTransition   = errors.New("invalid ambulance request status transition")
+	ErrActiveRequestExists = errors.New("patient already has an active ambulance request")
 )
 
 type Repository struct {
@@ -54,6 +56,21 @@ func (r *Repository) DispatchAndCreateRequestTx(ctx context.Context, req *Reques
 		return nil, fmt.Errorf("begin dispatch tx error: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var hasActive bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM ambulance_requests
+			WHERE patient_id = $1
+			  AND status IN ('SEARCHING_FLEET', 'FLEET_ASSIGNED', 'EN_ROUTE_PICKUP', 'ON_SCENE', 'EN_ROUTE_HOSPITAL')
+		)
+	`, req.PatientID).Scan(&hasActive); err != nil {
+		return nil, fmt.Errorf("check active ambulance request error: %w", err)
+	}
+	if hasActive {
+		return nil, ErrActiveRequestExists
+	}
 
 	fleet, details, distKM, err := lockNearestFleetTx(ctx, tx, req.PickupLongitude, req.PickupLatitude)
 	if err != nil && !errors.Is(err, ErrNoFleetAvailable) {
@@ -158,9 +175,31 @@ func insertRequestTx(ctx context.Context, tx pgx.Tx, req *Request) error {
 		req.Status, req.EstimatedDistanceKM, req.TotalFare, req.CreatedAt, req.UpdatedAt,
 	)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "uq_ambulance_active_patient" {
+			return ErrActiveRequestExists
+		}
 		return fmt.Errorf("create ambulance request error: %w", err)
 	}
 	return nil
+}
+
+func (r *Repository) GetLatestTelemetryPoint(ctx context.Context, fleetID uuid.UUID) (*TelemetryPoint, error) {
+	var pt TelemetryPoint
+	err := r.pool.QueryRow(ctx, `
+		SELECT latitude, longitude, recorded_at
+		FROM ambulance_telemetry_locations
+		WHERE fleet_id = $1
+		ORDER BY recorded_at DESC
+		LIMIT 1
+	`, fleetID).Scan(&pt.Latitude, &pt.Longitude, &pt.RecordedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get latest telemetry error: %w", err)
+	}
+	return &pt, nil
 }
 
 func (r *Repository) InsertTelemetryOnly(ctx context.Context, fleetID uuid.UUID, lat, lon float64) (time.Time, error) {

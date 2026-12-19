@@ -31,18 +31,22 @@ COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /bin/api ./cmd/api
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /bin/worker ./cmd/worker
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /bin/seed ./cmd/seed
 
 FROM alpine:3.20 AS production
 
 WORKDIR /app
 
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -S app \
+    && adduser -S app -G app \
+    && mkdir -p /app/uploads \
+    && chown -R app:app /app
 
-COPY --from=builder /bin/api /bin/api
-COPY --from=builder /bin/worker /bin/worker
-COPY --from=builder /bin/seed /bin/seed
-COPY --from=builder /src/migrations /app/migrations
+COPY --from=builder --chown=app:app /bin/api /bin/api
+COPY --from=builder --chown=app:app /bin/worker /bin/worker
+COPY --from=builder --chown=app:app /src/migrations /app/migrations
+
+USER app
 
 ENV HTTP_HOST=0.0.0.0
 ENV HTTP_PORT=8080
