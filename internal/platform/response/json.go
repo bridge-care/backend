@@ -20,6 +20,14 @@ type PaginationMeta struct {
 	RequestID    string `json:"request_id"`
 }
 
+type CursorMeta struct {
+	Limit      int    `json:"limit"`
+	NextCursor string `json:"next_cursor"`
+	HasMore    bool   `json:"has_more"`
+	Timestamp  string `json:"timestamp"`
+	RequestID  string `json:"request_id"`
+}
+
 type SuccessEnvelope struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
@@ -93,6 +101,25 @@ func SuccessPaginated(w http.ResponseWriter, statusCode int, message string, dat
 			TotalPages:   totalPages,
 			Timestamp:    base.Timestamp,
 			RequestID:    base.RequestID,
+		},
+	})
+}
+
+func SuccessCursor(w http.ResponseWriter, statusCode int, message string, data any, limit int, nextCursor string, hasMore bool) {
+	if limit <= 0 {
+		limit = 20
+	}
+	base := buildMeta(w)
+	JSON(w, statusCode, SuccessEnvelope{
+		Success: true,
+		Message: message,
+		Data:    data,
+		Meta: CursorMeta{
+			Limit:      limit,
+			NextCursor: nextCursor,
+			HasMore:    hasMore,
+			Timestamp:  base.Timestamp,
+			RequestID:  base.RequestID,
 		},
 	})
 }

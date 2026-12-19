@@ -16,6 +16,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 )
@@ -32,6 +33,7 @@ type Service struct {
 	config  *config.Config
 	redis   *redis.Client
 	gateway SnapGateway
+	audit   audit.Logger
 }
 
 func NewService(repo *Repository, cfg *config.Config, redisClient *redis.Client, gateways ...SnapGateway) *Service {
@@ -45,6 +47,20 @@ func NewService(repo *Repository, cfg *config.Config, redisClient *redis.Client,
 		redis:   redisClient,
 		gateway: gw,
 	}
+}
+
+func (s *Service) SetAuditLogger(a audit.Logger) {
+	s.audit = a
+}
+
+func (s *Service) recordAudit(action, desc, entityID string, changes map[string]any) {
+	if s.audit == nil {
+		return
+	}
+	s.audit.RecordAsync(audit.Entry{
+		ActorName: "MIDTRANS_WEBHOOK", UserRole: "SYSTEM", Action: action,
+		Description: desc, EntityType: "PAYMENT", EntityID: entityID, Changes: changes,
+	})
 }
 
 func (s *Service) VerifySignature(orderID, statusCode, grossAmount, signatureKey string) bool {
@@ -172,6 +188,7 @@ func (s *Service) handleSettlementTx(ctx context.Context, tx pgx.Tx, p *Payment,
 		); err != nil {
 			return nil, nil, err
 		}
+		s.recordAudit("PAYMENT_REQUIRES_REFUND", fmt.Sprintf("Pembayaran pesanan %s senilai Rp %s memicu kompensasi REQUIRES_REFUND", p.OrderID, amount.StringFixed(2)), p.OrderID, map[string]any{"amount": amount})
 		return &WebhookProcessingResult{
 			OrderID: payload.OrderID,
 			Action:  "MUTATION_REQUIRES_REFUND",
@@ -186,6 +203,7 @@ func (s *Service) handleSettlementTx(ctx context.Context, tx pgx.Tx, p *Payment,
 	if err := s.repo.AppendChainedLedgerTx(ctx, tx, &p.ID, p.OrderID, "CREDIT", amount, "PAYMENT_SETTLEMENT", "Payment settled via webhook"); err != nil {
 		return nil, nil, err
 	}
+	s.recordAudit("PAYMENT_SETTLED", audit.FormatPaymentSettled("Pelanggan", amount, p.OrderID), p.OrderID, map[string]any{"amount": amount, "payment_type": payload.PaymentType})
 	slotInfo := s.loadBookingSlotInfo(ctx, tx, p)
 	return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "MUTATION_APPLIED", Status: "CONFIRMED"}, slotInfo, nil
 }

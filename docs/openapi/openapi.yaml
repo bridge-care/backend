@@ -1121,6 +1121,82 @@ components:
         request_id:
           type: ['string', 'null']
           format: uuid
+    AmbulancePostServicePayment:
+      type: object
+      required: [order_id, gross_amount, snap_token, redirect_url]
+      properties:
+        order_id:
+          type: string
+        gross_amount:
+          type: number
+        snap_token:
+          type: string
+        redirect_url:
+          type: string
+    AmbulanceUpdateStatusResponse:
+      type: object
+      required: [request_id, previous_status, current_status, total_fare]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        previous_status:
+          type: string
+        current_status:
+          type: string
+        total_fare:
+          type: number
+        payment_details:
+          $ref: '#/components/schemas/AmbulancePostServicePayment'
+    AdminProviderItem:
+      type: object
+      required: [id, user_id, full_name, email, phone_number, role, str_number, specialization, hourly_rate, rating, total_reviews, is_verified, verification_status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        full_name:
+          type: string
+        email:
+          type: string
+        phone_number:
+          type: string
+        role:
+          type: string
+        str_number:
+          type: string
+        sip_number:
+          type: ['string', 'null']
+        str_document_url:
+          type: ['string', 'null']
+        sip_document_url:
+          type: ['string', 'null']
+        specialization:
+          type: string
+        hourly_rate:
+          type: number
+        bio:
+          type: ['string', 'null']
+        rating:
+          type: number
+        total_reviews:
+          type: integer
+        is_verified:
+          type: boolean
+        verification_status:
+          type: string
+          enum: [PENDING, VERIFIED, REJECTED]
+        verified_at:
+          type: ['string', 'null']
+          format: date-time
+        rejection_reason:
+          type: ['string', 'null']
+        created_at:
+          type: string
+          format: date-time
     VerifyProviderRequest:
       type: object
       required: [status]
@@ -2320,7 +2396,12 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessEnvelope'
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AmbulanceUpdateStatusResponse'
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '422':
@@ -2450,7 +2531,7 @@ paths:
                       data:
                         type: array
                         items:
-                          $ref: '#/components/schemas/ProviderProfile'
+                          $ref: '#/components/schemas/AdminProviderItem'
         '403':
           $ref: '#/components/responses/ForbiddenError'
   /api/v1/admin/providers/{id}/verify:
@@ -2479,7 +2560,12 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessEnvelope'
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/AdminProviderItem'
         '404':
           $ref: '#/components/responses/NotFoundError'
   /api/v1/admin/services:

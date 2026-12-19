@@ -17,6 +17,7 @@ import (
 
 	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
@@ -73,6 +74,7 @@ func TestAmbulanceHandlerEndpointsIDORAndLiveWebSocket(t *testing.T) {
 	broker := realtime.NewBroker(env.RedisClient)
 	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubAmbulanceSnap{})
 	svc := ambulance.NewService(ambulance.NewRepository(env.PGPool), env.RedisClient, paySvc, broker, cfg)
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
 	hub := ambulance.NewHub(svc, broker, cfg.AllowedOrigins)
 	go hub.Run()
 	t.Cleanup(hub.Stop)
@@ -170,6 +172,106 @@ func TestAmbulanceHandlerEndpointsIDORAndLiveWebSocket(t *testing.T) {
 	if err != nil || !strings.Contains(string(rRaw), "LOCATION_UPDATED") {
 		t.Fatalf("expected dispatcher radar LOCATION_UPDATED, got %q err=%v", string(rRaw), err)
 	}
+
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests/"+reqID.String(), nil, patientTok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 owner GET request, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests/invalid-uuid", nil, patientTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid uuid GET request, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/requests", "bad-json", patientTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad JSON POST request, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/requests", ambulance.CreateAmbulanceRequest{
+		PickupAddress: "Bandung", PickupLatitude: -6.91, PickupLongitude: 107.61,
+	}, patientTok); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 out of service area, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/ws-ticket", nil, patientTok); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 patient missing request_id on ws-ticket, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPatch, "/api/v1/ambulance/requests/"+reqID.String()+"/status", ambulance.UpdateStatusRequest{Status: "EN_ROUTE_PICKUP"}, otherTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 unauthorized status transition, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPatch, "/api/v1/ambulance/requests/"+reqID.String()+"/status", "bad-json", driver1Tok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad JSON PATCH status, got %d", rec.Code)
+	}
+	for _, st := range []string{"EN_ROUTE_PICKUP", "ON_SCENE", "EN_ROUTE_HOSPITAL", "ARRIVED_HOSPITAL"} {
+		rec := doAmbHTTP(t, r, http.MethodPatch, "/api/v1/ambulance/requests/"+reqID.String()+"/status", ambulance.UpdateStatusRequest{Status: st}, driver1Tok)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 status transition to %s, got %d body=%s", st, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPatch, "/api/v1/ambulance/requests/"+reqID.String()+"/status", ambulance.UpdateStatusRequest{Status: "ON_SCENE"}, driver1Tok); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 invalid reverse status transition, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPatch, "/api/v1/ambulance/requests/"+uuid.NewString()+"/status", ambulance.UpdateStatusRequest{Status: "CANCELLED"}, dispatcherTok); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 unknown ambulance request, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests?page=0&limit=999", nil, driver1Tok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 driver list requests, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests?status=COMPLETED", nil, dispatcherTok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 dispatcher list requests, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests/"+reqID.String(), nil, driver1Tok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 assigned driver GET request, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests/"+uuid.NewString(), nil, dispatcherTok); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing ambulance request, got %d", rec.Code)
+	}
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/ambulance?token=bad-jwt", allowedHeader); err == nil || (resp != nil && resp.StatusCode != http.StatusForbidden) {
+		t.Fatalf("expected 403 token query param rejection")
+	}
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/ambulance?ticket=unknown", allowedHeader); err == nil || (resp != nil && resp.StatusCode != http.StatusUnauthorized) {
+		t.Fatalf("expected 401 unknown ticket rejection")
+	}
+
+	cancelRec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/requests", ambulance.CreateAmbulanceRequest{
+		PickupAddress: "Jl. Thamrin Cancel", PickupLatitude: -6.1912, PickupLongitude: 106.8415,
+	}, patientTok)
+	if cancelRec.Code == http.StatusCreated {
+		var ce struct {
+			Data ambulance.CreateAmbulanceResponse `json:"data"`
+		}
+		_ = json.NewDecoder(cancelRec.Body).Decode(&ce)
+		if cRec := doAmbHTTP(t, r, http.MethodPatch, "/api/v1/ambulance/requests/"+ce.Data.RequestID.String()+"/status", ambulance.UpdateStatusRequest{Status: "CANCELLED"}, patientTok); cRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 patient cancel request, got %d body=%s", cRec.Code, cRec.Body.String())
+		}
+	}
+	if eta := ambulance.EstimateETAMinutes(0); eta != 1 {
+		t.Fatalf("expected min ETA 1, got %d", eta)
+	}
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/ambulance", allowedHeader); err == nil || (resp != nil && resp.StatusCode != http.StatusUnauthorized) {
+		t.Fatalf("expected 401 missing ambulance ticket rejection")
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/driver/location", "bad-json", driver1Tok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad driver location JSON, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPatch, "/api/v1/ambulance/requests/bad-id/status", ambulance.UpdateStatusRequest{Status: "CANCELLED"}, dispatcherTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad status request uuid, got %d", rec.Code)
+	}
+	if rec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/ws-ticket", "bad-json", dispatcherTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad ws-ticket JSON, got %d", rec.Code)
+	}
+	nurseTok := signAmbTestJWT(t, secret, uuid.NewString(), "NURSE")
+	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests", nil, nurseTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 unpermitted role GET /requests, got %d", rec.Code)
+	}
+	hDirect := ambulance.NewHandler(nil, nil)
+	if recNo := doAmbHTTP(t, http.HandlerFunc(hDirect.ListFleets), http.MethodGet, "/api/v1/ambulance/fleets", nil, ""); recNo.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 missing claims, got %d", recNo.Code)
+	}
+	badAmbReq := httptest.NewRequest(http.MethodGet, "/api/v1/ambulance/fleets", nil)
+	badAmbReq = badAmbReq.WithContext(context.WithValue(badAmbReq.Context(), middleware.UserContextKey, &middleware.UserClaims{UserID: "not-uuid", Role: "ADMIN"}))
+	badAmbRec := httptest.NewRecorder()
+	hDirect.ListFleets(badAmbRec, badAmbReq)
+	if badAmbRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid user_id claim, got %d", badAmbRec.Code)
+	}
+	_ = pConn.Close()
+	time.Sleep(30 * time.Millisecond)
+	hub.Stop()
 }
 
 func fetchAmbTicket(t *testing.T, r http.Handler, reqID *uuid.UUID, token string) string {

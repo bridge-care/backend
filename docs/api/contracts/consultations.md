@@ -110,7 +110,7 @@ Response (200 OK):
 ---
 
 ## 4. POST /api/v1/consultations/{id}/summary
-Dokter mengisi resume medis dan e-preskripsi setelah konsultasi berakhir.
+Dokter penanggung jawab mengisi resume medis dan e-preskripsi ketika sesi berada pada status `CONSULTATION_ENDED` atau memasuki jendela toleransi 15 detik terakhir masa aktif (kecocokan kepemilikan melalui `claims.ProviderID`).
 
 Request Headers:
 ```text
@@ -153,7 +153,7 @@ Response (200 OK):
 ---
 
 ## 5. POST /api/v1/consultations/{id}/ws-ticket
-Menerbitkan tiket sekali pakai berumur pendek (30 detik) untuk handshake WebSocket.
+Menerbitkan tiket sekali pakai berumur pendek (30 detik) untuk handshake WebSocket. Mengembalikan `HTTP 409 Conflict` bila sesi masih berstatus `PENDING_PAYMENT`.
 
 Request Headers:
 ```text
@@ -280,7 +280,7 @@ Response (200 OK):
 ---
 
 ## 8. GET /api/v1/consultations/ice-servers
-Menyajikan konfigurasi STUN/TURN ICE servers secara dinamis untuk koneksi WebRTC.
+Menyajikan daftar server STUN dan kredensial TURN sementara HMAC-SHA1 ketika `TURN_URLS` serta `TURN_SECRET` dikonfigurasi.
 
 Response (200 OK):
 ```json
@@ -292,8 +292,78 @@ Response (200 OK):
         "stun:stun.l.google.com:19302",
         "stun:stun1.l.google.com:19302"
       ]
+    },
+    {
+      "urls": [
+        "turn:turn.bridgecare.local:3478?transport=udp"
+      ],
+      "username": "1792100000:a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+      "credential": "kRedensialHmacSha1Base64=="
     }
   ]
 }
 ```
+
+---
+
+## 9. GET /api/v1/doctors/{id}/schedules
+Mengambil daftar jendela jadwal konsultasi dokter beserta sisa kuota aktif pada tanggal sasaran (`?date=YYYY-MM-DD`).
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": "c4eebc99-9c0b-4ef8-bb6d-6bb9bd380a10",
+      "doctor_id": "21000000-0000-0000-0000-000000000002",
+      "day_of_week": 1,
+      "start_time": "09:00",
+      "end_time": "17:00",
+      "max_quota": 12,
+      "is_active": true,
+      "booked_count": 3,
+      "remaining_quota": 9
+    }
+  ]
+}
+```
+
+---
+
+## 10. PUT /api/v1/doctors/me/schedules
+Dokter terverifikasi mengganti jadwal serta kuota praktik konsultasinya secara atomik memakai `claims.ProviderID`.
+
+Request Payload:
+```json
+{
+  "schedules": [
+    {
+      "day_of_week": 1,
+      "start_time": "09:00",
+      "end_time": "17:00",
+      "max_quota": 12,
+      "is_active": true
+    }
+  ]
+}
+```
+
+---
+
+## 11. POST /api/v1/consultations/{id}/end
+Dokter penanggung jawab mengakhiri sesi `ACTIVE` lebih awal sebelum batas waktu 30 menit tercapai, menghapus jadwal ZSET di Redis, serta memicu sinyal penutupan WebSocket `ENDED_BY_DOCTOR` (kode `1000`).
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "data": {
+    "consultation_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "status": "CONSULTATION_ENDED",
+    "ended_at": "2026-10-10T08:42:10Z"
+  }
+}
+```
+
 

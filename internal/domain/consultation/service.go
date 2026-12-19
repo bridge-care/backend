@@ -18,6 +18,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/realtime"
@@ -45,6 +46,7 @@ type Service struct {
 	paymentInitiator PaymentInitiator
 	broker           realtime.Broker
 	cfg              *config.Config
+	audit            audit.Logger
 }
 
 func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator PaymentInitiator, broker realtime.Broker, cfg *config.Config) *Service {
@@ -58,6 +60,20 @@ func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator Pa
 		broker:           broker,
 		cfg:              cfg,
 	}
+}
+
+func (s *Service) SetAuditLogger(a audit.Logger) {
+	s.audit = a
+}
+
+func (s *Service) recordAudit(userID *uuid.UUID, actorName, role, action, desc, entityType, entityID string, changes map[string]any) {
+	if s.audit == nil {
+		return
+	}
+	s.audit.RecordAsync(audit.Entry{
+		UserID: userID, ActorName: actorName, UserRole: role, Action: action,
+		Description: desc, EntityType: entityType, EntityID: entityID, Changes: changes,
+	})
 }
 
 func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, req *CreateConsultationRequest) (*CreateConsultationResponse, error) {
@@ -111,6 +127,7 @@ func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, r
 		_ = s.repo.CancelPendingConsultation(ctx, consultationID)
 		return nil, err
 	}
+	s.recordAudit(&patientID, patientID.String(), "PATIENT", "CONSULTATION_CREATED", "Pasien membuat sesi telekonsultasi "+code, "CONSULTATION", consultationID.String(), map[string]any{"order_id": orderID, "price": c.Price})
 
 	return &CreateConsultationResponse{
 		ConsultationID:   consultationID,
@@ -168,7 +185,12 @@ func (s *Service) UpdateMySchedules(ctx context.Context, sub authz.Subject, req 
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.ReplaceDoctorSchedulesTx(ctx, *sub.ProviderID, normalized)
+	saved, err := s.repo.ReplaceDoctorSchedulesTx(ctx, *sub.ProviderID, normalized)
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "DOCTOR_SCHEDULE_SAVED", "Dokter menyimpan jadwal praktik telekonsultasi", "DOCTOR_SCHEDULE", sub.ProviderID.String(), map[string]any{"windows": len(saved)})
+	return saved, nil
 }
 
 func (s *Service) GetConsultationAuthorized(ctx context.Context, sub authz.Subject, id uuid.UUID) (*Consultation, error) {
@@ -272,6 +294,7 @@ func (s *Service) EngageSession(ctx context.Context, id uuid.UUID) error {
 	}
 
 	ScheduleSessionTimers(ctx, s.redis, id, *startedAt, maxDuration)
+	s.recordAudit(nil, "WS_GATEWAY", "SYSTEM", "CONSULTATION_ENGAGED", "Kehadiran ganda dokter dan pasien mengaktifkan sesi telekonsultasi", "CONSULTATION", id.String(), map[string]any{"max_duration_seconds": maxDuration})
 	if s.broker != nil {
 		channelName := fmt.Sprintf("consultation:channel:%s", id.String())
 		_ = s.broker.Publish(ctx, channelName, uuid.Nil, "SESSION_ENGAGED", map[string]any{
@@ -301,6 +324,7 @@ func (s *Service) EndConsultation(ctx context.Context, sub authz.Subject, id uui
 
 	RemoveSessionTimers(ctx, s.redis, id)
 	s.publishTermination(ctx, id, "ENDED_BY_DOCTOR", "Sesi telekonsultasi telah diakhiri oleh dokter.")
+	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "CONSULTATION_ENDED", "Dokter mengakhiri sesi telekonsultasi "+c.ConsultationCode, "CONSULTATION", id.String(), nil)
 	return &EndConsultationResponse{
 		ConsultationID: id,
 		Status:         "CONSULTATION_ENDED",
@@ -335,6 +359,7 @@ func (s *Service) FileSummary(ctx context.Context, sub authz.Subject, id uuid.UU
 	if err := s.repo.FileSummary(ctx, id, strings.TrimSpace(req.MedicalSummary), prescJSON); err != nil {
 		return err
 	}
+	s.recordAudit(&sub.UserID, c.DoctorID.String(), sub.Role, "CONSULTATION_SUMMARY", audit.FormatConsultationCompleted(c.DoctorID.String(), c.PatientID.String()), "CONSULTATION", id.String(), nil)
 	if inGrace {
 		RemoveSessionTimers(ctx, s.redis, id)
 		s.publishTermination(ctx, id, "SUMMARY_FILED_AT_GRACE_WINDOW", "Sesi telekonsultasi telah diselesaikan.")

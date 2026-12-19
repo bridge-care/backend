@@ -1,7 +1,7 @@
 # Kontrak API: Pembayaran & Webhook Midtrans
 
 ## 1. POST /api/v1/payments/midtrans-webhook
-Menerima callback asinkron notifikasi transaksi pembayaran dari Midtrans. Titik akhir alias `/api/v1/payments/webhooks/midtrans` juga dilayani oleh handler yang sama. Verifikasi SHA-512 bersifat wajib (`HTTP 401` apabila `signature_key` tidak cocok atau kunci server kosong) serta mengembalikan `HTTP 404` untuk `order_id` yang tidak terdaftar dan `HTTP 422` bila nominal `gross_amount` tidak cocok secara eksak.
+Menerima callback asinkron notifikasi transaksi pembayaran dari Midtrans. Titik akhir alias `/api/v1/payments/webhooks/midtrans` juga dilayani oleh handler yang sama. Verifikasi SHA-512 bersifat wajib (`HTTP 401` apabila `signature_key` tidak cocok atau kunci server kosong) serta mengembalikan `HTTP 404` untuk `order_id` yang tidak terdaftar dan `HTTP 422` bila nominal `gross_amount` tidak cocok secara eksak. Pada tagihan pasca-layanan ambulans, notifikasi settlement memutasi `ambulance_requests` dari `ARRIVED_HOSPITAL` menjadi `COMPLETED`.
 
 Request Headers:
 ```text

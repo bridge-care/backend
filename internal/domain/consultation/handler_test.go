@@ -18,6 +18,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/consultation"
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
@@ -75,6 +76,7 @@ func setupConsultationRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, *co
 	secret := "consult-handler-test-secret"
 	broker := realtime.NewBroker(env.RedisClient)
 	svc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{}, broker, cfg)
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
 	hub := consultation.NewHub(svc, broker, cfg.AllowedOrigins)
 	go hub.Run()
 	t.Cleanup(hub.Stop)
@@ -156,7 +158,7 @@ func TestConsultationHandlerSecurityLifecycleAndSummaryGrace(t *testing.T) {
 
 func TestConsultationWebSocketCheckOriginPureJSONAndEarlyEnd(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, _, secret := setupConsultationRouter(t, env)
+	r, hub, secret := setupConsultationRouter(t, env)
 	ctx := context.Background()
 
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
@@ -267,6 +269,129 @@ func TestConsultationWebSocketCheckOriginPureJSONAndEarlyEnd(t *testing.T) {
 	}
 	if !foundClose1000 {
 		t.Fatalf("expected WebSocket close code 1000 after doctor early end")
+	}
+
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/doctors/bad-uuid/schedules", nil, patientTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad doctor uuid, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/doctors/"+doctorProviderID.String()+"/schedules?date=bad-date", nil, patientTok); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 invalid schedule date, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/doctors/"+doctorProviderID.String()+"/schedules", nil, patientTok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 get doctor schedules, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPut, "/api/v1/doctors/me/schedules", consultation.UpsertDoctorSchedulesRequest{
+		Schedules: []consultation.UpsertScheduleItem{{DayOfWeek: 1, StartTime: "08:00", EndTime: "12:00", MaxQuota: 4, IsActive: true}},
+	}, patientTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 non-doctor updating schedules, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPut, "/api/v1/doctors/me/schedules", "not-json", doctorTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad schedule JSON, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPut, "/api/v1/doctors/me/schedules", consultation.UpsertDoctorSchedulesRequest{
+		Schedules: []consultation.UpsertScheduleItem{{DayOfWeek: 2, StartTime: "09:00", EndTime: "15:00", MaxQuota: 6, IsActive: true}},
+	}, doctorTok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 doctor update schedules, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations/"+cID.String(), nil, patientTok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 get consultation detail, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations/"+cID.String()+"/messages", nil, patientTok); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Keluhan pusing") {
+		t.Fatalf("expected 200 consultation messages, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations/"+cID.String()+"/end", nil, doctorTok); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 ending already-ended consultation, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations/bad-id/end", nil, doctorTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad uuid end consultation, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations", "bad-json", patientTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad consultation JSON, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations", consultation.CreateConsultationRequest{DoctorID: uuid.New()}, patientTok); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 unknown doctor, got %d", rec.Code)
+	}
+	unverifiedDocUserID := uuid.New()
+	unverifiedDocProvID := uuid.New()
+	_, _ = env.PGPool.Exec(ctx, `INSERT INTO users (id, email, password_hash, full_name, phone_number, role, is_active) VALUES ($1, $2, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'Dr. Pending', $3, 'DOCTOR', TRUE)`, unverifiedDocUserID, "doc.pending."+unverifiedDocUserID.String()[:8]+"@bridgecare.id", "+62819"+unverifiedDocUserID.String()[:7])
+	_, _ = env.PGPool.Exec(ctx, `INSERT INTO healthcare_providers (id, user_id, str_number, sip_number, specialization, hourly_rate, is_verified, verification_status) VALUES ($1, $2, $3, $4, 'Umum', 120000, FALSE, 'PENDING')`, unverifiedDocProvID, unverifiedDocUserID, "STR-PEND-"+unverifiedDocProvID.String()[:8], "SIP-PEND-"+unverifiedDocProvID.String()[:8])
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations", consultation.CreateConsultationRequest{DoctorID: unverifiedDocProvID}, patientTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 unverified provider, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations/bad-id", nil, patientTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad consultation id, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations/"+uuid.NewString(), nil, patientTok); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing consultation, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations/bad-id/messages", nil, patientTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad messages id, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations", nil, patientTok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 patient list consultations, got %d", rec.Code)
+	}
+	unmappedTok := signConsultationTestJWT(t, secret, uuid.NewString(), nil, "UNKNOWN_ROLE", false)
+	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations", nil, unmappedTok); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 empty list for unmapped role consultations, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations/"+cID.String()+"/end", nil, patientTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 patient ending consultation, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations/"+cID.String()+"/summary", "bad-json", doctorTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad summary JSON, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations/"+cID.String()+"/summary", consultation.FileSummaryRequest{
+		MedicalSummary: "   ",
+	}, doctorTok); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 empty medical summary, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations/"+cID.String()+"/summary", consultation.FileSummaryRequest{
+		MedicalSummary: "Diagnosa akhir", PrescriptionData: map[string]any{"drug": "Paracetamol"},
+	}, patientTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 patient filing summary, got %d", rec.Code)
+	}
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/consultations", allowedHeader); err == nil || (resp != nil && resp.StatusCode != http.StatusUnauthorized) {
+		t.Fatalf("expected 401 missing ticket rejection")
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations/bad-id/ws-ticket", nil, patientTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad ws-ticket id, got %d", rec.Code)
+	}
+	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations/bad-id/summary", nil, doctorTok); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad summary id, got %d", rec.Code)
+	}
+	hDirect := consultation.NewHandler(nil, nil)
+	recNoClaims := doConsultationHTTP(t, http.HandlerFunc(hDirect.ListConsultations), http.MethodGet, "/api/v1/consultations", nil, "")
+	if recNoClaims.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 missing claims, got %d", recNoClaims.Code)
+	}
+	badUserReq := httptest.NewRequest(http.MethodGet, "/api/v1/consultations", nil)
+	badUserReq = badUserReq.WithContext(context.WithValue(badUserReq.Context(), middleware.UserContextKey, &middleware.UserClaims{UserID: "not-uuid", Role: "PATIENT"}))
+	badUserRec := httptest.NewRecorder()
+	hDirect.ListConsultations(badUserRec, badUserReq)
+	if badUserRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid user_id claim, got %d", badUserRec.Code)
+	}
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/consultations?token=bad-jwt", allowedHeader); err == nil || (resp != nil && resp.StatusCode != http.StatusForbidden) {
+		t.Fatalf("expected 403 query jwt rejection")
+	}
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/consultations?ticket=bad-ticket", allowedHeader); err == nil || (resp != nil && resp.StatusCode != http.StatusUnauthorized) {
+		t.Fatalf("expected 401 bad ticket rejection")
+	}
+
+	cID2 := uuid.New()
+	_, _ = env.PGPool.Exec(ctx, `INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, max_duration_seconds, price, status) VALUES ($1, $2, $3, $4, 1800, 150000, 'PAID_WAITING_DOCTOR')`, cID2, "TC-SIG-"+cID2.String()[:8], patientID, doctorProviderID)
+	t2 := fetchTicket(t, r, cID2.String(), patientTok)
+	sigConn, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/consultations?ticket="+t2, allowedHeader)
+	if err == nil {
+		_ = sigConn.WriteJSON(map[string]any{"event": "WEBRTC_SIGNAL", "data": map[string]any{"type": "OFFER"}})
+		time.Sleep(50 * time.Millisecond)
+		hub.Stop()
+		time.Sleep(30 * time.Millisecond)
+		_ = sigConn.Close()
+	}
+	emptySvc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, nil, nil, nil)
+	if len(emptySvc.GetICEServers(ctx, patientID)) == 0 {
+		t.Fatalf("expected default STUN servers even with nil config")
 	}
 }
 

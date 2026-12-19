@@ -14,6 +14,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/realtime"
@@ -35,6 +36,7 @@ type Service struct {
 	paymentInitiator PaymentInitiator
 	broker           realtime.Broker
 	cfg              *config.Config
+	audit            audit.Logger
 }
 
 func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator PaymentInitiator, broker realtime.Broker, cfg *config.Config) *Service {
@@ -48,6 +50,20 @@ func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator Pa
 		broker:           broker,
 		cfg:              cfg,
 	}
+}
+
+func (s *Service) SetAuditLogger(a audit.Logger) {
+	s.audit = a
+}
+
+func (s *Service) recordAudit(userID *uuid.UUID, actorName, role, action, desc, entityType, entityID string, changes map[string]any) {
+	if s.audit == nil {
+		return
+	}
+	s.audit.RecordAsync(audit.Entry{
+		UserID: userID, ActorName: actorName, UserRole: role, Action: action,
+		Description: desc, EntityType: entityType, EntityID: entityID, Changes: changes,
+	})
 }
 
 func (s *Service) ValidateCoverageFallback(lat, lon float64) bool {
@@ -91,6 +107,11 @@ func (s *Service) CreateRequest(ctx context.Context, patientID uuid.UUID, req *C
 	if err != nil {
 		return nil, err
 	}
+	unit := "NO_FLEET"
+	if assignedDetails != nil {
+		unit = assignedDetails.VehiclePlateNumber
+	}
+	s.recordAudit(&patientID, patientID.String(), "PATIENT", "AMBULANCE_DISPATCHED", audit.FormatAmbulanceDispatched("Sistem", unit, r.PickupAddress), "AMBULANCE_REQUEST", r.ID.String(), map[string]any{"status": r.Status})
 
 	s.publishRadarEvent(ctx, "DISPATCH_CREATED", map[string]any{
 		"request_id":   r.ID.String(),
@@ -203,7 +224,9 @@ func (s *Service) UpdateStatus(ctx context.Context, sub authz.Subject, id uuid.U
 		if err != nil {
 			return nil, err
 		}
+		s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "AMBULANCE_BILLED", "Tagihan pasca-layanan ambulans diterbitkan untuk "+res.RequestCode, "PAYMENT", payDetails.OrderID, map[string]any{"total_fare": res.TotalFare})
 	}
+	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "AMBULANCE_STATUS_MUTATED", fmt.Sprintf("Status ambulans %s berubah dari %s menjadi %s", res.RequestCode, res.PreviousStatus, res.CurrentStatus), "AMBULANCE_REQUEST", res.RequestID.String(), nil)
 
 	s.publishStatusUpdate(ctx, res, payDetails)
 	return &UpdateStatusResponse{

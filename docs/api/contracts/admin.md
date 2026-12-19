@@ -1,23 +1,21 @@
-# Kontrak API: Auditor & Manajemen Finansial
+# Kontrak API: Konsol Administrator & Audit Finansial
+
+Seluruh titik akhir pada dokumen ini mensyaratkan token JWT dengan peran `ADMIN`.
 
 ## 1. GET /api/v1/admin/ledger-entries
-Auditor finansial mengambil daftar riwayat mutasi ledger kompensasi (append-only ledger).
-
-Request Headers:
-```text
-Authorization: Bearer <access_token>
-```
+Mengambil daftar riwayat mutasi ledger kompensasi (append-only ledger) memakai paginasi kursor deterministik berbasis `(created_at, id)`.
 
 Query Parameters:
 - `order_id`: Filter kode pesanan tertentu.
 - `entry_type`: Filter tipe mutasi (`DEBIT` atau `CREDIT`).
-- `page`: Nomor halaman.
-- `limit`: Jumlah per halaman.
+- `cursor`: Kursor opaque base64 dari `meta.next_cursor`.
+- `limit`: Jumlah baris per halaman (maksimal 100).
 
 Response (200 OK):
 ```json
 {
   "success": true,
+  "message": "Financial ledger entries retrieved",
   "data": [
     {
       "id": "e7eebc99-9c0b-4ef8-bb6d-6bb9bd380a88",
@@ -32,26 +30,17 @@ Response (200 OK):
     }
   ],
   "meta": {
-    "page": 1,
     "limit": 20,
-    "total_records": 1,
-    "total_pages": 1,
+    "next_cursor": "MjAyNi0xMC0xMFQwODozNTowMFp8ZTdlZWJjOTktOWMwYi00ZWY4LWJiNmQtNmJiOWJkMzgwYTg4",
+    "has_more": false,
     "timestamp": "2026-10-10T08:35:05Z",
     "request_id": "req-adm-ledg-01"
   }
 }
 ```
 
----
-
 ## 2. POST /api/v1/admin/refunds
-Auditor memicu eksekusi pengembalian dana manual untuk transaksi berstatus `REQUIRES_REFUND`.
-
-Request Headers:
-```text
-Content-Type: application/json
-Authorization: Bearer <access_token>
-```
+Menyelesaikan pengembalian dana manual transaksi `REQUIRES_REFUND` menjadi `REFUNDED`, menandai pembayaran sebagai `REFUND`, dan mencatat entri `DEBIT` berantai dengan penguncian penasihat PostgreSQL.
 
 Request Payload:
 ```json
@@ -65,6 +54,7 @@ Response (200 OK):
 ```json
 {
   "success": true,
+  "message": "Manual refund completed",
   "data": {
     "order_id": "ORDER-HC-20261011-0001",
     "refund_status": "REFUNDED",
@@ -77,3 +67,32 @@ Response (200 OK):
   }
 }
 ```
+
+## 3. GET /api/v1/admin/providers & PATCH /api/v1/admin/providers/{id}/verify
+Mengambil daftar tenaga kesehatan beserta status dokumen STR/SIP (`?verification_status=PENDING|VERIFIED|REJECTED&role=...&page=1&limit=20`) serta memverifikasi atau menolak izin praktik.
+
+Request Payload (`PATCH /providers/{id}/verify`):
+```json
+{
+  "status": "REJECTED",
+  "rejection_reason": "Dokumen STR tidak terbaca jelas."
+}
+```
+
+## 4. CRUD Katalog Layanan: /api/v1/admin/services
+- `GET /api/v1/admin/services`: Daftar penuh layanan termasuk yang dinonaktifkan.
+- `POST /api/v1/admin/services`: Tambah layanan baru (`service_name`, `category`, `description`, `base_rate`, `is_active`).
+- `PUT /api/v1/admin/services/{id}`: Ubah entri layanan katalog.
+- `DELETE /api/v1/admin/services/{id}`: Penonaktifan lunak (`is_active = false`).
+
+## 5. CRUD Armada Ambulans: /api/v1/admin/fleets
+- `GET /api/v1/admin/fleets`: Daftar penuh armada disertai posisi telemetri terbaru.
+- `POST /api/v1/admin/fleets`: Daftarkan armada baru untuk pengguna aktif berperan `AMBULANCE_DRIVER`.
+- `PUT /api/v1/admin/fleets/{id}`: Ubah data unit armada (`409 Conflict` bila mencoba mengubah status saat `ASSIGNED` atau `DISPATCHED`).
+- `DELETE /api/v1/admin/fleets/{id}`: Penonaktifan lunak (`409 Conflict` bila armada sedang bertugas).
+
+## 6. GET /api/v1/admin/metrics
+Mengembalikan ringkasan agregat operasional: `active_bookings`, `active_consultations`, `active_ambulance_requests`, `pending_provider_verifications`, `requires_refund_count`, `available_fleets`, `dispatched_fleets`, dan `ledger_balance`.
+
+## 7. GET /api/v1/admin/audit-logs
+Mengambil jejak audit naratif memakai paginasi kursor (`?action=...&entity_type=...&cursor=...&limit=20`) dengan struktur respons `CursorMeta` (`limit`, `next_cursor`, `has_more`, `timestamp`, `request_id`).

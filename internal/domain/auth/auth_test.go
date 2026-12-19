@@ -10,6 +10,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/auth"
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/testutil"
@@ -24,7 +25,9 @@ func newTestAuthService(env *testutil.TestEnv) (*auth.Service, *config.Config) {
 		RefreshTokenExpiryDays: 7,
 	}
 	repo := auth.NewRepository(env.PGPool)
-	return auth.NewService(repo, cfg, env.RedisClient), cfg
+	svc := auth.NewService(repo, cfg, env.RedisClient)
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
+	return svc, cfg
 }
 
 func parseClaimsForTest(t *testing.T, tokenStr string, secret string) *middleware.UserClaims {

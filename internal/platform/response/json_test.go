@@ -115,3 +115,28 @@ func TestSuccessWithMetaAndExactPagination(t *testing.T) {
 		t.Fatalf("unexpected fallback limit/totalPages: %+v", raw.Meta)
 	}
 }
+
+func TestSuccessCursorIncludesCursorMeta(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rec.Header().Set("X-Request-ID", "req-cursor-01")
+	SuccessCursor(rec, http.StatusOK, "Cursor items", []string{"x"}, 0, "abc-cursor", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var raw struct {
+		Success bool       `json:"success"`
+		Meta    CursorMeta `json:"meta"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&raw); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if !raw.Success || raw.Meta.Limit != 20 || raw.Meta.NextCursor != "abc-cursor" || !raw.Meta.HasMore || raw.Meta.RequestID != "req-cursor-01" {
+		t.Fatalf("unexpected cursor meta: %+v", raw.Meta)
+	}
+
+	nilMetaRec := httptest.NewRecorder()
+	SuccessWithMeta(nilMetaRec, http.StatusOK, "Default meta", nil, nil)
+	if nilMetaRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on nil meta, got %d", nilMetaRec.Code)
+	}
+}

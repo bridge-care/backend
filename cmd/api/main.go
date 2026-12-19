@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -18,6 +17,7 @@ import (
 	"github.com/shopspring/decimal"
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 
+	"github.com/bridge-care/backend/internal/domain/admin"
 	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
@@ -43,7 +43,7 @@ type domainHandlers struct {
 	ambulance    *ambulance.Handler
 	payment      *payment.Handler
 	storage      *storage.Handler
-	audit        *audit.AuditService
+	admin        *admin.Handler
 }
 
 func main() {
@@ -106,15 +106,21 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 
 	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/uploads", 5*1024*1024)
 	authService := auth.NewService(auth.NewRepository(pgPool), cfg, redisClient)
+	authService.SetAuditLogger(auditService)
 	paymentService := payment.NewService(payment.NewRepository(pgPool), cfg, redisClient)
+	paymentService.SetAuditLogger(auditService)
 	bookingService := booking.NewService(booking.NewRepository(pgPool), redisClient, paymentService)
+	bookingService.SetAuditLogger(auditService)
 	broker := realtime.NewBroker(redisClient)
 	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
+	consultationService.SetAuditLogger(auditService)
 	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
 	go wsHub.Run()
 	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
+	ambulanceService.SetAuditLogger(auditService)
 	ambHub := ambulance.NewHub(ambulanceService, broker, cfg.AllowedOrigins)
 	go ambHub.Run()
+	adminService := admin.NewService(admin.NewRepository(pgPool), auditService)
 
 	return &domainHandlers{
 		auth:         auth.NewHandler(authService, cfg.AppEnv == "production"),
@@ -124,7 +130,7 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 		ambulance:    ambulance.NewHandler(ambulanceService, ambHub),
 		payment:      payment.NewHandler(paymentService),
 		storage:      storage.NewHandler(fileStorage),
-		audit:        auditService,
+		admin:        admin.NewHandler(adminService),
 	}
 }
 
@@ -182,11 +188,8 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		h.storage.RegisterRoutes(r, authMiddleware)
 	}
 
-	if h.audit != nil {
-		r.Route("/api/v1/admin/audit-logs", func(sub chi.Router) {
-			sub.Use(authMiddleware, middleware.RequireRole("ADMIN"))
-			sub.Get("/", auditLogsHandler(h.audit))
-		})
+	if h.admin != nil {
+		h.admin.RegisterRoutes(r, authMiddleware)
 	}
 	return r
 }
@@ -244,30 +247,6 @@ func resolveOpenAPIPath() string {
 		}
 	}
 	return ""
-}
-
-func auditLogsHandler(auditService *audit.AuditService) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		limit := parseQueryInt(r.URL.Query().Get("limit"), 50, 1)
-		offset := parseQueryInt(r.URL.Query().Get("offset"), 0, 0)
-		records, err := auditService.List(r.Context(), limit, offset)
-		if err != nil {
-			response.Error(w, http.StatusInternalServerError, "AUDIT_QUERY_FAILED", err.Error(), nil)
-			return
-		}
-		response.Success(w, http.StatusOK, "Audit logs retrieved", records)
-	}
-}
-
-func parseQueryInt(raw string, fallback int, minVal int) int {
-	if raw == "" {
-		return fallback
-	}
-	parsed, err := strconv.Atoi(raw)
-	if err != nil || parsed < minVal {
-		return fallback
-	}
-	return parsed
 }
 
 func serveWithGracefulShutdown(port string, handler http.Handler) {

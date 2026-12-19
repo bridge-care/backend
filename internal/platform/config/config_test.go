@@ -129,4 +129,12 @@ func TestSwaggerEnabledAndTURNConfig(t *testing.T) {
 	if cfgDevDisabled.TURNTTLSeconds != 3600 {
 		t.Fatalf("expected fallback TURNTTLSeconds 3600, got %d", cfgDevDisabled.TURNTTLSeconds)
 	}
+
+	t.Setenv("SWAGGER_ENABLED", "not-a-bool")
+	if !envBoolOrDefault("SWAGGER_ENABLED", true) {
+		t.Fatalf("expected fallback true for non-bool SWAGGER_ENABLED")
+	}
+	if got := splitCommaTrimmed(" , , "); len(got) != 0 {
+		t.Fatalf("expected empty slice for blank csv, got %v", got)
+	}
 }
