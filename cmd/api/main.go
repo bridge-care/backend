@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -64,7 +65,7 @@ func main() {
 
 	handlers := wireDomains(ctx, cfg, pgPool, redisClient)
 	router := buildRouter(cfg, pgPool, redisClient, handlers)
-	serveWithGracefulShutdown(cfg.HTTPPort, router)
+	serveWithGracefulShutdown(cfg.HTTPHost, cfg.HTTPPort, router)
 }
 
 func initDependencies(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, *goredis.Client) {
@@ -249,9 +250,10 @@ func resolveOpenAPIPath() string {
 	return ""
 }
 
-func serveWithGracefulShutdown(port string, handler http.Handler) {
+func serveWithGracefulShutdown(host, port string, handler http.Handler) {
+	addr := net.JoinHostPort(host, port)
 	server := &http.Server{
-		Addr:              ":" + port,
+		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -263,7 +265,7 @@ func serveWithGracefulShutdown(port string, handler http.Handler) {
 	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		logger.Info("bridge care HTTP server listening", "port", port)
+		logger.Info("bridge care HTTP server listening", "addr", addr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("listen and serve error", "error", err.Error())
 		}

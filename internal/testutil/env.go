@@ -2,7 +2,6 @@ package testutil
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -10,8 +9,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
-
-	"github.com/bridge-care/backend/internal/platform/config"
 )
 
 const truncatePublicTablesSQL = `
@@ -51,16 +48,6 @@ func MigrationsDir() string {
 
 func SetupTestEnv(t *testing.T) *TestEnv {
 	t.Helper()
-	loadBackendDotEnv()
-
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	redisURL := os.Getenv("TEST_REDIS_URL")
-	if dbURL != "" && redisURL != "" {
-		return setupSharedEnv(t, dbURL, redisURL)
-	}
-	if dbURL != "" || redisURL != "" {
-		t.Fatalf("TEST_DATABASE_URL and TEST_REDIS_URL must both be set or both empty")
-	}
 	return setupContainerEnv(t)
 }
 
@@ -75,20 +62,4 @@ func (e *TestEnv) ResetState(t *testing.T) {
 	if err := e.RedisClient.FlushDB(ctx).Err(); err != nil {
 		t.Fatalf("flush test redis db error: %v", err)
 	}
-}
-
-func loadBackendDotEnv() {
-	root, err := os.OpenRoot(BackendRoot())
-	if err != nil {
-		return
-	}
-	defer func() {
-		_ = root.Close()
-	}()
-
-	data, err := root.ReadFile(".env")
-	if err != nil {
-		return
-	}
-	config.ApplyDotEnvBytes(data)
 }

@@ -8,6 +8,7 @@ import (
 
 type Config struct {
 	AppEnv                  string
+	HTTPHost                string
 	HTTPPort                string
 	SwaggerEnabled          bool
 	DatabaseURL             string
@@ -45,10 +46,11 @@ func Load() *Config {
 
 func loadCoreAndNetwork(cfg *Config) {
 	cfg.AppEnv = envOrDefault("APP_ENV", "development")
-	cfg.HTTPPort = envOrDefault("HTTP_PORT", "8080")
+	cfg.HTTPHost = envOrDefault("HTTP_HOST", "127.0.0.1")
+	cfg.HTTPPort = envOrDefault("HTTP_PORT", "28480")
 	cfg.SwaggerEnabled = envBoolOrDefault("SWAGGER_ENABLED", cfg.AppEnv != "production")
-	cfg.DatabaseURL = envOrDefault("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/bridgecare_db?sslmode=disable")
-	cfg.RedisURL = envOrDefault("REDIS_URL", "redis://localhost:6379/0")
+	cfg.DatabaseURL = envOrDefault("DATABASE_URL", "postgres://bridgecare_user:bridgecare_password@127.0.0.1:28482/bridgecare_db?sslmode=disable")
+	cfg.RedisURL = envOrDefault("REDIS_URL", "redis://127.0.0.1:28483/0")
 	cfg.UploadsDir = envOrDefault("UPLOADS_DIR", "./uploads")
 
 	originsStr := os.Getenv("CORS_ALLOWED_ORIGINS")
@@ -56,7 +58,12 @@ func loadCoreAndNetwork(cfg *Config) {
 		cfg.AllowedOrigins = splitCommaTrimmed(originsStr)
 	}
 	if len(cfg.AllowedOrigins) == 0 {
-		cfg.AllowedOrigins = []string{"http://localhost:5173", "http://localhost"}
+		cfg.AllowedOrigins = []string{
+			"http://127.0.0.1:28481",
+			"http://localhost:28481",
+			"http://127.0.0.1:28488",
+			"http://localhost:28488",
+		}
 	}
 }
 
@@ -79,7 +86,7 @@ func loadExternalConfig(cfg *Config) {
 	}
 	cfg.FirebaseCredentialsFile = os.Getenv("FIREBASE_CREDENTIALS_FILE")
 	cfg.SMTPHost = os.Getenv("SMTP_HOST")
-	cfg.SMTPPort = envIntOrDefault("SMTP_PORT", 587)
+	cfg.SMTPPort = envIntOrDefault("SMTP_PORT", 28485)
 	cfg.SMTPUser = os.Getenv("SMTP_USER")
 	cfg.SMTPPassword = os.Getenv("SMTP_PASSWORD")
 	cfg.SMTPFromEmail = os.Getenv("SMTP_FROM_EMAIL")
