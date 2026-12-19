@@ -112,8 +112,12 @@ func TestABACCancelDispatchAndRolePermissions(t *testing.T) {
 	if err := eval.Authorize(Subject{UserID: uuid.New(), Role: "DISPATCHER"}, res, ActionDispatch); err != nil {
 		t.Fatalf("expected dispatcher to authorize dispatch, got %v", err)
 	}
-	if err := eval.Authorize(Subject{UserID: uuid.New(), Role: "DISPATCHER"}, res, ActionRead); err != nil {
-		t.Fatalf("expected dispatcher to authorize read, got %v", err)
+	if err := eval.Authorize(Subject{UserID: uuid.New(), Role: "DISPATCHER"}, res, ActionRead); err != ErrAccessDenied {
+		t.Fatalf("expected ErrAccessDenied for dispatcher reading booking, got %v", err)
+	}
+	ambRes := Resource{Type: "ambulance", OwnerID: patientID, Status: "FLEET_ASSIGNED"}
+	if err := eval.Authorize(Subject{UserID: uuid.New(), Role: "DISPATCHER"}, ambRes, ActionRead); err != nil {
+		t.Fatalf("expected dispatcher to authorize ambulance read, got %v", err)
 	}
 	if !RoleHasAnyPermission("ADMIN", PermissionBookingCancel, PermissionProviderApprove) {
 		t.Fatalf("expected RoleHasAnyPermission true for admin")

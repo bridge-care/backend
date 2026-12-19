@@ -48,11 +48,11 @@ linters:
         linters:
           - gosec
         text: "G124"
-      - path: internal/domain/consultation/.*\.go$
+      - path: internal/domain/consultation/turn_credentials(_test)?\.go$
         linters:
           - gosec
         text: "G505"
-      - path: internal/domain/consultation/.*\.go$
+      - path: internal/domain/consultation/turn_credentials(_test)?\.go$
         linters:
           - gosec
         text: "G401"

@@ -17,6 +17,10 @@ import (
 func main() {
 	cfg := config.Load()
 	logger.Setup(cfg.AppEnv)
+	if err := cfg.Validate(); err != nil {
+		logger.Error("worker invalid application configuration", "error", err.Error())
+		os.Exit(1)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

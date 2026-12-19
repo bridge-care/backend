@@ -2,14 +2,12 @@ package consultation
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,13 +26,20 @@ const (
 	WarningScheduleZSetKey     = "consultation:schedule:warnings"
 	TerminationScheduleZSetKey = "consultation:schedule:terminations"
 	WarnedGuardKeyPrefix       = "consultation:warned:"
+	wsTicketPrefix             = "ticket:ws:consultation:"
 )
 
 var (
+	wsTicketHexRegex      = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	attachmentURLRegex    = regexp.MustCompile(`^/api/v1/uploads/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
 	ErrInvalidWSTicket    = errors.New("invalid or expired websocket ticket")
 	ErrValidation         = errors.New("invalid consultation request parameters")
 	ErrProviderUnverified = errors.New("doctor provider is not verified")
 )
+
+type FileOwnershipChecker interface {
+	IsOwnedByUser(ctx context.Context, fileID uuid.UUID, userID uuid.UUID) (bool, error)
+}
 
 type PaymentInitiator interface {
 	CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error)
@@ -47,6 +52,7 @@ type Service struct {
 	broker           realtime.Broker
 	cfg              *config.Config
 	audit            audit.Logger
+	fileChecker      FileOwnershipChecker
 }
 
 func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator PaymentInitiator, broker realtime.Broker, cfg *config.Config) *Service {
@@ -64,6 +70,10 @@ func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator Pa
 
 func (s *Service) SetAuditLogger(a audit.Logger) {
 	s.audit = a
+}
+
+func (s *Service) SetFileOwnershipChecker(c FileOwnershipChecker) {
+	s.fileChecker = c
 }
 
 func (s *Service) recordAudit(userID *uuid.UUID, actorName, role, action, desc, entityType, entityID string, changes map[string]any) {
@@ -223,6 +233,23 @@ func (s *Service) SaveMessage(ctx context.Context, msg *Message) error {
 	return s.repo.SaveMessage(ctx, msg)
 }
 
+func (s *Service) GetConsultationStatus(ctx context.Context, id uuid.UUID) (string, error) {
+	return s.repo.GetConsultationStatus(ctx, id)
+}
+
+func (s *Service) ValidateUploadedAttachment(ctx context.Context, userID uuid.UUID, fileURL string) bool {
+	matches := attachmentURLRegex.FindStringSubmatch(strings.TrimSpace(fileURL))
+	if len(matches) != 2 || s.fileChecker == nil {
+		return false
+	}
+	fileID, err := uuid.Parse(matches[1])
+	if err != nil {
+		return false
+	}
+	owned, err := s.fileChecker.IsOwnedByUser(ctx, fileID, userID)
+	return err == nil && owned
+}
+
 func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, consultationID uuid.UUID) (*WSTicketResponse, error) {
 	c, err := s.repo.GetConsultationByID(ctx, consultationID)
 	if err != nil {
@@ -243,7 +270,7 @@ func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, consu
 		return nil, fmt.Errorf("generate random ticket error: %w", err)
 	}
 	ticketToken := hex.EncodeToString(randomBytes)
-	key := fmt.Sprintf("ticket:ws:%s", ticketToken)
+	key := wsTicketPrefix + ticketToken
 	val := fmt.Sprintf("%s:%s:%s", sub.UserID.String(), consultationID.String(), sub.Role)
 
 	if err := s.redis.Set(ctx, key, val, 30*time.Second).Err(); err != nil {
@@ -257,7 +284,10 @@ func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, consu
 }
 
 func (s *Service) ValidateAndConsumeWSTicket(ctx context.Context, token string) (uuid.UUID, uuid.UUID, string, error) {
-	key := fmt.Sprintf("ticket:ws:%s", token)
+	if !wsTicketHexRegex.MatchString(token) {
+		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
+	}
+	key := wsTicketPrefix + token
 	luaScript := `
 		local val = redis.call('GET', KEYS[1])
 		if val then
@@ -367,32 +397,30 @@ func (s *Service) FileSummary(ctx context.Context, sub authz.Subject, id uuid.UU
 	return nil
 }
 
-func (s *Service) GetICEServers(_ context.Context, userID uuid.UUID) []ICEServerConfig {
-	servers := []ICEServerConfig{
-		{
-			URLs: []string{
-				"stun:stun.l.google.com:19302",
-				"stun:stun1.l.google.com:19302",
-			},
-		},
+func (s *Service) GetICEServers(ctx context.Context, sub authz.Subject, consultationID uuid.UUID) ([]ICEServerConfig, error) {
+	c, err := s.repo.GetConsultationByID(ctx, consultationID)
+	if err != nil {
+		return nil, err
 	}
-	if s.cfg != nil && len(s.cfg.TURNURLs) > 0 && s.cfg.TURNSecret != "" {
-		ttl := s.cfg.TURNTTLSeconds
-		if ttl <= 0 {
-			ttl = 3600
+	if err := authorizeAccess(sub, c); err != nil {
+		return nil, err
+	}
+	if c.Status != "PAID_WAITING_DOCTOR" && c.Status != "ACTIVE" {
+		return nil, fmt.Errorf("%w: session status %s cannot request ICE credentials", ErrInvalidSessionState, c.Status)
+	}
+	maxTTL := c.MaxDurationSeconds
+	if maxTTL <= 0 {
+		maxTTL = 1800
+	}
+	if c.ActualStartedAt != nil {
+		elapsed := int(time.Since(c.ActualStartedAt.UTC()).Seconds())
+		remaining := maxTTL - elapsed
+		if remaining < 60 {
+			remaining = 60
 		}
-		expiry := time.Now().UTC().Unix() + int64(ttl)
-		username := fmt.Sprintf("%d:%s", expiry, userID.String())
-		mac := hmac.New(sha1.New, []byte(s.cfg.TURNSecret))
-		_, _ = mac.Write([]byte(username))
-		credential := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-		servers = append(servers, ICEServerConfig{
-			URLs:       s.cfg.TURNURLs,
-			Username:   username,
-			Credential: credential,
-		})
+		maxTTL = remaining
 	}
-	return servers
+	return buildICEServers(s.cfg, sub.UserID, maxTTL), nil
 }
 
 func (s *Service) publishTermination(ctx context.Context, id uuid.UUID, reason, message string) {

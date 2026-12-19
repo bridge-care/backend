@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 
@@ -17,6 +18,7 @@ const UserContextKey contextKey = "auth_user_claims"
 
 type TokenRevocationChecker interface {
 	IsTokenRevoked(ctx context.Context, jti string) (bool, error)
+	IsUserTokenRevoked(ctx context.Context, userID string, issuedAt time.Time) (bool, error)
 }
 
 type UserClaims struct {
@@ -73,17 +75,28 @@ func validateAccessToken(ctx context.Context, tokenStr string, jwtSecret string,
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return []byte(jwtSecret), nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 	if err != nil || !token.Valid {
 		return nil, "INVALID_TOKEN", "Token is invalid or expired"
 	}
-	if claims.TokenType != "" && claims.TokenType != "access" {
+	if claims.TokenType != "access" {
 		return nil, "INVALID_TOKEN", "Invalid access token type"
 	}
-	if revoker != nil && claims.ID != "" {
+	if strings.TrimSpace(claims.ID) == "" {
+		return nil, "INVALID_TOKEN", "Missing access token identifier"
+	}
+	if revoker != nil {
 		revoked, checkErr := revoker.IsTokenRevoked(ctx, claims.ID)
 		if checkErr != nil || revoked {
 			return nil, "TOKEN_REVOKED", "Token has been revoked"
+		}
+		var issuedAt time.Time
+		if claims.IssuedAt != nil {
+			issuedAt = claims.IssuedAt.Time
+		}
+		userRevoked, userErr := revoker.IsUserTokenRevoked(ctx, claims.UserID, issuedAt)
+		if userErr != nil || userRevoked {
+			return nil, "TOKEN_REVOKED", "Session has been revoked"
 		}
 	}
 	return claims, "", ""

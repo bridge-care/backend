@@ -6,14 +6,20 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/storage"
 	"github.com/bridge-care/backend/internal/testutil"
 )
 
@@ -26,7 +32,8 @@ func buildTestAuthRouter(env *testutil.TestEnv) *chi.Mux {
 		RefreshTokenExpiryDays: 7,
 	}
 	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
-	h := auth.NewHandler(svc, false)
+	svc.SetFileOwnershipChecker(storage.NewRepository(env.PGPool))
+	h := auth.NewHandler(svc, false, cfg.RefreshTokenExpiryDays)
 
 	r := chi.NewRouter()
 	h.RegisterRoutes(r, middleware.Authenticate(cfg.JWTSecret, svc))
@@ -137,10 +144,47 @@ func TestAuthHandlerProviderRegisterAndProfileUpdate(t *testing.T) {
 		t.Fatalf("decode provider login error: %v", err)
 	}
 
-	strDoc := "/uploads/str-doc-9911.pdf"
+	badDoc := "/uploads/str-doc-9911.pdf"
+	if badPut := doJSONRequest(t, r, http.MethodPut, "/api/v1/auth/profile", auth.UpdateProfileRequest{STRDocumentURL: &badDoc}, envResp.Data.AccessToken); badPut.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on legacy /uploads path, got %d body=%s", badPut.Code, badPut.Body.String())
+	}
+
+	fileID := uuid.New()
+	_, err := env.PGPool.Exec(t.Context(), `
+		INSERT INTO uploaded_files (id, uploader_id, stored_filename, mime_type, size_bytes, purpose, created_at)
+		VALUES ($1, $2, $3, 'application/pdf', 128, 'STR', $4)
+	`, fileID, envResp.Data.User.ID, fileID.String()+".pdf", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("insert owned uploaded_file error: %v", err)
+	}
+	strDoc := "/api/v1/uploads/" + fileID.String()
 	putRec := doJSONRequest(t, r, http.MethodPut, "/api/v1/auth/profile", auth.UpdateProfileRequest{STRDocumentURL: &strDoc}, envResp.Data.AccessToken)
 	if putRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on provider profile update, got %d body=%s", putRec.Code, putRec.Body.String())
+		t.Fatalf("expected 200 on owned provider profile update, got %d body=%s", putRec.Code, putRec.Body.String())
+	}
+
+	_, _ = env.PGPool.Exec(t.Context(), "UPDATE healthcare_providers SET is_verified = true, verification_status = 'VERIFIED' WHERE user_id = $1", envResp.Data.User.ID)
+	reloginRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{
+		Email: "doc.handler@bridgecare.id", Password: "Password123!",
+	}, "")
+	var reloginEnv struct {
+		Data auth.LoginResponse `json:"data"`
+	}
+	_ = json.NewDecoder(reloginRec.Body).Decode(&reloginEnv)
+	newSpec := "Kardiologi"
+	time.Sleep(5 * time.Millisecond)
+	resetRec := doJSONRequest(t, r, http.MethodPut, "/api/v1/auth/profile", auth.UpdateProfileRequest{Specialization: &newSpec}, reloginEnv.Data.AccessToken)
+	if resetRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on verified provider specialization change, got %d body=%s", resetRec.Code, resetRec.Body.String())
+	}
+	var isVer bool
+	var verStatus string
+	_ = env.PGPool.QueryRow(t.Context(), "SELECT is_verified, verification_status FROM healthcare_providers WHERE user_id = $1", envResp.Data.User.ID).Scan(&isVer, &verStatus)
+	if isVer || verStatus != "PENDING" {
+		t.Fatalf("expected verification reset to PENDING, got verified=%v status=%s", isVer, verStatus)
+	}
+	if oldTokRec := doJSONRequest(t, r, http.MethodGet, "/api/v1/auth/me", nil, reloginEnv.Data.AccessToken); oldTokRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected old token revoked after credential change, got %d", oldTokRec.Code)
 	}
 }
 
@@ -168,6 +212,34 @@ func TestAuthHandlerRefreshCookieAndValidationErrors(t *testing.T) {
 	}
 	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{Email: "bad"}, ""); rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 on invalid patient reg, got %d", rec.Code)
+	}
+	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
+		Email: "longpwd@bridgecare.id", Password: strings.Repeat("a", 73), FullName: "Long Pwd", PhoneNumber: "+628129999888",
+	}, ""); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for password > 72 bytes, got %d", rec.Code)
+	}
+
+	var okCount int64
+	var wg sync.WaitGroup
+	login2 := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{
+		Email: "refresh.http@bridgecare.id", Password: "Password123!",
+	}, "")
+	c2 := login2.Result().Cookies()
+	start := make(chan struct{})
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/refresh", nil, "", c2...); rec.Code == http.StatusOK {
+				atomic.AddInt64(&okCount, 1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if okCount != 1 {
+		t.Fatalf("expected exactly 1 concurrent refresh success, got %d", okCount)
 	}
 }
 
@@ -244,8 +316,8 @@ func TestAuthHandlerInactiveUserProviderGetMeAndDuplicates(t *testing.T) {
 		t.Fatalf("expected 422 negative hourly_rate, got %d", rec.Code)
 	}
 	_, _ = env.PGPool.Exec(t.Context(), "UPDATE users SET is_active = false WHERE email = 'dup.doc@bridgecare.id'")
-	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{Email: "dup.doc@bridgecare.id", Password: "Password123!"}, ""); rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 inactive user login, got %d", rec.Code)
+	if rec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{Email: "dup.doc@bridgecare.id", Password: "Password123!"}, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 uniform inactive user login, got %d", rec.Code)
 	}
 }
 
@@ -253,7 +325,7 @@ func TestAuthHandlerDirectMissingClaimsBadJSONAndDupPhone(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	cfg := &config.Config{AppEnv: "test", JWTSecret: "sec-1", JWTRefreshSecret: "sec-2", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
 	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
-	h := auth.NewHandler(svc, false)
+	h := auth.NewHandler(svc, false, 7)
 	r := buildTestAuthRouter(env)
 
 	rec := httptest.NewRecorder()
@@ -294,7 +366,7 @@ func TestAuthHandlerMalformedBodiesAndMissingUser(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	cfg := &config.Config{AppEnv: "test", JWTSecret: "sec-1", JWTRefreshSecret: "sec-2", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
 	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, nil)
-	h := auth.NewHandler(svc, false)
+	h := auth.NewHandler(svc, false, 7)
 
 	if rev, err := svc.IsTokenRevoked(t.Context(), ""); err != nil || rev {
 		t.Fatalf("expected false for empty jti, rev=%v err=%v", rev, err)
@@ -364,7 +436,7 @@ func TestAuthHandlerMissingRecordAndBadTokenClaims(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	cfg := &config.Config{AppEnv: "test", JWTSecret: "sec-1", JWTRefreshSecret: "sec-2", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
 	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
-	h := auth.NewHandler(svc, false)
+	h := auth.NewHandler(svc, false, 7)
 
 	missingClaims := context.WithValue(t.Context(), middleware.UserContextKey, &middleware.UserClaims{
 		UserID: "99999999-9999-9999-9999-999999999999", Role: "PATIENT",

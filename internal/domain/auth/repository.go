@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -251,27 +252,32 @@ func (r *Repository) fetchProviderProfile(ctx context.Context, userID uuid.UUID)
 	return hp, nil
 }
 
-func (r *Repository) UpdateProfileTx(ctx context.Context, userID uuid.UUID, providerID *uuid.UUID, dob *time.Time, gender *string, addr *string, req *UpdateProfileRequest) error {
+func (r *Repository) UpdateProfileTx(ctx context.Context, userID uuid.UUID, providerID *uuid.UUID, dob *time.Time, gender *string, addr *string, req *UpdateProfileRequest) (bool, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin profile update tx error: %w", err)
+		return false, fmt.Errorf("begin profile update tx error: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback(ctx)
 	}()
 
 	if err := updateUserContactTx(ctx, tx, userID, req); err != nil {
-		return err
+		return false, err
 	}
 	if err := upsertProfileTx(ctx, tx, userID, dob, gender, addr, req); err != nil {
-		return err
+		return false, err
 	}
+	var credentialChanged bool
 	if providerID != nil {
-		if err := updateProviderFieldsTx(ctx, tx, *providerID, req); err != nil {
-			return err
+		credentialChanged, err = updateProviderFieldsTx(ctx, tx, *providerID, req)
+		if err != nil {
+			return false, err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return credentialChanged, nil
 }
 
 func updateUserContactTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, req *UpdateProfileRequest) error {
@@ -322,23 +328,54 @@ func upsertProfileTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, dob *time
 	return nil
 }
 
-func updateProviderFieldsTx(ctx context.Context, tx pgx.Tx, providerID uuid.UUID, req *UpdateProfileRequest) error {
+func updateProviderFieldsTx(ctx context.Context, tx pgx.Tx, providerID uuid.UUID, req *UpdateProfileRequest) (bool, error) {
 	if req.Specialization == nil && req.HourlyRate == nil && req.Bio == nil && req.STRDocumentURL == nil && req.SIPDocumentURL == nil {
-		return nil
+		return false, nil
 	}
+	var currentSpec string
+	var currentSTR, currentSIP *string
+	var currentlyVerified bool
+	if err := tx.QueryRow(
+		ctx,
+		"SELECT specialization, str_document_url, sip_document_url, is_verified FROM healthcare_providers WHERE id = $1 FOR UPDATE",
+		providerID,
+	).Scan(&currentSpec, &currentSTR, &currentSIP, &currentlyVerified); err != nil {
+		return false, fmt.Errorf("lock provider profile error: %w", err)
+	}
+
+	specChanged := req.Specialization != nil && strings.TrimSpace(*req.Specialization) != strings.TrimSpace(currentSpec)
+	strChanged := ptrStringDiffers(req.STRDocumentURL, currentSTR)
+	sipChanged := ptrStringDiffers(req.SIPDocumentURL, currentSIP)
+	mustResetVerification := currentlyVerified && (specChanged || strChanged || sipChanged)
+
 	query := `
 		UPDATE healthcare_providers
 		SET specialization = COALESCE($1, specialization),
 		    hourly_rate = COALESCE($2, hourly_rate),
 		    bio = COALESCE($3, bio),
 		    str_document_url = COALESCE($4, str_document_url),
-		    sip_document_url = COALESCE($5, sip_document_url)
+		    sip_document_url = COALESCE($5, sip_document_url),
+		    is_verified = CASE WHEN $7 THEN FALSE ELSE is_verified END,
+		    verification_status = CASE WHEN $7 THEN 'PENDING' ELSE verification_status END,
+		    verified_at = CASE WHEN $7 THEN NULL ELSE verified_at END,
+		    rejection_reason = CASE WHEN $7 THEN NULL ELSE rejection_reason END,
+		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $6
 	`
 	if _, err := tx.Exec(
-		ctx, query, req.Specialization, req.HourlyRate, req.Bio, req.STRDocumentURL, req.SIPDocumentURL, providerID,
+		ctx, query, req.Specialization, req.HourlyRate, req.Bio, req.STRDocumentURL, req.SIPDocumentURL, providerID, mustResetVerification,
 	); err != nil {
-		return fmt.Errorf("update provider profile error: %w", err)
+		return false, fmt.Errorf("update provider profile error: %w", err)
 	}
-	return nil
+	return mustResetVerification, nil
+}
+
+func ptrStringDiffers(next *string, current *string) bool {
+	if next == nil {
+		return false
+	}
+	if current == nil {
+		return strings.TrimSpace(*next) != ""
+	}
+	return strings.TrimSpace(*next) != strings.TrimSpace(*current)
 }

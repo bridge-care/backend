@@ -14,14 +14,19 @@ import (
 )
 
 type Handler struct {
-	service      *Service
-	secureCookie bool
+	service              *Service
+	secureCookie         bool
+	refreshMaxAgeSeconds int
 }
 
-func NewHandler(service *Service, secureCookie bool) *Handler {
+func NewHandler(service *Service, secureCookie bool, refreshExpiryDays int) *Handler {
+	if refreshExpiryDays <= 0 {
+		refreshExpiryDays = 7
+	}
 	return &Handler{
-		service:      service,
-		secureCookie: secureCookie,
+		service:              service,
+		secureCookie:         secureCookie,
+		refreshMaxAgeSeconds: refreshExpiryDays * 86400,
 	}
 }
 
@@ -81,7 +86,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		handleLoginError(w, err)
 		return
 	}
-	h.setRefreshCookie(w, refreshToken, 7*24*3600)
+	h.setRefreshCookie(w, refreshToken, h.refreshMaxAgeSeconds)
 	response.Success(w, http.StatusOK, "Login successful", loginResp)
 }
 
@@ -94,10 +99,10 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 
 	refreshResp, newRefreshToken, err := h.service.RefreshToken(r.Context(), cookie.Value)
 	if err != nil {
-		response.Error(w, http.StatusUnauthorized, "INVALID_REFRESH_TOKEN", err.Error(), nil)
+		response.Error(w, http.StatusUnauthorized, "INVALID_REFRESH_TOKEN", "Invalid or expired refresh token", nil)
 		return
 	}
-	h.setRefreshCookie(w, newRefreshToken, 7*24*3600)
+	h.setRefreshCookie(w, newRefreshToken, h.refreshMaxAgeSeconds)
 	response.Success(w, http.StatusOK, "Token refreshed successfully", refreshResp)
 }
 
@@ -195,8 +200,6 @@ func handleLoginError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrInvalidCredentials):
 		response.Error(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid email or password", nil)
-	case errors.Is(err, ErrInactiveUser):
-		response.Error(w, http.StatusForbidden, "INACTIVE_ACCOUNT", "Account is inactive", nil)
 	default:
 		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to login", nil)
 	}

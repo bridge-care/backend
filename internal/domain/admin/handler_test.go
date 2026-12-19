@@ -12,6 +12,7 @@ import (
 
 	"github.com/bridge-care/backend/internal/domain/admin"
 	"github.com/bridge-care/backend/internal/platform/audit"
+	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/testutil"
 )
 
@@ -164,6 +165,9 @@ func assertAdminValidationBranches(t *testing.T, r http.Handler, adminTok string
 	if rec := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", admin.UpsertServiceRequest{ServiceName: "Bad", Category: "HOME_CARE", BaseRate: decimal.NewFromInt(-1)}, adminTok); rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 negative service base_rate, got %d", rec.Code)
 	}
+	if rec := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", admin.UpsertServiceRequest{ServiceName: "Zero", Category: "HOME_CARE", BaseRate: decimal.Zero}, adminTok); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 zero service base_rate, got %d", rec.Code)
+	}
 	if rec := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/services/"+uuid.NewString(), admin.UpsertServiceRequest{ServiceName: "X", Category: "HOME_CARE", BaseRate: decimal.NewFromInt(100)}, adminTok); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 unknown service update, got %d", rec.Code)
 	}
@@ -213,5 +217,43 @@ func assertAdminValidationBranches(t *testing.T, r http.Handler, adminTok string
 	}
 	if rec := doAdminHTTP(t, r, http.MethodDelete, "/api/v1/admin/fleets/bad-id", nil, adminTok); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 bad fleet delete uuid, got %d", rec.Code)
+	}
+}
+
+func TestAdminRefundRejectsPendingPaymentAndRevokesRejectedProvider(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	if err := database.SeedAll(context.Background(), env.PGPool); err != nil {
+		t.Fatalf("seed db error: %v", err)
+	}
+	ctx := context.Background()
+	revoker := &stubTokenRevoker{}
+	svc := admin.NewService(admin.NewRepository(env.PGPool), nil)
+	svc.SetTokenRevoker(revoker, time.Hour)
+
+	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
+	doctorProvID := uuid.MustParse("21000000-0000-0000-0000-000000000002")
+	pendingConsID := uuid.New()
+	pendingOrder := "ORDER-TC-PEND-" + pendingConsID.String()[:8]
+	_, _ = env.PGPool.Exec(ctx, `
+		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, max_duration_seconds, price, status)
+		VALUES ($1, $2, $3, $4, 1800, 150000, 'REQUIRES_REFUND')
+	`, pendingConsID, "TC-PEND-"+pendingConsID.String()[:8], patientID, doctorProvID)
+	_, _ = env.PGPool.Exec(ctx, `
+		INSERT INTO payments (id, order_id, consultation_id, gross_amount, currency, transaction_status, expiry_time)
+		VALUES ($1, $2, $3, 150000, 'IDR', 'PENDING', NOW() + interval '1 hour')
+	`, uuid.New(), pendingOrder, pendingConsID)
+
+	if _, err := svc.ProcessRefund(ctx, admin.Actor{Role: "ADMIN"}, &admin.ProcessRefundRequest{
+		OrderID: pendingOrder, Reason: "Attempt refund on unpaid order",
+	}); err == nil {
+		t.Fatalf("expected error refunding PENDING payment")
+	}
+
+	reason := "Dokumen tidak terbaca"
+	_, err := svc.VerifyProvider(ctx, uuid.MustParse("31000000-0000-0000-0000-000000000033"), admin.Actor{Role: "ADMIN"}, &admin.VerifyProviderRequest{
+		Status: "REJECTED", RejectionReason: &reason,
+	})
+	if err != nil || revoker.revokedUserID != "30000000-0000-0000-0000-000000000033" {
+		t.Fatalf("expected rejected provider user tokens revoked, got uid=%q err=%v", revoker.revokedUserID, err)
 	}
 }

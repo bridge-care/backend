@@ -49,6 +49,10 @@ func (h *Handler) CreateRequest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if sub.Role != "PATIENT" && sub.Role != "ADMIN" {
+		response.Error(w, http.StatusForbidden, "FORBIDDEN", "Only PATIENT or ADMIN can request ambulance dispatch", nil)
+		return
+	}
 	var req CreateAmbulanceRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		response.Error(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid request body", nil)
@@ -218,6 +222,8 @@ func handleAmbulanceError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrRequestNotFound), errors.Is(err, ErrFleetNotFound):
 		response.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error(), nil)
+	case errors.Is(err, ErrActiveRequestExists):
+		response.Error(w, http.StatusConflict, "ACTIVE_REQUEST_EXISTS", err.Error(), nil)
 	case errors.Is(err, authz.ErrAccessDenied):
 		response.Error(w, http.StatusForbidden, "FORBIDDEN", err.Error(), nil)
 	case errors.Is(err, ErrOutOfServiceArea):

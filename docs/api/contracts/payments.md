@@ -1,7 +1,7 @@
 # Kontrak API: Pembayaran & Webhook Midtrans
 
 ## 1. POST /api/v1/payments/midtrans-webhook
-Menerima callback asinkron notifikasi transaksi pembayaran dari Midtrans. Titik akhir alias `/api/v1/payments/webhooks/midtrans` juga dilayani oleh handler yang sama. Verifikasi SHA-512 bersifat wajib (`HTTP 401` apabila `signature_key` tidak cocok atau kunci server kosong) serta mengembalikan `HTTP 404` untuk `order_id` yang tidak terdaftar dan `HTTP 422` bila nominal `gross_amount` tidak cocok secara eksak. Pada tagihan pasca-layanan ambulans, notifikasi settlement memutasi `ambulance_requests` dari `ARRIVED_HOSPITAL` menjadi `COMPLETED`.
+Menerima callback asinkron notifikasi transaksi pembayaran dari Midtrans. Titik akhir alias `/api/v1/payments/webhooks/midtrans` juga dilayani oleh handler yang sama. Verifikasi SHA-512 bersifat wajib (`HTTP 401` apabila `signature_key` tidak cocok atau kunci server kosong) serta mengembalikan `HTTP 404` untuk `order_id` yang tidak terdaftar dan `HTTP 422` bila nominal `gross_amount` tidak cocok terhadap baris pembayaran maupun nilai otoritatif target layanan, atau bila mata uang berbeda. Status webhook dinormalisasi ke huruf kecil sebelum pencatatan idempotensi. Peristiwa `capture` hanya dianggap lunas apabila `status_code` bernilai `"200"` dan `fraud_status` bernilai `"accept"`; nilai `"challenge"` menahan status `PENDING` dan nilai `"deny"` membatalkan tagihan tertunda. Status terminal `SETTLEMENT`/`CAPTURE` menolak regresi atau benturan peristiwa ganda (hanya mengizinkan transisi `refund` dan `chargeback`). Pada tagihan pasca-layanan ambulans, notifikasi settlement memutasi `ambulance_requests` dari `ARRIVED_HOSPITAL` menjadi `COMPLETED`.
 
 Request Headers:
 ```text
@@ -19,6 +19,7 @@ Request Payload:
   "payment_type": "bank_transfer",
   "transaction_time": "2026-10-10 15:20:01",
   "transaction_status": "settlement",
+  "fraud_status": "accept",
   "status_code": "200",
   "signature_key": "d718a38a7c2b0c15f9b4c09d57a2c07ef024a1b8c3924e39132541c6d7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2"
 }
@@ -134,13 +135,4 @@ Request Headers:
 Authorization: Bearer <access_token>
 ```
 
----
-
-## 4. POST /api/v1/payments/snap-token
-Menerbitkan Snap Token Midtrans secara langsung untuk suatu tagihan layanan (`booking_id`, `consultation_id`, atau `ambulance_request_id`).
-
-Request Headers:
-```text
-Content-Type: application/json
-Authorization: Bearer <access_token>
-```
+Penerbitan token Snap pembayaran dilakukan secara internal oleh layanan domain (`POST /api/v1/bookings`, `POST /api/v1/consultations`, serta transisi `ARRIVED_HOSPITAL` ambulans). Rute publik `POST /api/v1/payments/snap-token` telah dihapus.

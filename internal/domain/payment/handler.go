@@ -28,7 +28,6 @@ func (h *Handler) RegisterRoutes(r chi.Router, authMiddleware func(http.Handler)
 
 	r.Group(func(r chi.Router) {
 		r.Use(authMiddleware)
-		r.Post("/api/v1/payments/snap-token", h.CreateSnapToken)
 		r.Get("/api/v1/payments", h.ListPayments)
 		r.Get("/api/v1/payments/{order_id}", h.GetPayment)
 	})
@@ -47,24 +46,6 @@ func (h *Handler) HandleMidtransWebhook(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	response.Success(w, http.StatusOK, "Webhook event processed", res)
-}
-
-func (h *Handler) CreateSnapToken(w http.ResponseWriter, r *http.Request) {
-	var req CreateSnapTokenRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		response.Error(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid request body", nil)
-		return
-	}
-	res, err := h.service.CreateSnapTransaction(r.Context(), &req)
-	if err != nil {
-		if errors.Is(err, ErrValidation) {
-			response.Error(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", err.Error(), nil)
-			return
-		}
-		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to generate Snap token", nil)
-		return
-	}
-	response.Success(w, http.StatusOK, "Snap token generated", res)
 }
 
 func (h *Handler) ListPayments(w http.ResponseWriter, r *http.Request) {

@@ -191,6 +191,8 @@ Sec-WebSocket-Version: 13
 ```
 
 Event: SEND_MESSAGE (Client ke Server):
+Nilai `message_type` dibatasi ke `TEXT`, `IMAGE`, atau `DOCUMENT`. Kolom `file_url` (opsional) wajib merujuk ke `/api/v1/uploads/{id}` milik pengirim. Siaran dibatalkan apabila penyimpanan pesan ke basis data gagal.
+
 ```json
 {
   "event": "SEND_MESSAGE",
@@ -203,6 +205,8 @@ Event: SEND_MESSAGE (Client ke Server):
 ```
 
 Event: WEBRTC_SIGNAL (Pertukaran Sinyal SDP/ICE):
+Sinyal hanya diteruskan apabila sesi konsultasi berstatus `ACTIVE`.
+
 ```json
 {
   "event": "WEBRTC_SIGNAL",
@@ -279,8 +283,8 @@ Response (200 OK):
 
 ---
 
-## 8. GET /api/v1/consultations/ice-servers
-Menyajikan daftar server STUN dan kredensial TURN sementara HMAC-SHA1 ketika `TURN_URLS` serta `TURN_SECRET` dikonfigurasi.
+## 8. GET /api/v1/consultations/{id}/ice-servers
+Menyajikan daftar server STUN dan kredensial TURN sementara HMAC-SHA1 khusus pasien pemilik, dokter penanggung jawab, atau administrator ketika sesi berstatus `PAID_WAITING_DOCTOR` atau `ACTIVE` (`HTTP 403` bagi pihak ketiga, `HTTP 409` bila sesi sudah berakhir atau belum lunas). Masa berlaku kredensial dibatasi sisa durasi sesi.
 
 Response (200 OK):
 ```json

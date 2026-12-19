@@ -95,7 +95,18 @@ Format Meta Pagination pada Respons Sukses:
 | `GROSS_AMOUNT_MISMATCH` | 422 | Nilai nominal tagihan webhook berbeda dengan nilai pesanan |
 | `RESOURCE_CONFLICT` | 409 | Benturan konkurensi (slot terkunci atau sudah terisi) |
 | `SLOT_ALREADY_LOCKED` | 409 | Slot waktu tenaga medis sedang dikunci atau sudah terkonfirmasi |
-| `RATE_LIMIT_EXCEEDED`| 429 | Batas kuota panggilan per unit waktu terlampaui |
+| `RATE_LIMIT_EXCEEDED`| 429 | Batas kuota panggilan per unit waktu terlampaui (dilengkapi header `Retry-After`) |
+| `PAYLOAD_TOO_LARGE` | 413 | Ukuran body JSON melampaui batas maksimal 1 MB |
+| `IDEMPOTENCY_CONFLICT` | 409 | Permintaan dengan `Idempotency-Key` yang sama sedang diproses |
+| `IDEMPOTENCY_PAYLOAD_MISMATCH` | 422 | `Idempotency-Key` dipakai ulang dengan payload berbeda |
+| `ACTIVE_REQUEST_EXISTS` | 409 | Pasien masih memiliki panggilan ambulans aktif |
 | `INTERNAL_SERVER_ERROR` | 500 | Kegagalan runtime yang tidak tertangani di sisi backend |
 | `SERVICE_UNAVAILABLE` | 503 | Salah satu layanan inti basis data atau Redis tidak dapat dijangkau |
 | `AUTH_STORE_UNAVAILABLE` | 503 | Penyimpanan status pencabutan token Redis tidak dapat dijangkau |
+
+### 6. Proteksi HTTP, Pembatasan Laju, & Idempotency-Key
+
+- Seluruh respons HTTP API menyertakan `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, dan `Content-Security-Policy: frame-ancestors 'none'` (serta `Strict-Transport-Security` di lingkungan non-development/non-test).
+- Body JSON dibatasi maksimal 1 MB di luar permintaan unggah multipart.
+- Endpoint autentikasi (`/api/v1/auth/login`, `/register/*`, `/refresh`) dan unggah dokumen (`/api/v1/uploads/documents`) menerapkan pembatasan laju berbasis Redis (`HTTP 429` dengan header `Retry-After`).
+- Header `Idempotency-Key` (1-128 karakter `[A-Za-z0-9._:-]`) disimpan selama 24 jam pada `POST /api/v1/bookings`, `POST /api/v1/consultations`, `POST /api/v1/ambulance/requests`, dan `POST /api/v1/admin/refunds` dengan verifikasi hash SHA-256 isi permintaan.

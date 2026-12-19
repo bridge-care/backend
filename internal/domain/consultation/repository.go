@@ -262,6 +262,17 @@ func (r *Repository) GetConsultationByID(ctx context.Context, id uuid.UUID) (*Co
 	return scanConsultationRow(r.pool.QueryRow(ctx, query, id))
 }
 
+func (r *Repository) GetConsultationStatus(ctx context.Context, id uuid.UUID) (string, error) {
+	var status string
+	if err := r.pool.QueryRow(ctx, "SELECT status::text FROM consultations WHERE id = $1", id).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrConsultationNotFound
+		}
+		return "", fmt.Errorf("get consultation status error: %w", err)
+	}
+	return status, nil
+}
+
 func scanConsultationRow(row pgx.Row) (*Consultation, error) {
 	var c Consultation
 	var prescRaw []byte

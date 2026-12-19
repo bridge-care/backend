@@ -2,7 +2,11 @@ package database
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -104,36 +108,53 @@ func hashSeedPassword(pwd string) (string, error) {
 	return hash, nil
 }
 
+func resolveSeedPassword() (string, error) {
+	if envPwd := strings.TrimSpace(os.Getenv("USER_DEFAULT_PASSWORD")); envPwd != "" {
+		if len(envPwd) < 8 || len(envPwd) > 72 {
+			return "", fmt.Errorf("USER_DEFAULT_PASSWORD must be 8-72 bytes")
+		}
+		return envPwd, nil
+	}
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate ephemeral seed password error: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
 func seedUsersAndProfile(ctx context.Context, tx pgx.Tx, ids seedIDs, now time.Time) error {
+	defaultPwd, err := resolveSeedPassword()
+	if err != nil {
+		return err
+	}
 	users := []struct {
-		id       uuid.UUID
-		email    string
-		password string
-		name     string
-		phone    string
-		role     string
+		id    uuid.UUID
+		email string
+		name  string
+		phone string
+		role  string
 	}{
-		{ids.adminID, "admin@bridgecare.id", "Admin123!", "Platform Administrator", "+6281100000001", "ADMIN"},
-		{ids.doctorUserID, "doctor.handoko@bridgecare.id", "Doctor123!", "Dr. Handoko, Sp.PD", "+6281100000002", "DOCTOR"},
-		{ids.nurseUserID, "nurse.ratna@bridgecare.id", "Nurse123!", "Ns. Ratna Sari, S.Kep", "+6281100000003", "NURSE"},
-		{ids.unverifiedNurseUserID, "nurse.pending@bridgecare.id", "Nurse123!", "Ns. Sinta Dewi, S.Kep", "+6281100000033", "NURSE"},
-		{ids.physioUserID, "physio.bambang@bridgecare.id", "Physio123!", "Ftr. Bambang Wijaya, S.Ft", "+6281100000035", "PHYSIOTHERAPIST"},
-		{ids.driver1UserID, "driver.agus@bridgecare.id", "Driver123!", "Agus Santoso", "+6281100000004", "AMBULANCE_DRIVER"},
-		{ids.driver2UserID, "driver.budi@bridgecare.id", "Driver123!", "Budi Pratama", "+6281100000005", "AMBULANCE_DRIVER"},
-		{ids.dispatcherUserID, "dispatcher.rina@bridgecare.id", "Dispatcher123!", "Rina Kartika", "+6281100000055", "DISPATCHER"},
-		{ids.patientID, "sarah.santoso@bridgecare.id", "Patient123!", "Sarah Santoso", "+6281100000006", "PATIENT"},
+		{ids.adminID, "admin@bridgecare.id", "Platform Administrator", "+6281100000001", "ADMIN"},
+		{ids.doctorUserID, "doctor.handoko@bridgecare.id", "Dr. Handoko, Sp.PD", "+6281100000002", "DOCTOR"},
+		{ids.nurseUserID, "nurse.ratna@bridgecare.id", "Ns. Ratna Sari, S.Kep", "+6281100000003", "NURSE"},
+		{ids.unverifiedNurseUserID, "nurse.pending@bridgecare.id", "Ns. Sinta Dewi, S.Kep", "+6281100000033", "NURSE"},
+		{ids.physioUserID, "physio.bambang@bridgecare.id", "Ftr. Bambang Wijaya, S.Ft", "+6281100000035", "PHYSIOTHERAPIST"},
+		{ids.driver1UserID, "driver.agus@bridgecare.id", "Agus Santoso", "+6281100000004", "AMBULANCE_DRIVER"},
+		{ids.driver2UserID, "driver.budi@bridgecare.id", "Budi Pratama", "+6281100000005", "AMBULANCE_DRIVER"},
+		{ids.dispatcherUserID, "dispatcher.rina@bridgecare.id", "Rina Kartika", "+6281100000055", "DISPATCHER"},
+		{ids.patientID, "sarah.santoso@bridgecare.id", "Sarah Santoso", "+6281100000006", "PATIENT"},
 	}
 
+	hash, err := hashSeedPassword(defaultPwd)
+	if err != nil {
+		return err
+	}
 	userSQL := `
 		INSERT INTO users (id, email, password_hash, full_name, phone_number, role, is_active, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, true, $7, $7)
 		ON CONFLICT (email) DO NOTHING
 	`
 	for _, u := range users {
-		hash, err := hashSeedPassword(u.password)
-		if err != nil {
-			return err
-		}
 		if _, err := tx.Exec(ctx, userSQL, u.id, u.email, hash, u.name, u.phone, u.role, now); err != nil {
 			return fmt.Errorf("seed user %s error: %w", u.email, err)
 		}

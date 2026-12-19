@@ -753,6 +753,8 @@ components:
           type: string
         transaction_status:
           type: string
+        fraud_status:
+          type: string
         status_code:
           type: string
         signature_key:
@@ -1414,6 +1416,50 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '429':
+          description: Batas laju unggah berkas terlampaui
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /api/v1/uploads/{id}:
+    get:
+      tags: [System]
+      operationId: getProtectedUpload
+      summary: Mengunduh berkas terproteksi milik pengguna, peserta konsultasi, atau admin
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Konten biner berkas dengan header isolasi
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
   /api/v1/auth/register/patient:
     post:
       tags: [Auth]
@@ -1885,35 +1931,6 @@ paths:
                 $ref: '#/components/schemas/SuccessEnvelope'
         '401':
           $ref: '#/components/responses/UnauthorizedError'
-  /api/v1/payments/snap-token:
-    post:
-      tags: [Payment]
-      operationId: createSnapToken
-      summary: Menerbitkan Snap Token Midtrans untuk transaksi layanan
-      security:
-        - bearerAuth: []
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateSnapTokenRequest'
-      responses:
-        '200':
-          description: Token pembayaran diterbitkan
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: '#/components/schemas/SuccessEnvelope'
-                  - type: object
-                    properties:
-                      data:
-                        $ref: '#/components/schemas/PaymentDetails'
-        '422':
-          $ref: '#/components/responses/ValidationError'
   /api/v1/payments:
     get:
       tags: [Payment]
@@ -2097,13 +2114,20 @@ paths:
           $ref: '#/components/responses/ConflictError'
         '422':
           $ref: '#/components/responses/ValidationError'
-  /api/v1/consultations/ice-servers:
+  /api/v1/consultations/{id}/ice-servers:
     get:
       tags: [Consultation]
       operationId: getICEServers
-      summary: Mengambil daftar server STUN dan kredensial sementara TURN HMAC-SHA1
+      summary: Mengambil daftar server STUN dan kredensial sementara TURN HMAC-SHA1 khusus peserta sesi
       security:
         - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
       responses:
         '200':
           description: Daftar server ICE WebRTC
@@ -2120,6 +2144,10 @@ paths:
                           $ref: '#/components/schemas/ICEServerConfig'
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
   /api/v1/consultations/{id}:
     get:
       tags: [Consultation]

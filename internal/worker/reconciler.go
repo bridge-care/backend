@@ -8,14 +8,20 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/shopspring/decimal"
+	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/bridge-care/backend/internal/domain/consultation"
 )
 
-const ledgerAdvisoryLockID int64 = 99112233
+var deleteOwnedSlotLockScript = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
 
 type expiredBookingSlot struct {
+	bookingID  uuid.UUID
 	providerID uuid.UUID
 	start      time.Time
 	end        time.Time
@@ -146,7 +152,7 @@ func expireDuePaymentsTx(ctx context.Context, tx pgx.Tx) ([]expiredBookingSlot, 
 }
 
 func expireBookingTx(ctx context.Context, tx pgx.Tx, bookingID uuid.UUID) (expiredBookingSlot, bool, error) {
-	var slot expiredBookingSlot
+	slot := expiredBookingSlot{bookingID: bookingID}
 	err := tx.QueryRow(ctx, `
 		UPDATE home_care_bookings
 		SET status = 'EXPIRED', updated_at = CURRENT_TIMESTAMP
@@ -191,9 +197,10 @@ func (r *Runner) releaseExpiredSlotLocks(ctx context.Context, slots []expiredBoo
 		return
 	}
 	for _, s := range slots {
+		ownerVal := s.bookingID.String()
 		for cursor := s.start.UTC(); cursor.Before(s.end.UTC()); cursor = cursor.Add(time.Hour) {
 			key := fmt.Sprintf("lock:slot:%s:%d", s.providerID.String(), cursor.Unix())
-			_ = r.redis.Del(ctx, key).Err()
+			_ = deleteOwnedSlotLockScript.Run(ctx, r.redis, []string{key}, ownerVal).Err()
 		}
 	}
 }
@@ -207,9 +214,16 @@ func (r *Runner) ReconcileWaitingRoomSLA(ctx context.Context) {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-		SELECT c.id, c.consultation_code, c.price, p.id, p.order_id
+		SELECT c.id
 		FROM consultations c
-		LEFT JOIN payments p ON p.consultation_id = c.id
+		LEFT JOIN LATERAL (
+			SELECT settlement_time
+			FROM payments
+			WHERE consultation_id = c.id
+			  AND transaction_status IN ('SETTLEMENT', 'CAPTURE')
+			ORDER BY settlement_time DESC NULLS LAST, created_at DESC
+			LIMIT 1
+		) p ON TRUE
 		WHERE c.status = 'PAID_WAITING_DOCTOR'
 		  AND GREATEST(c.scheduled_start, COALESCE(p.settlement_time, c.updated_at)) <= NOW() - INTERVAL '10 minutes'
 		FOR UPDATE OF c SKIP LOCKED
@@ -219,51 +233,31 @@ func (r *Runner) ReconcileWaitingRoomSLA(ctx context.Context) {
 		return
 	}
 
-	type slaItem struct {
-		id        uuid.UUID
-		code      string
-		price     decimal.Decimal
-		paymentID *uuid.UUID
-		orderID   *string
-	}
-	items := make([]slaItem, 0)
+	ids := make([]uuid.UUID, 0)
 	for rows.Next() {
-		var it slaItem
-		if scanErr := rows.Scan(&it.id, &it.code, &it.price, &it.paymentID, &it.orderID); scanErr != nil {
+		var id uuid.UUID
+		if scanErr := rows.Scan(&id); scanErr != nil {
 			rows.Close()
 			slog.Error("worker_scan_waiting_room_sla_failed", slog.String("error", scanErr.Error()))
 			return
 		}
-		items = append(items, it)
+		ids = append(ids, id)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return
 	}
-	if len(items) == 0 {
+	if len(ids) == 0 {
 		return
 	}
 
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", ledgerAdvisoryLockID); err != nil {
-		slog.Error("worker_acquire_ledger_lock_failed", slog.String("error", err.Error()))
-		return
-	}
-
-	for _, it := range items {
+	for _, id := range ids {
 		if _, err := tx.Exec(ctx, `
 			UPDATE consultations
 			SET status = 'REQUIRES_REFUND', updated_at = CURRENT_TIMESTAMP
 			WHERE id = $1
-		`, it.id); err != nil {
-			slog.Error("worker_mark_requires_refund_failed", slog.String("consultation_id", it.id.String()), slog.String("error", err.Error()))
-			return
-		}
-		ord := "ORDER-" + it.code
-		if it.orderID != nil && *it.orderID != "" {
-			ord = *it.orderID
-		}
-		if err := appendCompensationLedgerTx(ctx, tx, it.paymentID, ord, it.price); err != nil {
-			slog.Error("worker_append_sla_ledger_failed", slog.String("order_id", ord), slog.String("error", err.Error()))
+		`, id); err != nil {
+			slog.Error("worker_mark_requires_refund_failed", slog.String("consultation_id", id.String()), slog.String("error", err.Error()))
 			return
 		}
 	}
@@ -272,21 +266,5 @@ func (r *Runner) ReconcileWaitingRoomSLA(ctx context.Context) {
 		slog.Error("worker_commit_waiting_room_sla_failed", slog.String("error", err.Error()))
 		return
 	}
-	slog.Info("worker_reconciled_waiting_room_sla", slog.Int("refund_required_count", len(items)))
-}
-
-func appendCompensationLedgerTx(ctx context.Context, tx pgx.Tx, paymentID *uuid.UUID, orderID string, amount decimal.Decimal) error {
-	var prevBalance decimal.Decimal
-	if err := tx.QueryRow(
-		ctx,
-		"SELECT COALESCE((SELECT balance_after FROM financial_ledger_entries ORDER BY created_at DESC, id DESC LIMIT 1), 0)",
-	).Scan(&prevBalance); err != nil {
-		return err
-	}
-	nextBalance := prevBalance.Add(amount)
-	_, err := tx.Exec(ctx, `
-		INSERT INTO financial_ledger_entries (id, payment_id, order_id, entry_type, amount, balance_after, reason_code, description, created_at)
-		VALUES ($1, $2, $3, 'CREDIT', $4, $5, 'WAITING_ROOM_SLA_TIMEOUT', $6, CURRENT_TIMESTAMP)
-	`, uuid.New(), paymentID, orderID, amount, nextBalance, "Kompensasi ruang tunggu telekonsultasi melewati batas 10 menit")
-	return err
+	slog.Info("worker_reconciled_waiting_room_sla", slog.Int("refund_required_count", len(ids)))
 }

@@ -25,8 +25,21 @@ end
 return 1
 `)
 
+var deleteOwnedSlotLocksScript = redis.NewScript(`
+local deleted = 0
+for i = 1, #KEYS do
+	if redis.call("GET", KEYS[i]) == ARGV[1] then
+		deleted = deleted + redis.call("DEL", KEYS[i])
+	end
+end
+return deleted
+`)
+
 func ValidateSlotWindow(start time.Time, end time.Time) (int64, error) {
 	if start.IsZero() || end.IsZero() || !end.After(start) {
+		return 0, ErrInvalidTimeRange
+	}
+	if start.UTC().Before(time.Now().UTC()) {
 		return 0, ErrInvalidTimeRange
 	}
 
@@ -79,13 +92,13 @@ func AcquireSlotLocks(ctx context.Context, rdb *redis.Client, providerID uuid.UU
 	return nil
 }
 
-func ReleaseSlotLocks(ctx context.Context, rdb *redis.Client, providerID uuid.UUID, start time.Time, end time.Time) {
+func ReleaseSlotLocks(ctx context.Context, rdb *redis.Client, providerID uuid.UUID, bookingID uuid.UUID, start time.Time, end time.Time) {
 	if rdb == nil {
 		return
 	}
 	keys := SlotLockKeys(providerID, start, end)
 	if len(keys) > 0 {
-		_ = rdb.Del(ctx, keys...).Err()
+		_ = deleteOwnedSlotLocksScript.Run(ctx, rdb, keys, bookingID.String()).Err()
 	}
 }
 

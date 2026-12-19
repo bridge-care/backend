@@ -11,6 +11,7 @@ type Config struct {
 	HTTPHost                string
 	HTTPPort                string
 	SwaggerEnabled          bool
+	CookieSecure            bool
 	DatabaseURL             string
 	RedisURL                string
 	JWTSecret               string
@@ -46,9 +47,11 @@ func Load() *Config {
 
 func loadCoreAndNetwork(cfg *Config) {
 	cfg.AppEnv = envOrDefault("APP_ENV", "development")
+	envLower := strings.ToLower(strings.TrimSpace(cfg.AppEnv))
 	cfg.HTTPHost = envOrDefault("HTTP_HOST", "127.0.0.1")
 	cfg.HTTPPort = envOrDefault("HTTP_PORT", "28480")
-	cfg.SwaggerEnabled = envBoolOrDefault("SWAGGER_ENABLED", cfg.AppEnv != "production")
+	cfg.SwaggerEnabled = envBoolOrDefault("SWAGGER_ENABLED", envLower == "development")
+	cfg.CookieSecure = envBoolOrDefault("COOKIE_SECURE", envLower != "development" && envLower != "test")
 	cfg.DatabaseURL = envOrDefault("DATABASE_URL", "postgres://bridgecare_user:bridgecare_password@127.0.0.1:28482/bridgecare_db?sslmode=disable")
 	cfg.RedisURL = envOrDefault("REDIS_URL", "redis://127.0.0.1:28483/0")
 	cfg.UploadsDir = envOrDefault("UPLOADS_DIR", "./uploads")
@@ -68,8 +71,8 @@ func loadCoreAndNetwork(cfg *Config) {
 }
 
 func loadAuthConfig(cfg *Config) {
-	cfg.JWTSecret = envOrDefault("JWT_SECRET", "bridgecare-super-secret-jwt-key-2026")
-	cfg.JWTRefreshSecret = envOrDefault("JWT_REFRESH_SECRET", "bridgecare-super-secret-refresh-key-2026")
+	cfg.JWTSecret = envOrDefault("JWT_SECRET", defaultDevJWTSecret)
+	cfg.JWTRefreshSecret = envOrDefault("JWT_REFRESH_SECRET", defaultDevJWTRefreshSecret)
 	cfg.JWTExpiryMinutes = envIntOrDefault("JWT_EXPIRY_MINUTES", 15)
 	cfg.RefreshTokenExpiryDays = envIntOrDefault("REFRESH_TOKEN_EXPIRY_DAYS", 7)
 }

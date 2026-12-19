@@ -13,6 +13,67 @@ import (
 	platformredis "github.com/bridge-care/backend/internal/platform/redis"
 )
 
+func setupSharedEnv() (*TestEnv, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	dbURL, err := startSharedPostgresContainer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	redisURL, err := startSharedRedisContainer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return connectAndMigrate(ctx, dbURL, redisURL)
+}
+
+func connectAndMigrate(ctx context.Context, dbURL, redisURL string) (*TestEnv, error) {
+	pgPool, err := database.NewPostgresPool(ctx, dbURL)
+	if err != nil {
+		return nil, err
+	}
+	redisClient, err := platformredis.NewRedisClient(ctx, redisURL)
+	if err != nil {
+		pgPool.Close()
+		return nil, err
+	}
+	if err := database.RunMigrations(ctx, pgPool, MigrationsDir()); err != nil {
+		_ = redisClient.Close()
+		pgPool.Close()
+		return nil, err
+	}
+	return &TestEnv{
+		PGPool:      pgPool,
+		RedisClient: redisClient,
+		DatabaseURL: dbURL,
+		RedisURL:    redisURL,
+	}, nil
+}
+
+func startSharedPostgresContainer(ctx context.Context) (string, error) {
+	ctr, err := tcpostgres.Run(
+		ctx,
+		"postgis/postgis:16-3.5-alpine",
+		tcpostgres.WithDatabase("bridgecare_test"),
+		tcpostgres.WithUsername("postgres"),
+		tcpostgres.WithPassword("postgres"),
+		tcpostgres.BasicWaitStrategies(),
+	)
+	if err != nil {
+		return "", err
+	}
+	return ctr.ConnectionString(ctx, "sslmode=disable")
+}
+
+func startSharedRedisContainer(ctx context.Context) (string, error) {
+	ctr, err := tcredis.Run(ctx, "redis:8.10-alpine")
+	if err != nil {
+		return "", err
+	}
+	return ctr.ConnectionString(ctx)
+}
+
 func setupContainerEnv(t *testing.T) *TestEnv {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

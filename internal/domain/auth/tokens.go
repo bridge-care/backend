@@ -3,18 +3,24 @@ package auth
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/bridge-care/backend/internal/platform/middleware"
 )
 
-const revokedJTIPrefix = "revoked:jti:"
+const (
+	revokedJTIPrefix  = "revoked:jti:"
+	revokedUserPrefix = "revoked:user:"
+)
 
 func (s *Service) IsTokenRevoked(ctx context.Context, jti string) (bool, error) {
-	if jti == "" {
+	if strings.TrimSpace(jti) == "" {
 		return false, nil
 	}
 	if s.redis == nil {
@@ -27,8 +33,62 @@ func (s *Service) IsTokenRevoked(ctx context.Context, jti string) (bool, error) 
 	return exists > 0, nil
 }
 
+func (s *Service) IsUserTokenRevoked(ctx context.Context, userID string, issuedAt time.Time) (bool, error) {
+	if strings.TrimSpace(userID) == "" || s.redis == nil {
+		return false, nil
+	}
+	raw, err := s.redis.Get(ctx, revokedUserPrefix+userID).Result()
+	if err != nil {
+		if err == goredis.Nil {
+			return false, nil
+		}
+		return false, fmt.Errorf("check user revocation error: %w", err)
+	}
+	revokedAtNano, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if parseErr != nil {
+		return true, nil
+	}
+	return issuedAt.IsZero() || issuedAt.UTC().UnixNano() <= revokedAtNano, nil
+}
+
+func (s *Service) RevokeUserTokensBefore(ctx context.Context, userID string, ttl time.Duration) error {
+	if strings.TrimSpace(userID) == "" || s.redis == nil {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	}
+	nowNano := strconv.FormatInt(time.Now().UTC().UnixNano(), 10)
+	if err := s.redis.Set(ctx, revokedUserPrefix+userID, nowNano, ttl).Err(); err != nil {
+		return fmt.Errorf("store user token revocation error: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) ConsumeRefreshJTI(ctx context.Context, jti string, expiresAt *jwt.NumericDate) (bool, error) {
+	if strings.TrimSpace(jti) == "" {
+		return false, ErrInvalidToken
+	}
+	if s.redis == nil {
+		return true, nil
+	}
+	ttl := 24 * time.Hour
+	if expiresAt != nil {
+		remaining := time.Until(expiresAt.Time)
+		if remaining <= 0 {
+			return false, ErrInvalidToken
+		}
+		ttl = remaining
+	}
+	consumed, err := s.redis.SetNX(ctx, revokedJTIPrefix+jti, "1", ttl).Result()
+	if err != nil {
+		return false, fmt.Errorf("consume refresh jti error: %w", err)
+	}
+	return consumed, nil
+}
+
 func (s *Service) revokeTokenJTI(ctx context.Context, jti string, expiresAt *jwt.NumericDate) error {
-	if jti == "" || s.redis == nil {
+	if strings.TrimSpace(jti) == "" || s.redis == nil {
 		return nil
 	}
 	ttl := 24 * time.Hour
@@ -67,6 +127,7 @@ func signUserJWT(user *User, tokenType string, secret string, expiresAt time.Tim
 		providerIDStr = &val
 	}
 
+	now := time.Now().UTC()
 	claims := &middleware.UserClaims{
 		UserID:     user.ID.String(),
 		ProviderID: providerIDStr,
@@ -77,7 +138,7 @@ func signUserJWT(user *User, tokenType string, secret string, expiresAt time.Tim
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(expiresAt),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			IssuedAt:  jwt.NewNumericDate(now),
 			Subject:   user.ID.String(),
 		},
 	}
@@ -97,11 +158,14 @@ func parseJWTWithSecret(tokenStr string, secret string, expectedType string) (*m
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return []byte(secret), nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 	if err != nil || !token.Valid {
 		return nil, ErrInvalidToken
 	}
 	if expectedType != "" && claims.TokenType != expectedType {
+		return nil, ErrInvalidToken
+	}
+	if strings.TrimSpace(claims.ID) == "" {
 		return nil, ErrInvalidToken
 	}
 	return claims, nil

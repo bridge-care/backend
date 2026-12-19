@@ -17,14 +17,17 @@ import (
 )
 
 var (
-	ErrSlotAlreadyLocked   = errors.New("the selected provider time slot is currently being held or has been booked")
-	ErrInvalidTimeRange    = errors.New("slot must be 1 or 2 exact hours between 08:00 and 18:00 Asia/Jakarta")
-	ErrInvalidDate         = errors.New("date must be formatted as YYYY-MM-DD")
-	ErrProviderUnverified  = errors.New("healthcare provider is not verified")
-	ErrValidation          = errors.New("invalid booking request parameters")
-	ErrInvalidTransition   = errors.New("invalid booking status transition")
-	ErrSummaryInvalidState = errors.New("action summary requires booking status IN_SERVICE or COMPLETED")
+	ErrSlotAlreadyLocked      = errors.New("the selected provider time slot is currently being held or has been booked")
+	ErrInvalidTimeRange       = errors.New("slot must be 1 or 2 exact hours between 08:00 and 18:00 Asia/Jakarta")
+	ErrInvalidDate            = errors.New("date must be formatted as YYYY-MM-DD")
+	ErrProviderUnverified     = errors.New("healthcare provider is not verified")
+	ErrValidation             = errors.New("invalid booking request parameters")
+	ErrInvalidTransition      = errors.New("invalid booking status transition")
+	ErrSummaryInvalidState    = errors.New("action summary requires booking status IN_SERVICE or COMPLETED")
+	ErrTooManyPendingBookings = errors.New("maximum pending payment bookings reached")
 )
+
+const maxPendingBookingsPerPatient = 3
 
 type PaymentInitiator interface {
 	CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error)
@@ -103,6 +106,13 @@ func (s *Service) CreateBooking(ctx context.Context, patientID uuid.UUID, req *C
 	if strings.TrimSpace(req.ServiceAddress) == "" {
 		return nil, fmt.Errorf("%w: service_address is required", ErrValidation)
 	}
+	pendingCount, err := s.repo.CountPendingBookingsByPatient(ctx, patientID)
+	if err != nil {
+		return nil, err
+	}
+	if pendingCount >= maxPendingBookingsPerPatient {
+		return nil, ErrTooManyPendingBookings
+	}
 	provider, err := s.repo.GetProviderByID(ctx, req.HealthcareProviderID)
 	if err != nil {
 		return nil, err
@@ -126,7 +136,7 @@ func (s *Service) persistAndInitiatePayment(ctx context.Context, patientID uuid.
 
 	b := buildNewBooking(bookingID, patientID, req, hourlyRate, durationHours)
 	if err := s.repo.CreateBookingTx(ctx, b); err != nil {
-		ReleaseSlotLocks(ctx, s.redis, req.HealthcareProviderID, req.StartTime, req.EndTime)
+		ReleaseSlotLocks(ctx, s.redis, req.HealthcareProviderID, bookingID, req.StartTime, req.EndTime)
 		return nil, err
 	}
 
@@ -134,7 +144,7 @@ func (s *Service) persistAndInitiatePayment(ctx context.Context, patientID uuid.
 	snapToken, redirectURL, err := s.initiateSnap(ctx, patientID, b.ID, orderID, b.TotalPrice)
 	if err != nil {
 		_ = s.repo.UpdateBookingStatusConditional(ctx, b.ID, "PENDING_PAYMENT", "CANCELLED")
-		ReleaseSlotLocks(ctx, s.redis, req.HealthcareProviderID, req.StartTime, req.EndTime)
+		ReleaseSlotLocks(ctx, s.redis, req.HealthcareProviderID, bookingID, req.StartTime, req.EndTime)
 		return nil, err
 	}
 	s.recordAudit(&patientID, patientID.String(), "PATIENT", "BOOKING_CREATED", audit.FormatBookingCreated(patientID.String(), b.BookingCode, req.HealthcareProviderID.String()), "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"order_id": orderID, "total_price": b.TotalPrice})
@@ -228,17 +238,21 @@ func (s *Service) MutateBookingStatus(ctx context.Context, sub authz.Subject, bo
 	if !isAllowedStatusTransition(b.Status, nextStatus) {
 		return nil, ErrInvalidTransition
 	}
-	if err := s.repo.UpdateBookingStatusConditional(ctx, b.ID, b.Status, nextStatus); err != nil {
+	effectiveNextStatus := nextStatus
+	if b.Status == "CONFIRMED" && nextStatus == "CANCELLED" {
+		effectiveNextStatus = "REQUIRES_REFUND"
+	}
+	if err := s.repo.UpdateBookingStatusConditional(ctx, b.ID, b.Status, effectiveNextStatus); err != nil {
 		return nil, err
 	}
-	if nextStatus == "CANCELLED" {
-		ReleaseSlotLocks(ctx, s.redis, b.HealthcareProviderID, b.StartTime, b.EndTime)
+	if effectiveNextStatus == "CANCELLED" || effectiveNextStatus == "REQUIRES_REFUND" {
+		ReleaseSlotLocks(ctx, s.redis, b.HealthcareProviderID, b.ID, b.StartTime, b.EndTime)
 	}
-	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "BOOKING_STATUS_MUTATED", fmt.Sprintf("Status reservasi %s berubah dari %s menjadi %s", b.BookingCode, b.Status, nextStatus), "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"from": b.Status, "to": nextStatus})
+	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "BOOKING_STATUS_MUTATED", fmt.Sprintf("Status reservasi %s berubah dari %s menjadi %s", b.BookingCode, b.Status, effectiveNextStatus), "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"from": b.Status, "to": effectiveNextStatus})
 	return &BookingStatusMutationResponse{
 		BookingID:      b.ID,
 		PreviousStatus: b.Status,
-		CurrentStatus:  nextStatus,
+		CurrentStatus:  effectiveNextStatus,
 	}, nil
 }
 

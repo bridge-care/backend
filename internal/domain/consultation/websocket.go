@@ -114,9 +114,10 @@ func (h *Hub) handleRegister(client *Client) {
 	hasPatient := false
 	hasDoctor := false
 	for c := range h.rooms[client.ConsultationID] {
-		if c.Role == "DOCTOR" {
+		switch c.Role {
+		case "DOCTOR":
 			hasDoctor = true
-		} else {
+		case "PATIENT":
 			hasPatient = true
 		}
 	}
@@ -232,6 +233,9 @@ func (h *Hub) HandleIncomingMessage(ctx context.Context, client *Client, raw []b
 
 	switch wsMsg.Event {
 	case "SEND_MESSAGE":
+		if !client.allowEvent("SEND_MESSAGE", 15, 10*time.Second) {
+			return
+		}
 		dataMap, ok := wsMsg.Data.(map[string]any)
 		if !ok {
 			return
@@ -239,10 +243,19 @@ func (h *Hub) HandleIncomingMessage(ctx context.Context, client *Client, raw []b
 		content, _ := dataMap["content"].(string)
 		msgType, _ := dataMap["message_type"].(string)
 		fileURL, _ := dataMap["file_url"].(string)
+		msgType = strings.ToUpper(strings.TrimSpace(msgType))
 		if msgType == "" {
 			msgType = "TEXT"
 		}
-		if strings.TrimSpace(content) == "" && strings.TrimSpace(fileURL) == "" {
+		if msgType != "TEXT" && msgType != "IMAGE" && msgType != "DOCUMENT" {
+			return
+		}
+		fileURL = strings.TrimSpace(fileURL)
+		if strings.TrimSpace(content) == "" && fileURL == "" {
+			return
+		}
+		if fileURL != "" && !h.service.ValidateUploadedAttachment(ctx, client.UserID, fileURL) {
+			logger.Warn("rejected unauthorized consultation file attachment", "user_id", client.UserID.String())
 			return
 		}
 		var payloadData map[string]any
@@ -258,11 +271,21 @@ func (h *Hub) HandleIncomingMessage(ctx context.Context, client *Client, raw []b
 			Payload:        payloadData,
 			SentAt:         time.Now().UTC(),
 		}
-		_ = h.service.SaveMessage(ctx, msg)
+		if err := h.service.SaveMessage(ctx, msg); err != nil {
+			logger.Warn("consultation message persist failed", "consultation_id", client.ConsultationID.String(), "error", err.Error())
+			return
+		}
 		if h.broker != nil {
 			_ = h.broker.Publish(ctx, channelName, client.UserID, "SEND_MESSAGE", msg)
 		}
 	case "WEBRTC_SIGNAL":
+		if !client.allowEvent("WEBRTC_SIGNAL", 60, 10*time.Second) {
+			return
+		}
+		status, err := h.service.GetConsultationStatus(ctx, client.ConsultationID)
+		if err != nil || status != "ACTIVE" {
+			return
+		}
 		if h.broker != nil {
 			_ = h.broker.Publish(ctx, channelName, client.UserID, "WEBRTC_SIGNAL", wsMsg.Data)
 		}

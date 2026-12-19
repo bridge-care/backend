@@ -2,10 +2,11 @@ package auth
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/mail"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,11 +19,30 @@ import (
 	"github.com/bridge-care/backend/internal/platform/middleware"
 )
 
+var (
+	uploadURLRegex = regexp.MustCompile(`^/api/v1/uploads/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
+	dummyHashOnce  sync.Once
+	dummyHashBytes []byte
+)
+
+type FileOwnershipChecker interface {
+	IsOwnedByUser(ctx context.Context, fileID uuid.UUID, userID uuid.UUID) (bool, error)
+}
+
 type Service struct {
-	repo   *Repository
-	config *config.Config
-	redis  *goredis.Client
-	audit  audit.Logger
+	repo        *Repository
+	config      *config.Config
+	redis       *goredis.Client
+	audit       audit.Logger
+	fileChecker FileOwnershipChecker
+}
+
+func getDummyBcryptHash() []byte {
+	dummyHashOnce.Do(func() {
+		h, _ := bcrypt.GenerateFromPassword([]byte("bridgecare-dummy-timing-guard"), bcrypt.DefaultCost)
+		dummyHashBytes = h
+	})
+	return dummyHashBytes
 }
 
 func NewService(repo *Repository, cfg *config.Config, redisClient *goredis.Client) *Service {
@@ -35,6 +55,10 @@ func NewService(repo *Repository, cfg *config.Config, redisClient *goredis.Clien
 
 func (s *Service) SetAuditLogger(a audit.Logger) {
 	s.audit = a
+}
+
+func (s *Service) SetFileOwnershipChecker(c FileOwnershipChecker) {
+	s.fileChecker = c
 }
 
 func (s *Service) recordAudit(userID *uuid.UUID, actorName, role, action, desc, entityType, entityID string, changes map[string]any) {
@@ -97,6 +121,9 @@ func (s *Service) RegisterProvider(ctx context.Context, req *RegisterProviderReq
 	if req.HourlyRate.LessThanOrEqual(decimal.Zero) {
 		return nil, fmt.Errorf("%w: hourly_rate must be positive", ErrValidation)
 	}
+	if hasNonEmptyString(req.STRDocumentURL) || hasNonEmptyString(req.SIPDocumentURL) {
+		return nil, fmt.Errorf("%w: credential document URLs must be uploaded after authentication", ErrValidation)
+	}
 	prov, prof, err := buildProviderPayloads(req)
 	if err != nil {
 		return nil, err
@@ -120,12 +147,11 @@ func (s *Service) RegisterProvider(ctx context.Context, req *RegisterProviderReq
 func (s *Service) Login(ctx context.Context, req *LoginRequest) (*LoginResponse, string, error) {
 	user, err := s.repo.GetUserByEmail(ctx, strings.ToLower(strings.TrimSpace(req.Email)))
 	if err != nil {
+		_ = bcrypt.CompareHashAndPassword(getDummyBcryptHash(), []byte(req.Password))
 		return nil, "", ErrInvalidCredentials
 	}
-	if !user.IsActive {
-		return nil, "", ErrInactiveUser
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
+	pwdErr := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password))
+	if pwdErr != nil || !user.IsActive {
 		return nil, "", ErrInvalidCredentials
 	}
 
@@ -159,8 +185,15 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*Refre
 	if err != nil {
 		return nil, "", err
 	}
-	revoked, err := s.IsTokenRevoked(ctx, claims.ID)
-	if err != nil || revoked {
+	consumed, err := s.ConsumeRefreshJTI(ctx, claims.ID, claims.ExpiresAt)
+	if err != nil || !consumed {
+		return nil, "", ErrInvalidToken
+	}
+	var issuedAt time.Time
+	if claims.IssuedAt != nil {
+		issuedAt = claims.IssuedAt.Time
+	}
+	if userRevoked, revErr := s.IsUserTokenRevoked(ctx, claims.UserID, issuedAt); revErr != nil || userRevoked {
 		return nil, "", ErrInvalidToken
 	}
 
@@ -170,10 +203,7 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*Refre
 	}
 	user, err := s.repo.GetUserByID(ctx, userUUID)
 	if err != nil || !user.IsActive {
-		return nil, "", errors.New("user not found or inactive")
-	}
-	if err := s.revokeTokenJTI(ctx, claims.ID, claims.ExpiresAt); err != nil {
-		return nil, "", err
+		return nil, "", ErrInvalidToken
 	}
 
 	accessToken, expiresIn, err := s.generateAccessToken(user)
@@ -225,6 +255,23 @@ func (s *Service) UpdateProfile(ctx context.Context, claims *middleware.UserClai
 	if req.HourlyRate != nil && req.HourlyRate.LessThanOrEqual(decimal.Zero) {
 		return nil, fmt.Errorf("%w: hourly_rate must be positive", ErrValidation)
 	}
+	var errVal error
+	req.STRDocumentURL, errVal = s.validateOwnedDocumentURL(ctx, userID, req.STRDocumentURL)
+	if errVal != nil {
+		return nil, errVal
+	}
+	req.SIPDocumentURL, errVal = s.validateOwnedDocumentURL(ctx, userID, req.SIPDocumentURL)
+	if errVal != nil {
+		return nil, errVal
+	}
+	if req.Specialization != nil {
+		trimmed := strings.TrimSpace(*req.Specialization)
+		if trimmed == "" {
+			req.Specialization = nil
+		} else {
+			req.Specialization = &trimmed
+		}
+	}
 
 	var providerID *uuid.UUID
 	if claims.ProviderID != nil {
@@ -235,11 +282,51 @@ func (s *Service) UpdateProfile(ctx context.Context, claims *middleware.UserClai
 		providerID = &parsed
 	}
 	addr := pickNonEmpty(req.AddressLine, req.Address)
-	if err := s.repo.UpdateProfileTx(ctx, userID, providerID, dob, gender, addr, req); err != nil {
+	credentialChanged, err := s.repo.UpdateProfileTx(ctx, userID, providerID, dob, gender, addr, req)
+	if err != nil {
 		return nil, err
 	}
-	s.recordAudit(&userID, claims.Email, claims.Role, "PROFILE_UPDATED", "Pengguna memperbarui profil akun", "USER", userID.String(), map[string]any{"provider_id": providerID})
+	if credentialChanged {
+		ttl := time.Duration(s.config.RefreshTokenExpiryDays) * 24 * time.Hour
+		if ttl <= 0 {
+			ttl = 7 * 24 * time.Hour
+		}
+		if err := s.RevokeUserTokensBefore(ctx, userID.String(), ttl); err != nil {
+			return nil, err
+		}
+	}
+	s.recordAudit(&userID, claims.Email, claims.Role, "PROFILE_UPDATED", "Pengguna memperbarui profil akun", "USER", userID.String(), map[string]any{"provider_id": providerID, "verification_reset": credentialChanged})
 	return s.repo.GetMe(ctx, userID)
+}
+
+func (s *Service) validateOwnedDocumentURL(ctx context.Context, userID uuid.UUID, raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	matches := uploadURLRegex.FindStringSubmatch(trimmed)
+	if len(matches) != 2 {
+		return nil, fmt.Errorf("%w: invalid document URL format", ErrValidation)
+	}
+	fileID, err := uuid.Parse(matches[1])
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid document identifier", ErrValidation)
+	}
+	if s.fileChecker == nil {
+		return nil, fmt.Errorf("%w: file ownership verification is unavailable", ErrValidation)
+	}
+	owned, err := s.fileChecker.IsOwnedByUser(ctx, fileID, userID)
+	if err != nil || !owned {
+		return nil, fmt.Errorf("%w: document does not belong to current user", ErrValidation)
+	}
+	return &trimmed, nil
+}
+
+func hasNonEmptyString(raw *string) bool {
+	return raw != nil && strings.TrimSpace(*raw) != ""
 }
 
 func validateAccountInputs(email string, password string, fullName string, phone string) error {
@@ -248,8 +335,8 @@ func validateAccountInputs(email string, password string, fullName string, phone
 	if err != nil || parsed.Address != cleanEmail || !strings.Contains(cleanEmail, ".") {
 		return fmt.Errorf("%w: invalid email address", ErrValidation)
 	}
-	if len(password) < 8 || strings.TrimSpace(fullName) == "" || strings.TrimSpace(phone) == "" {
-		return fmt.Errorf("%w: password min 8 chars, full_name, and phone_number are required", ErrValidation)
+	if len(password) < 8 || len(password) > 72 || strings.TrimSpace(fullName) == "" || strings.TrimSpace(phone) == "" {
+		return fmt.Errorf("%w: password must be 8-72 bytes, full_name, and phone_number are required", ErrValidation)
 	}
 	return nil
 }
@@ -280,8 +367,6 @@ func buildProviderPayloads(req *RegisterProviderRequest) (*providerInsertData, *
 		ID:             uuid.New(),
 		STRNumber:      strings.TrimSpace(req.STRNumber),
 		SIPNumber:      strings.TrimSpace(req.SIPNumber),
-		STRDocumentURL: req.STRDocumentURL,
-		SIPDocumentURL: req.SIPDocumentURL,
 		Specialization: strings.TrimSpace(req.Specialization),
 		HourlyRate:     req.HourlyRate,
 		Bio:            req.Bio,

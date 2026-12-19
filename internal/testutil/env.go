@@ -2,8 +2,11 @@ package testutil
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,7 +49,37 @@ func MigrationsDir() string {
 	return filepath.Join(BackendRoot(), "migrations")
 }
 
+var (
+	sharedOnce   sync.Once
+	sharedEnv    *TestEnv
+	sharedEnvErr error
+)
+
 func SetupTestEnv(t *testing.T) *TestEnv {
+	t.Helper()
+	dbURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	redisURL := strings.TrimSpace(os.Getenv("TEST_REDIS_URL"))
+	if (dbURL == "") != (redisURL == "") {
+		t.Fatalf("TEST_DATABASE_URL and TEST_REDIS_URL must both be set together")
+	}
+
+	sharedOnce.Do(func() {
+		if dbURL != "" && redisURL != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			sharedEnv, sharedEnvErr = connectAndMigrate(ctx, dbURL, redisURL)
+			return
+		}
+		sharedEnv, sharedEnvErr = setupSharedEnv()
+	})
+	if sharedEnvErr != nil {
+		t.Fatalf("setup shared test env error: %v", sharedEnvErr)
+	}
+	sharedEnv.ResetState(t)
+	return sharedEnv
+}
+
+func SetupIsolatedTestEnv(t *testing.T) *TestEnv {
 	t.Helper()
 	return setupContainerEnv(t)
 }

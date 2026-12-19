@@ -138,15 +138,38 @@ func execPendingConfirmTx(ctx context.Context, tx pgx.Tx, p *Payment) (pgconn.Co
 	}
 }
 
+func (r *Repository) GetTargetAuthoritativeAmountTx(ctx context.Context, tx pgx.Tx, p *Payment) (decimal.Decimal, error) {
+	var query string
+	var targetID uuid.UUID
+	switch {
+	case p.BookingID != nil:
+		query = "SELECT total_price FROM home_care_bookings WHERE id = $1 FOR UPDATE"
+		targetID = *p.BookingID
+	case p.ConsultationID != nil:
+		query = "SELECT price FROM consultations WHERE id = $1 FOR UPDATE"
+		targetID = *p.ConsultationID
+	case p.AmbulanceRequestID != nil:
+		query = "SELECT total_fare FROM ambulance_requests WHERE id = $1 FOR UPDATE"
+		targetID = *p.AmbulanceRequestID
+	default:
+		return decimal.Zero, ErrValidation
+	}
+	var amount decimal.Decimal
+	if err := tx.QueryRow(ctx, query, targetID).Scan(&amount); err != nil {
+		return decimal.Zero, fmt.Errorf("query authoritative target amount error: %w", err)
+	}
+	return amount, nil
+}
+
 func (r *Repository) MarkTargetRequiresRefundTx(ctx context.Context, tx pgx.Tx, p *Payment) error {
 	var err error
 	switch {
 	case p.BookingID != nil:
-		_, err = tx.Exec(ctx, "UPDATE home_care_bookings SET status = 'REQUIRES_REFUND', updated_at = CURRENT_TIMESTAMP WHERE id = $1", *p.BookingID)
+		_, err = tx.Exec(ctx, "UPDATE home_care_bookings SET status = 'REQUIRES_REFUND', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status IN ('PENDING_PAYMENT', 'EXPIRED', 'CANCELLED')", *p.BookingID)
 	case p.ConsultationID != nil:
-		_, err = tx.Exec(ctx, "UPDATE consultations SET status = 'REQUIRES_REFUND', updated_at = CURRENT_TIMESTAMP WHERE id = $1", *p.ConsultationID)
+		_, err = tx.Exec(ctx, "UPDATE consultations SET status = 'REQUIRES_REFUND', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status IN ('PENDING_PAYMENT', 'EXPIRED', 'CANCELLED')", *p.ConsultationID)
 	case p.AmbulanceRequestID != nil:
-		_, err = tx.Exec(ctx, "UPDATE ambulance_requests SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1", *p.AmbulanceRequestID)
+		_, err = tx.Exec(ctx, "UPDATE ambulance_requests SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status IN ('SEARCHING_FLEET', 'ARRIVED_HOSPITAL')", *p.AmbulanceRequestID)
 	}
 	if err != nil {
 		return fmt.Errorf("mark target requires refund error: %w", err)

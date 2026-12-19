@@ -9,13 +9,13 @@ import (
 )
 
 func TestRunMigrationsIdempotentAndTracked(t *testing.T) {
-	env := testutil.SetupTestEnv(t)
+	env := testutil.SetupIsolatedTestEnv(t)
 	ctx := context.Background()
 
 	var trackedCount int
 	err := env.PGPool.QueryRow(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&trackedCount)
-	if err != nil || trackedCount != 9 {
-		t.Fatalf("expected 9 tracked migrations, got %d err=%v", trackedCount, err)
+	if err != nil || trackedCount != 10 {
+		t.Fatalf("expected 10 tracked migrations, got %d err=%v", trackedCount, err)
 	}
 
 	if err := database.RunMigrations(ctx, env.PGPool, testutil.MigrationsDir()); err != nil {
@@ -28,15 +28,15 @@ func TestRunMigrationsIdempotentAndTracked(t *testing.T) {
 }
 
 func TestRollbackAndReapplyMigrations(t *testing.T) {
-	env := testutil.SetupTestEnv(t)
+	env := testutil.SetupIsolatedTestEnv(t)
 	ctx := context.Background()
 
 	if err := database.RollbackMigration(ctx, env.PGPool, testutil.MigrationsDir(), 0); err == nil {
 		t.Fatalf("expected error for non-positive rollback steps")
 	}
 
-	if err := database.RollbackMigration(ctx, env.PGPool, testutil.MigrationsDir(), 2); err != nil {
-		t.Fatalf("rollback 2 steps failed: %v", err)
+	if err := database.RollbackMigration(ctx, env.PGPool, testutil.MigrationsDir(), 3); err != nil {
+		t.Fatalf("rollback 3 steps failed: %v", err)
 	}
 
 	var trackedCount int
@@ -44,11 +44,20 @@ func TestRollbackAndReapplyMigrations(t *testing.T) {
 		t.Fatalf("query schema_migrations after rollback error: %v", err)
 	}
 	if trackedCount != 7 {
-		t.Fatalf("expected 7 tracked migrations after 2-step rollback, got %d", trackedCount)
+		t.Fatalf("expected 7 tracked migrations after 3-step rollback, got %d", trackedCount)
+	}
+
+	var uploadedFilesExists bool
+	err := env.PGPool.QueryRow(
+		ctx,
+		"SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'uploaded_files')",
+	).Scan(&uploadedFilesExists)
+	if err != nil || uploadedFilesExists {
+		t.Fatalf("expected uploaded_files dropped, exists=%v err=%v", uploadedFilesExists, err)
 	}
 
 	var summaryExists bool
-	err := env.PGPool.QueryRow(
+	err = env.PGPool.QueryRow(
 		ctx,
 		"SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'home_care_action_summaries')",
 	).Scan(&summaryExists)

@@ -48,6 +48,19 @@ func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub a
 	if !isAllowedAmbulanceTransition(currentStatus, nextStatus) {
 		return nil, ErrInvalidTransition
 	}
+	if currentStatus == "ARRIVED_HOSPITAL" && nextStatus == "COMPLETED" {
+		var settled bool
+		if err := tx.QueryRow(
+			ctx,
+			"SELECT EXISTS (SELECT 1 FROM payments WHERE ambulance_request_id = $1 AND transaction_status IN ('SETTLEMENT', 'CAPTURE'))",
+			id,
+		).Scan(&settled); err != nil {
+			return nil, fmt.Errorf("verify ambulance payment settlement error: %w", err)
+		}
+		if !settled {
+			return nil, fmt.Errorf("%w: ambulance request requires settled payment before completion", ErrInvalidTransition)
+		}
+	}
 
 	if err := applyFleetLifecycleTx(ctx, tx, fleetID, nextStatus); err != nil {
 		return nil, err
@@ -161,17 +174,23 @@ func computePostServiceFareTx(ctx context.Context, tx pgx.Tx, fleetID *uuid.UUID
 	}
 
 	distKM := AccumulateTelemetryDistanceKM(points)
-	if len(points) < 2 {
+	if distKM.LessThanOrEqual(decimal.Zero) {
 		if fallbackDist != nil && *fallbackDist > 0 {
 			distKM = decimal.NewFromFloat(*fallbackDist).Round(2)
 		} else {
 			distKM = decimal.NewFromInt(1)
 		}
 	}
-	return baseFare.Add(distKM.Mul(perKMFare)).Round(2), nil
+	return baseFare.Add(distKM.Mul(perKMFare)).Round(0), nil
 }
 
 func authorizeStatusTransition(sub authz.Subject, patientID uuid.UUID, driverID *uuid.UUID, current, next string) error {
+	if current == "ARRIVED_HOSPITAL" && next == "COMPLETED" {
+		if sub.Role == "ADMIN" {
+			return nil
+		}
+		return authz.ErrAccessDenied
+	}
 	switch sub.Role {
 	case "ADMIN", "DISPATCHER":
 		return nil

@@ -80,7 +80,6 @@ var RolePermissions = map[string][]string{
 		PermissionAmbulanceTelemetry,
 		PermissionAmbulanceReadOwn,
 		PermissionAmbulanceMutateStatus,
-		PermissionBookingReadAll,
 	},
 }
 

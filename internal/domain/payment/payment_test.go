@@ -237,11 +237,34 @@ func TestWebhookConsultationAndAmbulanceTargets(t *testing.T) {
 	}
 
 	res, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
-		OrderID: cOrder, StatusCode: "200", GrossAmount: "150000.00", TransactionStatus: "capture",
+		OrderID: cOrder, StatusCode: "200", GrossAmount: "150000.00", TransactionStatus: "capture", FraudStatus: "accept",
 		SignatureKey: signMidtransTest(cOrder, "200", "150000.00", serverKey),
 	})
 	if err != nil || res.Action != "MUTATION_APPLIED" {
 		t.Fatalf("expected consultation confirmed, got %+v err=%v", res, err)
+	}
+
+	dupSettle, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: cOrder, StatusCode: "200", GrossAmount: "150000.00", TransactionStatus: "Settlement",
+		SignatureKey: signMidtransTest(cOrder, "200", "150000.00", serverKey),
+	})
+	if err != nil || dupSettle.Action != "NOOP_DUPLICATE_EVENT_IGNORED" {
+		t.Fatalf("expected capture->settlement ignored without REQUIRES_REFUND, got %+v err=%v", dupSettle, err)
+	}
+	var cStatus string
+	var cLedger int
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM consultations WHERE id = $1", cID).Scan(&cStatus)
+	_ = env.PGPool.QueryRow(ctx, "SELECT COUNT(*) FROM financial_ledger_entries WHERE order_id = $1", cOrder).Scan(&cLedger)
+	if cStatus != "PAID_WAITING_DOCTOR" || cLedger != 1 {
+		t.Fatalf("expected consultation unchanged with 1 credit ledger entry, status=%s ledger=%d", cStatus, cLedger)
+	}
+
+	expireLate, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: cOrder, StatusCode: "407", GrossAmount: "150000.00", TransactionStatus: "expire",
+		SignatureKey: signMidtransTest(cOrder, "407", "150000.00", serverKey),
+	})
+	if err != nil || expireLate.Action != "NOOP_DUPLICATE_EVENT_IGNORED" {
+		t.Fatalf("expected late expire ignored after settlement, got %+v err=%v", expireLate, err)
 	}
 
 	aID, aOrder := uuid.New(), "ORDER-AMB-01"
@@ -275,7 +298,7 @@ func TestGatewayProductionErrorAndRemainingStatuses(t *testing.T) {
 	_, orderID := seedPendingBookingPayment(ctx, t, env, 12, decimal.NewFromInt(200000), "PENDING_PAYMENT")
 	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
 
-	for _, status := range []string{"pending", "refund", "chargeback", "unknown_status"} {
+	for _, status := range []string{"pending", "unknown_status", "refund"} {
 		res, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
 			OrderID: orderID, StatusCode: "200", GrossAmount: "200000.00", TransactionStatus: status,
 			SignatureKey: signMidtransTest(orderID, "200", "200000.00", serverKey),
@@ -283,6 +306,29 @@ func TestGatewayProductionErrorAndRemainingStatuses(t *testing.T) {
 		if err != nil || res.Action != "STATUS_UPDATED" {
 			t.Fatalf("expected STATUS_UPDATED for %s, got %+v err=%v", status, res, err)
 		}
+	}
+	ignoredAfterRefund, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: orderID, StatusCode: "200", GrossAmount: "200000.00", TransactionStatus: "chargeback",
+		SignatureKey: signMidtransTest(orderID, "200", "200000.00", serverKey),
+	})
+	if err != nil || ignoredAfterRefund.Action != "NOOP_DUPLICATE_EVENT_IGNORED" || ignoredAfterRefund.Status != "REFUND" {
+		t.Fatalf("expected chargeback ignored after REFUND, got %+v err=%v", ignoredAfterRefund, err)
+	}
+
+	_, chargebackOrder := seedPendingBookingPayment(ctx, t, env, 13, decimal.NewFromInt(200000), "PENDING_PAYMENT")
+	cbRes, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: chargebackOrder, StatusCode: "200", GrossAmount: "200000.00", TransactionStatus: "chargeback",
+		SignatureKey: signMidtransTest(chargebackOrder, "200", "200000.00", serverKey),
+	})
+	if err != nil || cbRes.Action != "STATUS_UPDATED" || cbRes.Status != "CHARGEBACK" {
+		t.Fatalf("expected STATUS_UPDATED CHARGEBACK, got %+v err=%v", cbRes, err)
+	}
+	ignoredAfterCB, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: chargebackOrder, StatusCode: "200", GrossAmount: "200000.00", TransactionStatus: "unknown_status",
+		SignatureKey: signMidtransTest(chargebackOrder, "200", "200000.00", serverKey),
+	})
+	if err != nil || ignoredAfterCB.Action != "NOOP_DUPLICATE_EVENT_IGNORED" || ignoredAfterCB.Status != "CHARGEBACK" {
+		t.Fatalf("expected unknown_status ignored after CHARGEBACK, got %+v err=%v", ignoredAfterCB, err)
 	}
 }
 
@@ -333,4 +379,37 @@ func TestConsultationLateRefundAndAmbulanceSuccess(t *testing.T) {
 		t.Fatalf("append debit ledger error: %v", err)
 	}
 	_ = tx.Commit(ctx)
+}
+
+func TestWebhookFraudChallengeDenyCurrencyAndTargetMismatch(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	const serverKey = "midtrans-test-key"
+	bID, orderID := seedPendingBookingPayment(ctx, t, env, 11, decimal.NewFromInt(200000), "PENDING_PAYMENT")
+	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+
+	currRes, currErr := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: orderID, StatusCode: "200", GrossAmount: "200000.00", Currency: "USD", TransactionStatus: "settlement",
+		SignatureKey: signMidtransTest(orderID, "200", "200000.00", serverKey),
+	})
+	if !errors.Is(currErr, payment.ErrValidation) || currRes != nil {
+		t.Fatalf("expected currency mismatch validation error, got res=%+v err=%v", currRes, currErr)
+	}
+
+	chalRes, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: orderID, StatusCode: "201", GrossAmount: "200000.00", TransactionStatus: "capture", FraudStatus: "challenge",
+		SignatureKey: signMidtransTest(orderID, "201", "200000.00", serverKey),
+	})
+	if err != nil || chalRes.Status != "PENDING" {
+		t.Fatalf("expected challenge capture kept PENDING, got %+v err=%v", chalRes, err)
+	}
+
+	_, _ = env.PGPool.Exec(ctx, "UPDATE home_care_bookings SET total_price = 250000 WHERE id = $1", bID)
+	_, mismatchErr := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
+		OrderID: orderID, StatusCode: "200", GrossAmount: "200000.00", TransactionStatus: "settlement",
+		SignatureKey: signMidtransTest(orderID, "200", "200000.00", serverKey),
+	})
+	if !errors.Is(mismatchErr, payment.ErrGrossAmountMismatch) {
+		t.Fatalf("expected authoritative target price mismatch, got %v", mismatchErr)
+	}
 }
