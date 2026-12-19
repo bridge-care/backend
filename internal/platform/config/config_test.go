@@ -7,9 +7,38 @@ import (
 )
 
 func TestConfigLoadDefaults(t *testing.T) {
+	for _, key := range []string{
+		"APP_ENV",
+		"HTTP_HOST",
+		"HTTP_PORT",
+		"DATABASE_URL",
+		"REDIS_URL",
+		"SMTP_PORT",
+		"CORS_ALLOWED_ORIGINS",
+		"JWT_EXPIRY_MINUTES",
+		"REFRESH_TOKEN_EXPIRY_DAYS",
+		"UPLOADS_DIR",
+		"JWT_REFRESH_SECRET",
+	} {
+		t.Setenv(key, "")
+	}
+
 	cfg := Load()
-	if cfg.HTTPPort != "8080" {
-		t.Fatalf("expected HTTPPort 8080, got %s", cfg.HTTPPort)
+	if cfg.HTTPHost != "127.0.0.1" {
+		t.Fatalf("expected HTTPHost 127.0.0.1, got %s", cfg.HTTPHost)
+	}
+	if cfg.HTTPPort != "28480" {
+		t.Fatalf("expected HTTPPort 28480, got %s", cfg.HTTPPort)
+	}
+	expectedDB := "postgres://bridgecare_user:bridgecare_password@127.0.0.1:28482/bridgecare_db?sslmode=disable"
+	if cfg.DatabaseURL != expectedDB {
+		t.Fatalf("expected DatabaseURL %s, got %s", expectedDB, cfg.DatabaseURL)
+	}
+	if cfg.RedisURL != "redis://127.0.0.1:28483/0" {
+		t.Fatalf("expected RedisURL redis://127.0.0.1:28483/0, got %s", cfg.RedisURL)
+	}
+	if cfg.SMTPPort != 28485 {
+		t.Fatalf("expected SMTPPort 28485, got %d", cfg.SMTPPort)
 	}
 	if cfg.JWTExpiryMinutes != 15 {
 		t.Fatalf("expected JWTExpiryMinutes 15, got %d", cfg.JWTExpiryMinutes)
@@ -23,13 +52,14 @@ func TestConfigLoadDefaults(t *testing.T) {
 	if cfg.JWTRefreshSecret == "" {
 		t.Fatalf("expected non-empty JWTRefreshSecret")
 	}
-	if len(cfg.AllowedOrigins) == 0 {
-		t.Fatalf("expected AllowedOrigins not empty")
+	if len(cfg.AllowedOrigins) != 4 || cfg.AllowedOrigins[0] != "http://127.0.0.1:28481" || cfg.AllowedOrigins[2] != "http://127.0.0.1:28488" {
+		t.Fatalf("unexpected default AllowedOrigins: %v", cfg.AllowedOrigins)
 	}
 }
 
 func TestConfigLoadCustomEnv(t *testing.T) {
-	t.Setenv("HTTP_PORT", "9090")
+	t.Setenv("HTTP_HOST", "0.0.0.0")
+	t.Setenv("HTTP_PORT", "28490")
 	t.Setenv("JWT_EXPIRY_MINUTES", "30")
 	t.Setenv("REFRESH_TOKEN_EXPIRY_DAYS", "14")
 	t.Setenv("JWT_REFRESH_SECRET", "custom-refresh-secret")
@@ -38,8 +68,11 @@ func TestConfigLoadCustomEnv(t *testing.T) {
 	t.Setenv("UPLOADS_DIR", "/tmp/uploads")
 
 	cfg := Load()
-	if cfg.HTTPPort != "9090" {
-		t.Fatalf("expected HTTPPort 9090, got %s", cfg.HTTPPort)
+	if cfg.HTTPHost != "0.0.0.0" {
+		t.Fatalf("expected HTTPHost 0.0.0.0, got %s", cfg.HTTPHost)
+	}
+	if cfg.HTTPPort != "28490" {
+		t.Fatalf("expected HTTPPort 28490, got %s", cfg.HTTPPort)
 	}
 	if cfg.JWTExpiryMinutes != 30 {
 		t.Fatalf("expected JWTExpiryMinutes 30, got %d", cfg.JWTExpiryMinutes)
@@ -94,7 +127,7 @@ func TestApplyDotEnvBytes(t *testing.T) {
 func TestSwaggerEnabledAndTURNConfig(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("SWAGGER_ENABLED", "")
-	t.Setenv("CORS_ALLOWED_ORIGINS", " http://127.0.0.1:5173 , https://app.bridgecare.id ")
+	t.Setenv("CORS_ALLOWED_ORIGINS", " http://127.0.0.1:28481 , https://app.bridgecare.id ")
 	t.Setenv("TURN_URLS", " turn:turn1.bridgecare.local:3478?transport=udp , turns:turn2.bridgecare.local:5349 ")
 	t.Setenv("TURN_SECRET", " my-turn-secret ")
 	t.Setenv("TURN_TTL_SECONDS", "1800")
@@ -103,7 +136,7 @@ func TestSwaggerEnabledAndTURNConfig(t *testing.T) {
 	if cfg.SwaggerEnabled {
 		t.Fatalf("expected SwaggerEnabled false by default in production")
 	}
-	if len(cfg.AllowedOrigins) != 2 || cfg.AllowedOrigins[0] != "http://127.0.0.1:5173" || cfg.AllowedOrigins[1] != "https://app.bridgecare.id" {
+	if len(cfg.AllowedOrigins) != 2 || cfg.AllowedOrigins[0] != "http://127.0.0.1:28481" || cfg.AllowedOrigins[1] != "https://app.bridgecare.id" {
 		t.Fatalf("unexpected trimmed AllowedOrigins: %v", cfg.AllowedOrigins)
 	}
 	if len(cfg.TURNURLs) != 2 || cfg.TURNURLs[0] != "turn:turn1.bridgecare.local:3478?transport=udp" {

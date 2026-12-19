@@ -11,6 +11,9 @@ RUN go mod download
 
 COPY . .
 
+ENV HTTP_HOST=0.0.0.0
+ENV HTTP_PORT=8080
+
 EXPOSE 8080
 
 CMD ["air", "-c", ".air.toml"]
@@ -40,6 +43,9 @@ COPY --from=builder /bin/api /bin/api
 COPY --from=builder /bin/worker /bin/worker
 COPY --from=builder /bin/seed /bin/seed
 COPY --from=builder /src/migrations /app/migrations
+
+ENV HTTP_HOST=0.0.0.0
+ENV HTTP_PORT=8080
 
 EXPOSE 8080
 

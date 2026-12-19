@@ -18,8 +18,8 @@ Layanan backend modular monolith berbasis Go untuk platform layanan kesehatan te
 ## Prasyarat Runtime
 
 1. Go versi 1.26 ke atas.
-2. PostgreSQL 16 dengan ekstensi `postgis`, `btree_gist`, dan `uuid-ossp`.
-3. Redis versi 7.2 ke atas.
+2. PostgreSQL 16 dengan ekstensi `postgis`, `btree_gist`, dan `uuid-ossp` (dari root workspace lewat `docker compose up -d postgres redis mailpit` pada port host `127.0.0.1:28482`).
+3. Redis versi 7.2 ke atas (port host `127.0.0.1:28483`) dan Mailpit SMTP (port host `127.0.0.1:28485`).
 4. Node.js bersama `npx` untuk validasi spesifikasi `@redocly/cli` saat menyunting kontrak OpenAPI 3.1.
 
 ## Konfigurasi Lingkungan
@@ -32,9 +32,9 @@ cp .env.example .env
 
 Lengkapi variabel sensitif pada berkas `.env` sesuai lingkungan lokal Anda:
 
-- `HTTP_PORT`: Port mendengarkan server API lokal (nilai bawaan `28480`).
-- `DATABASE_URL`: String koneksi PostgreSQL 16 PostGIS sasaran.
-- `REDIS_URL`: String koneksi Redis sasaran.
+- `HTTP_HOST` dan `HTTP_PORT`: Alamat dan port mendengarkan server API lokal (nilai bawaan `127.0.0.1` dan `28480`; di dalam kontainer Docker ditimpa ke `0.0.0.0` dan `8080`).
+- `DATABASE_URL`: String koneksi PostgreSQL 16 PostGIS sasaran (bawaan `postgres://bridgecare_user:bridgecare_password@127.0.0.1:28482/bridgecare_db?sslmode=disable`).
+- `REDIS_URL`: String koneksi Redis sasaran (bawaan `redis://127.0.0.1:28483/0`).
 - `JWT_SECRET` dan `JWT_REFRESH_SECRET`: Kunci penanda token akses serta refresh acak yang kuat.
 - `MIDTRANS_SERVER_KEY` dan `MIDTRANS_CLIENT_KEY`: Kredensial sandbox atau produksi Midtrans (kosong memicu respons sandbox simulasi atau penolakan fail-closed pada webhook).
 - `SWAGGER_ENABLED`: Atur `true` untuk menyajikan `/swagger/openapi.yaml` saat pengembangan lokal atau `false` saat `APP_ENV=production` agar mengembalikan HTTP `404`.

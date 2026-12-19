@@ -11,6 +11,8 @@ info:
 servers:
   - url: http://127.0.0.1:28480
     description: Server pengembangan lokal
+  - url: http://127.0.0.1:28488
+    description: Reverse proxy Caddy lokal
 tags:
   - name: System
     description: Pemeriksaan kesehatan dan unggahan dokumen
