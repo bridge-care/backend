@@ -13,6 +13,7 @@ import (
 	"github.com/shopspring/decimal"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 )
@@ -21,6 +22,7 @@ type Service struct {
 	repo   *Repository
 	config *config.Config
 	redis  *goredis.Client
+	audit  audit.Logger
 }
 
 func NewService(repo *Repository, cfg *config.Config, redisClient *goredis.Client) *Service {
@@ -29,6 +31,20 @@ func NewService(repo *Repository, cfg *config.Config, redisClient *goredis.Clien
 		config: cfg,
 		redis:  redisClient,
 	}
+}
+
+func (s *Service) SetAuditLogger(a audit.Logger) {
+	s.audit = a
+}
+
+func (s *Service) recordAudit(userID *uuid.UUID, actorName, role, action, desc, entityType, entityID string, changes map[string]any) {
+	if s.audit == nil {
+		return
+	}
+	s.audit.RecordAsync(audit.Entry{
+		UserID: userID, ActorName: actorName, UserRole: role, Action: action,
+		Description: desc, EntityType: entityType, EntityID: entityID, Changes: changes,
+	})
 }
 
 func (s *Service) RegisterPatient(ctx context.Context, req *RegisterPatientRequest) (*RegisterResponse, error) {
@@ -64,6 +80,7 @@ func (s *Service) RegisterPatient(ctx context.Context, req *RegisterPatientReque
 	if err := s.repo.CreatePatientTx(ctx, user, profile); err != nil {
 		return nil, err
 	}
+	s.recordAudit(&user.ID, user.FullName, user.Role, "USER_REGISTERED", "Pasien baru mendaftar: "+user.FullName, "USER", user.ID.String(), map[string]any{"role": user.Role})
 	return &RegisterResponse{UserID: user.ID, Email: user.Email, FullName: user.FullName, Role: user.Role, CreatedAt: user.CreatedAt}, nil
 }
 
@@ -94,6 +111,7 @@ func (s *Service) RegisterProvider(ctx context.Context, req *RegisterProviderReq
 	if err := s.repo.CreateProviderTx(ctx, user, prov, prof); err != nil {
 		return nil, err
 	}
+	s.recordAudit(&user.ID, user.FullName, user.Role, "PROVIDER_REGISTERED", "Tenaga kesehatan baru mendaftar: "+user.FullName+" ("+user.Role+")", "HEALTHCARE_PROVIDER", prov.ID.String(), map[string]any{"role": user.Role, "str_number": prov.STRNumber})
 	return &RegisterResponse{
 		UserID: user.ID, ProviderID: &prov.ID, Email: user.Email, FullName: user.FullName, Role: user.Role, CreatedAt: user.CreatedAt,
 	}, nil
@@ -220,6 +238,7 @@ func (s *Service) UpdateProfile(ctx context.Context, claims *middleware.UserClai
 	if err := s.repo.UpdateProfileTx(ctx, userID, providerID, dob, gender, addr, req); err != nil {
 		return nil, err
 	}
+	s.recordAudit(&userID, claims.Email, claims.Role, "PROFILE_UPDATED", "Pengguna memperbarui profil akun", "USER", userID.String(), map[string]any{"provider_id": providerID})
 	return s.repo.GetMe(ctx, userID)
 }
 

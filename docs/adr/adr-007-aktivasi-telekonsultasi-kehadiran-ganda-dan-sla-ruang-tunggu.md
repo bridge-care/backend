@@ -28,4 +28,8 @@ State machine konsultasi antara dokter dan pasien tersinkronisasi, pasien memper
 
 ## Status Implementasi
 
-Status `PAID_WAITING_DOCTOR`, kolom `actual_started_at`, sinyal `SESSION_WARNING` pada menit ke-29, pemutusan sesi `SESSION_TERMINATED` dengan `websocket.CloseNormalClosure` (kode 1000) pada menit ke-30, serta mutasi status `EXPIRED` setelah 10 menit sudah tersedia pada `migrations/000001_init_extensions_and_types.up.sql`, `migrations/000003_create_bookings_and_consultations.up.sql`, `internal/domain/consultation/websocket.go`, dan `cmd/worker/main.go` (`reconcileWaitingRoomSLA` baris 76-90 dan `reconcileEndedConsultations` baris 92-155). Kesenjangan teridentifikasi: fungsi `reconcileWaitingRoomSLA` di `cmd/worker/main.go` saat ini baru memutasi status `consultations` menjadi `EXPIRED`, belum otomatis mengubah status pembayaran terkait menjadi `REQUIRES_REFUND`.
+Seluruh alur telah aktif dan terintegrasi pada modul produksi maupun worker latar belakang:
+
+1. Aktivasi kehadiran ganda pasien serta dokter menuju status `ACTIVE`, penulisan `actual_started_at`, serta pendaftaran batas waktu 1.740 detik dan 1.800 detik ke Redis Sorted Set tersedia pada `internal/domain/consultation/service.go`, `internal/domain/consultation/repository.go`, dan `internal/domain/consultation/websocket.go`.
+2. Penjadwal Redis ZSET berinterval 1 detik pada `internal/worker/scheduler.go` menerbitkan `SESSION_WARNING` tepat satu kali melalui kunci penjaga `SET NX` dan memutuskan sesi pada batas durasi menjadi `CONSULTATION_ENDED` disertai sinyal `SESSION_TERMINATED` dan penutupan WebSocket RFC 6455 kode `1000`.
+3. Rekonsiliasi periodik 60 detik pada `internal/worker/reconciler.go` memulihkan sesi aktif ke ZSET pasca mulai ulang Redis dan mengubah sesi `PAID_WAITING_DOCTOR` yang melewati batas tunggu 10 menit menjadi `REQUIRES_REFUND` disertai pencatatan entri buku besar `CREDIT` berantai (`WAITING_ROOM_SLA_TIMEOUT`) di bawah penguncian penasihat PostgreSQL.

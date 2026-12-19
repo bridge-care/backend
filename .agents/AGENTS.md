@@ -102,12 +102,14 @@ Setiap implementasi logika bisnis wajib disertai berkas pengujian otomatis tanpa
 3. Percabangan invarian bisnis inti pada domain yang dikerjakan (mutasi status transaksi, verifikasi hash SHA-512, serta penanganan benturan constraint basis data dan kompensasi `REQUIRES_REFUND`) wajib tercakup penuh oleh pengujian otomatis.
 
 #### 6.3 Perintah Eksekusi Pengujian Mandiri
-Pemeriksaan cakupan pengujian dijalankan melalui baris perintah:
+Untuk mencegah saturasi CPU bersama kontainer Docker di mesin host lokal, pengujian lokal wajib membatasi penggunaan core dan paralelisme paket (`GOMAXPROCS=4`, `-p 2 -parallel 2`):
 
 ```bash
-go test -v -race -coverprofile=coverage.out ./...
+GOMAXPROCS=4 go test -p 2 -parallel 2 -v -race -coverprofile=coverage.out ./internal/...
 go tool cover -func=coverage.out
 ```
+
+Bila memakai `TEST_DATABASE_URL` dan `TEST_REDIS_URL` shared lokal, wajib gunakan `-p 1` agar pembersihan tabel antarpaket tidak saling bertabrakan.
 
 ### 7. Kewajiban Pembaruan Berkelanjutan CLI Cheatsheet
 
@@ -130,8 +132,8 @@ gofmt -s -w .
 go vet ./...
 ```
 
-3. Analisis Kualitas dan Keamanan Kode:
+3. Analisis Kualitas dan Keamanan Kode (dibatasi `concurrency: 2` agar selaras dengan `.golangci.yml`):
 ```bash
-golangci-lint run
+GOMAXPROCS=4 golangci-lint run --concurrency=2
 ```
 Seluruh temuan linter wajib diselesaikan sebelum pengajuan status selesai.

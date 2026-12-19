@@ -21,25 +21,32 @@ type outboundWSEvent struct {
 }
 
 type Client struct {
-	Hub       *Hub
-	Conn      *websocket.Conn
-	UserID    uuid.UUID
-	Role      string
-	Scope     string
-	Send      chan outboundFrame
-	closeOnce sync.Once
+	Hub    *Hub
+	Conn   *websocket.Conn
+	UserID uuid.UUID
+	Role   string
+	Scope  string
+	Send   chan outboundFrame
+	sendMu sync.RWMutex
+	closed bool
 }
 
 func (c *Client) closeSend() {
-	c.closeOnce.Do(func() {
-		close(c.Send)
-	})
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if c.closed {
+		return
+	}
+	c.closed = true
+	close(c.Send)
 }
 
 func (c *Client) enqueue(frame outboundFrame) bool {
-	defer func() {
-		_ = recover()
-	}()
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+	if c.closed {
+		return false
+	}
 	select {
 	case c.Send <- frame:
 		return true

@@ -1,7 +1,7 @@
 # Kontrak API: Logistik & Dispatch Ambulans
 
 ## 1. POST /api/v1/ambulance/requests
-Membuat permintaan penjemputan darurat dan mengunci armada ambulans terdekat secara atomik via `FOR UPDATE SKIP LOCKED`.
+Memvalidasi titik jemput terhadap poligon PostGIS aktif (beserta cadangan ray-casting Go), mengunci armada terdekat secara atomik via `FOR UPDATE SKIP LOCKED`, serta mencatat permintaan darurat beserta estimasi jarak kilometer dan ETA menit tanpa blokir pembayaran di muka.
 
 Request Headers:
 ```text
@@ -156,22 +156,95 @@ Nilai `status` yang diizinkan untuk transisi:
 - `EN_ROUTE_PICKUP`: Armada meluncur menuju titik penjemputan.
 - `ON_SCENE`: Armada tiba di lokasi penjemputan pasien.
 - `EN_ROUTE_HOSPITAL`: Pasien berada di dalam ambulans menuju rumah sakit.
-- `ARRIVED_HOSPITAL`: Tiba di instalasi gawat darurat (armada beralih kembali ke status `AVAILABLE`).
-- `COMPLETED`: Tugas selesai penuh.
-- `CANCELLED`: Pembatalan tugas darurat.
+- `ARRIVED_HOSPITAL`: Tiba di instalasi gawat darurat; armada beralih kembali ke `AVAILABLE`, jarak aktual dari telemetri dihitung ke `total_fare`, dan tagihan Midtrans pasca-layanan diterbitkan di `payment_details`.
+- `COMPLETED`: Tugas selesai penuh setelah pembayaran pasca-layanan dilunasi melalui webhook.
+- `CANCELLED`: Pembatalan tugas darurat (melepaskan armada kembali ke `AVAILABLE`).
+
+Response (200 OK - Transisi ARRIVED_HOSPITAL):
+```json
+{
+  "success": true,
+  "data": {
+    "request_id": "e4eebc99-9c0b-4ef8-bb6d-6bb9bd380a55",
+    "previous_status": "EN_ROUTE_HOSPITAL",
+    "current_status": "ARRIVED_HOSPITAL",
+    "total_fare": 217500,
+    "payment_details": {
+      "order_id": "ORDER-AMB-20261010-0089",
+      "gross_amount": 217500,
+      "snap_token": "snap-token-e4eebc99",
+      "redirect_url": "https://app.sandbox.midtrans.com/snap/v2/vtweb/e4eebc99"
+    }
+  },
+  "meta": {
+    "timestamp": "2026-10-10T08:45:00Z",
+    "request_id": "req-amb-status-02"
+  }
+}
+```
+
+---
+
+## 5. GET /api/v1/ambulance/fleets
+Dispatcher dan admin mengambil daftar armada aktif beserta status operasional dan titik koordinat telemetri terakhir.
+
+Response (200 OK):
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": "41000000-0000-0000-0000-000000000004",
+      "vehicle_plate_number": "B 1122 EM",
+      "model_name": "Toyota HiAce Ambulans ICU",
+      "driver_id": "40000000-0000-0000-0000-000000000004",
+      "driver_name": "Agus Santoso",
+      "operational_status": "AVAILABLE",
+      "is_active": true,
+      "latitude": -6.195,
+      "longitude": 106.839
+    }
+  ]
+}
+```
+
+---
+
+## 6. GET /api/v1/ambulance/requests
+Mengambil riwayat dan status permintaan ambulans sesuai hak akses peran (`PATIENT` hanya miliknya, `AMBULANCE_DRIVER` tugas pada armadanya, `DISPATCHER` dan `ADMIN` seluruh permintaan).
+
+Query Parameters:
+- `status`: Filter status permintaan.
+- `page`: Nomor halaman.
+- `limit`: Jumlah baris per halaman.
+
+---
+
+## 7. POST /api/v1/ambulance/ws-ticket
+Menerbitkan tiket WebSocket Lua sekali pakai berdurasi 30 detik. `PATIENT` dan `AMBULANCE_DRIVER` wajib menyertakan `request_id` terotorisasi, sedangkan `DISPATCHER` atau `ADMIN` dapat mengosongkannya untuk berlangganan saluran `radar`.
+
+Request Payload:
+```json
+{
+  "request_id": "e4eebc99-9c0b-4ef8-bb6d-6bb9bd380a55"
+}
+```
 
 Response (200 OK):
 ```json
 {
   "success": true,
   "data": {
-    "request_id": "e4eebc99-9c0b-4ef8-bb6d-6bb9bd380a55",
-    "previous_status": "EN_ROUTE_PICKUP",
-    "current_status": "ON_SCENE"
-  },
-  "meta": {
-    "timestamp": "2026-10-10T08:25:00Z",
-    "request_id": "req-amb-status-01"
+    "ticket": "3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f",
+    "ws_endpoint": "/ws/ambulance",
+    "scope": "request:e4eebc99-9c0b-4ef8-bb6d-6bb9bd380a55",
+    "expires_in_seconds": 30
   }
 }
 ```
+
+---
+
+## 8. Protokol WebSocket: GET /ws/ambulance?ticket={ticket}
+Koneksi waktu nyata yang memvalidasi header `Origin`, melarang token pada query string, dan menyiarkan frame JSON murni untuk `LOCATION_UPDATED`, `DISPATCH_CREATED`, dan `STATUS_UPDATED`.
+

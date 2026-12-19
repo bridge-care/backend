@@ -28,19 +28,26 @@ type Client struct {
 	Role           string
 	ConsultationID uuid.UUID
 	Send           chan outboundFrame
-	closeOnce      sync.Once
+	sendMu         sync.RWMutex
+	closed         bool
 }
 
 func (c *Client) closeSend() {
-	c.closeOnce.Do(func() {
-		close(c.Send)
-	})
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if c.closed {
+		return
+	}
+	c.closed = true
+	close(c.Send)
 }
 
 func (c *Client) enqueue(frame outboundFrame) bool {
-	defer func() {
-		_ = recover()
-	}()
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+	if c.closed {
+		return false
+	}
 	select {
 	case c.Send <- frame:
 		return true

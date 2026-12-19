@@ -127,4 +127,21 @@ func TestABACCancelDispatchAndRolePermissions(t *testing.T) {
 	if err := eval.Authorize(Subject{UserID: patientID, Role: "PATIENT"}, res, Action("UNKNOWN")); err != ErrAccessDenied {
 		t.Fatalf("expected ErrAccessDenied for unknown action, got %v", err)
 	}
+	if HasPermission("UNKNOWN_ROLE", PermissionBookingCreate) {
+		t.Fatalf("expected false for unknown role")
+	}
+	if err := eval.Authorize(Subject{UserID: uuid.New(), Role: "GUEST"}, res, ActionRead); err != ErrAccessDenied {
+		t.Fatalf("expected ErrAccessDenied for guest read, got %v", err)
+	}
+	if err := eval.Authorize(Subject{UserID: patientID, Role: "PATIENT"}, res, ActionMutateStatus); err != ErrAccessDenied {
+		t.Fatalf("expected ErrAccessDenied for patient mutate status, got %v", err)
+	}
+	provID := uuid.New()
+	completedRes := Resource{Type: "booking", OwnerID: patientID, AssignedProviderID: &provID, Status: "COMPLETED"}
+	if err := eval.Authorize(Subject{UserID: uuid.New(), ProviderID: &provID, Role: "DOCTOR", IsVerified: true}, completedRes, ActionMutateStatus); err != ErrInvalidStatusMutation {
+		t.Fatalf("expected ErrInvalidStatusMutation for completed booking, got %v", err)
+	}
+	if err := eval.Authorize(Subject{UserID: uuid.New(), Role: "NURSE", IsVerified: true}, completedRes, ActionCancel); err != ErrAccessDenied {
+		t.Fatalf("expected ErrAccessDenied for non-patient cancel, got %v", err)
+	}
 }

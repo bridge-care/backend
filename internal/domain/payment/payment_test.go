@@ -12,6 +12,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/testutil"
@@ -221,6 +222,7 @@ func TestWebhookConsultationAndAmbulanceTargets(t *testing.T) {
 	}
 	const serverKey = "midtrans-test-key"
 	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
 
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
 	docProvID := uuid.MustParse("21000000-0000-0000-0000-000000000002")
@@ -262,6 +264,10 @@ func TestGatewayProductionErrorAndRemainingStatuses(t *testing.T) {
 	if _, err := gw.CreateTransaction(context.Background(), &payment.CreateSnapTokenRequest{OrderID: "ORDER-1"}); !errors.Is(err, payment.ErrGatewayNotConfigured) {
 		t.Fatalf("expected ErrGatewayNotConfigured in production with empty key, got %v", err)
 	}
+	devGW := payment.NewMidtransSnapGateway(&config.Config{AppEnv: "development", MidtransServerKey: ""})
+	if devResp, err := devGW.CreateTransaction(context.Background(), &payment.CreateSnapTokenRequest{OrderID: "ORDER-DEV-1"}); err != nil || devResp.Token == "" {
+		t.Fatalf("expected dev fallback snap response, got %+v err=%v", devResp, err)
+	}
 
 	env := testutil.SetupTestEnv(t)
 	ctx := context.Background()
@@ -288,6 +294,7 @@ func TestConsultationLateRefundAndAmbulanceSuccess(t *testing.T) {
 	}
 	const serverKey = "midtrans-test-key"
 	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
 
 	cID, cOrder := uuid.New(), "ORDER-TC-LATE"
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")

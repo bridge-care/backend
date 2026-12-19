@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,15 +16,20 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
+	"github.com/bridge-care/backend/internal/domain/consultation"
 	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/worker"
 )
 
 type e2eSuite struct {
@@ -85,13 +91,17 @@ func (s *e2eSuite) doRequest(method string, path string, body any, bearer string
 }
 
 func (s *e2eSuite) loginSeededPatient(t *testing.T) string {
+	return s.loginE2EUser(t, "sarah.santoso@bridgecare.id", "Patient123!")
+}
+
+func (s *e2eSuite) loginE2EUser(t *testing.T, email, password string) string {
 	t.Helper()
 	rec := s.doRequest(http.MethodPost, "/api/v1/auth/login", auth.LoginRequest{
-		Email:    "sarah.santoso@bridgecare.id",
-		Password: "Patient123!",
+		Email:    email,
+		Password: password,
 	}, "")
 	if rec.Code != http.StatusOK {
-		t.Fatalf("login seeded patient failed code=%d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("login %s failed code=%d body=%s", email, rec.Code, rec.Body.String())
 	}
 	var env struct {
 		Data auth.LoginResponse `json:"data"`
@@ -312,4 +322,241 @@ func buildSignedHook(orderID string, amount decimal.Decimal, key string) payment
 		TransactionStatus: "settlement",
 		SignatureKey:      signE2EWebhook(orderID, "200", gross, key),
 	}
+}
+
+func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := context.Background()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatalf("seed e2e db error: %v", err)
+	}
+	cfg := &config.Config{
+		AppEnv:                 "test",
+		JWTSecret:              "e2e-ws-access-secret-32-chars-min",
+		JWTRefreshSecret:       "e2e-ws-refresh-secret-32-chars-min",
+		JWTExpiryMinutes:       15,
+		RefreshTokenExpiryDays: 7,
+		MidtransServerKey:      "e2e-ws-midtrans-server-key",
+		AllowedOrigins:         []string{"http://localhost:5173"},
+	}
+
+	authSvc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
+	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubE2ESnapGateway{})
+	broker := realtime.NewBroker(env.RedisClient)
+	consSvc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, paySvc, broker, cfg)
+	hub := consultation.NewHub(consSvc, broker, cfg.AllowedOrigins)
+	go hub.Run()
+	t.Cleanup(hub.Stop)
+
+	r := chi.NewRouter()
+	authMW := middleware.Authenticate(cfg.JWTSecret, authSvc)
+	auth.NewHandler(authSvc, false).RegisterRoutes(r, authMW)
+	payment.NewHandler(paySvc).RegisterRoutes(r, authMW)
+	consultation.NewHandler(consSvc, hub).RegisterRoutes(r, authMW)
+
+	s := &e2eSuite{env: env, router: r, serverKey: cfg.MidtransServerKey}
+	patientTok := s.loginE2EUser(t, "sarah.santoso@bridgecare.id", "Patient123!")
+	doctorTok := s.loginE2EUser(t, "doctor.handoko@bridgecare.id", "Doctor123!")
+
+	loc := time.FixedZone("Asia/Jakarta", 7*3600)
+	nowJKT := time.Now().In(loc)
+	schedRec := s.doRequest(http.MethodPut, "/api/v1/doctors/me/schedules", consultation.UpsertDoctorSchedulesRequest{
+		Schedules: []consultation.UpsertScheduleItem{
+			{DayOfWeek: int(nowJKT.Weekday()), StartTime: "00:00", EndTime: "23:59", MaxQuota: 5, IsActive: true},
+		},
+	}, doctorTok)
+	if schedRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 putting doctor schedules, got %d body=%s", schedRec.Code, schedRec.Body.String())
+	}
+
+	doctorProvID := uuid.MustParse("21000000-0000-0000-0000-000000000002")
+	createRec := s.doRequest(http.MethodPost, "/api/v1/consultations", consultation.CreateConsultationRequest{
+		DoctorID: doctorProvID,
+	}, patientTok)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating consultation, got %d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var createEnv struct {
+		Data consultation.CreateConsultationResponse `json:"data"`
+	}
+	_ = json.NewDecoder(createRec.Body).Decode(&createEnv)
+	consID := createEnv.Data.ConsultationID
+
+	pendingTicketRec := s.doRequest(http.MethodPost, "/api/v1/consultations/"+consID.String()+"/ws-ticket", nil, patientTok)
+	if pendingTicketRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 requesting ws-ticket while PENDING_PAYMENT, got %d", pendingTicketRec.Code)
+	}
+
+	hook := buildSignedHook(createEnv.Data.PaymentDetails.OrderID, createEnv.Data.Price, s.serverKey)
+	if hookRec := s.doRequest(http.MethodPost, "/api/v1/payments/webhooks/midtrans", hook, ""); hookRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 settling consultation payment, got %d body=%s", hookRec.Code, hookRec.Body.String())
+	}
+
+	pTicket := issueE2EWSTicket(t, s, consID, patientTok)
+	dTicket := issueE2EWSTicket(t, s, consID, doctorTok)
+
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/consultations?ticket="
+	originHdr := http.Header{"Origin": []string{"http://localhost:5173"}}
+
+	pConn, _, err := websocket.DefaultDialer.Dial(wsBase+pTicket, originHdr)
+	if err != nil {
+		t.Fatalf("dial patient ws error: %v", err)
+	}
+	defer func() { _ = pConn.Close() }()
+
+	if _, respReplay, err := websocket.DefaultDialer.Dial(wsBase+pTicket, originHdr); err == nil {
+		t.Fatalf("expected replay ticket dial to fail, got status=%v", respReplay)
+	}
+
+	dConn, _, err := websocket.DefaultDialer.Dial(wsBase+dTicket, originHdr)
+	if err != nil {
+		t.Fatalf("dial doctor ws error: %v", err)
+	}
+	defer func() { _ = dConn.Close() }()
+
+	engaged := waitForE2EWSEvent(t, pConn, "SESSION_ENGAGED")
+	if engaged.Event != "SESSION_ENGAGED" {
+		t.Fatalf("expected SESSION_ENGAGED, got %s", engaged.Event)
+	}
+
+	if err := pConn.WriteJSON(consultation.WSMessage{
+		Event: "SEND_MESSAGE",
+		Data:  map[string]any{"content": "Halo Dokter, demam 2 hari"},
+	}); err != nil {
+		t.Fatalf("write chat json error: %v", err)
+	}
+
+	rawChat, chatFrame := waitForE2EChatJSON(t, dConn)
+	if bytes.Contains(rawChat, []byte(`"data":"`)) {
+		t.Fatalf("expected unencoded JSON object data, got base64 string: %s", string(rawChat))
+	}
+	if !strings.Contains(string(chatFrame.Data), "Halo Dokter, demam 2 hari") {
+		t.Fatalf("expected chat data content on peer, got %s", string(chatFrame.Data))
+	}
+
+	var savedMsgs int
+	_ = env.PGPool.QueryRow(ctx, `SELECT COUNT(*) FROM consultation_messages WHERE consultation_id = $1`, consID).Scan(&savedMsgs)
+	if savedMsgs < 1 {
+		t.Fatalf("expected persisted consultation message")
+	}
+
+	nowScore := float64(time.Now().UTC().Add(-time.Second).Unix())
+	_ = env.RedisClient.ZAdd(ctx, consultation.WarningScheduleZSetKey, goredis.Z{Score: nowScore, Member: consID.String()}).Err()
+	runner := worker.NewRunner(env.PGPool, env.RedisClient, broker)
+	runner.ProcessDueSchedules(ctx, time.Now().UTC())
+	warnEnv := waitForE2EWSEvent(t, pConn, "SESSION_WARNING")
+	if warnEnv.Event != "SESSION_WARNING" {
+		t.Fatalf("expected SESSION_WARNING, got %s", warnEnv.Event)
+	}
+
+	_ = env.RedisClient.ZAdd(ctx, consultation.WarningScheduleZSetKey, goredis.Z{Score: nowScore, Member: consID.String()}).Err()
+	runner.ProcessDueSchedules(ctx, time.Now().UTC())
+
+	termScore := float64(time.Now().UTC().Add(-time.Second).Unix())
+	_ = env.RedisClient.ZAdd(ctx, consultation.TerminationScheduleZSetKey, goredis.Z{Score: termScore, Member: consID.String()}).Err()
+	runner.ProcessDueSchedules(ctx, time.Now().UTC())
+
+	waitForNormalWSClosure(t, dConn)
+
+	var endedStatus string
+	_ = env.PGPool.QueryRow(ctx, `SELECT status::text FROM consultations WHERE id = $1`, consID).Scan(&endedStatus)
+	if endedStatus != "CONSULTATION_ENDED" {
+		t.Fatalf("expected CONSULTATION_ENDED after worker termination, got %s", endedStatus)
+	}
+
+	sumRec := s.doRequest(http.MethodPost, "/api/v1/consultations/"+consID.String()+"/summary", consultation.FileSummaryRequest{
+		MedicalSummary: "Infeksi saluran napas ringan, istirahat cukup.",
+	}, doctorTok)
+	if sumRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 filing medical summary, got %d body=%s", sumRec.Code, sumRec.Body.String())
+	}
+
+	var finalStatus string
+	_ = env.PGPool.QueryRow(ctx, `SELECT status::text FROM consultations WHERE id = $1`, consID).Scan(&finalStatus)
+	if finalStatus != "SUMMARY_FILED" {
+		t.Fatalf("expected SUMMARY_FILED, got %s", finalStatus)
+	}
+}
+
+func issueE2EWSTicket(t *testing.T, s *e2eSuite, consID uuid.UUID, tok string) string {
+	t.Helper()
+	rec := s.doRequest(http.MethodPost, "/api/v1/consultations/"+consID.String()+"/ws-ticket", nil, tok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 ws-ticket, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Data consultation.WSTicketResponse `json:"data"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&env)
+	return env.Data.Ticket
+}
+
+type e2eWSFrame struct {
+	Event string          `json:"event"`
+	Data  json.RawMessage `json:"data"`
+}
+
+func waitForE2EWSEvent(t *testing.T, conn *websocket.Conn, wantEvent string) e2eWSFrame {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	for i := 0; i < 6; i++ {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read ws waiting %s error: %v", wantEvent, err)
+		}
+		var frame e2eWSFrame
+		if err := json.Unmarshal(msg, &frame); err == nil && frame.Event == wantEvent {
+			return frame
+		}
+	}
+	t.Fatalf("did not receive event %s", wantEvent)
+	return e2eWSFrame{}
+}
+
+func waitForE2EChatJSON(t *testing.T, conn *websocket.Conn) ([]byte, e2eWSFrame) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	for i := 0; i < 6; i++ {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read chat ws error: %v", err)
+		}
+		var frame e2eWSFrame
+		if err := json.Unmarshal(msg, &frame); err == nil && frame.Event == "SEND_MESSAGE" {
+			return msg, frame
+		}
+	}
+	t.Fatalf("did not receive SEND_MESSAGE frame")
+	return nil, e2eWSFrame{}
+}
+
+func waitForNormalWSClosure(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	sawTerminated := false
+	warnCount := 0
+	for i := 0; i < 8; i++ {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			if websocket.IsCloseError(err, websocket.CloseNormalClosure) && sawTerminated {
+				if warnCount > 1 {
+					t.Fatalf("expected at most 1 SESSION_WARNING, got %d", warnCount)
+				}
+				return
+			}
+			t.Fatalf("expected clean close code 1000 after SESSION_TERMINATED, got err=%v sawTerminated=%v", err, sawTerminated)
+		}
+		var frame e2eWSFrame
+		if json.Unmarshal(msg, &frame) == nil {
+			if frame.Event == "SESSION_WARNING" {
+				warnCount++
+			}
+			if frame.Event == "SESSION_TERMINATED" {
+				sawTerminated = true
+			}
+		}
+	}
+	t.Fatalf("timed out waiting for close frame 1000")
 }

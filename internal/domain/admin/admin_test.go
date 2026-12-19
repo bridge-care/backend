@@ -1,0 +1,226 @@
+package admin_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
+
+	"github.com/bridge-care/backend/internal/domain/admin"
+	"github.com/bridge-care/backend/internal/platform/audit"
+	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/testutil"
+)
+
+func signAdminJWT(t *testing.T, secret, userID, email, role string) string {
+	t.Helper()
+	claims := &middleware.UserClaims{
+		UserID:     userID,
+		Email:      email,
+		Role:       role,
+		IsVerified: true,
+		TokenType:  "access",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.NewString(),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+	}
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatalf("sign admin jwt error: %v", err)
+	}
+	return tok
+}
+
+func doAdminHTTP(t *testing.T, r http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
+
+func setupAdminRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, string, string, *audit.AuditService) {
+	t.Helper()
+	if err := database.SeedAll(context.Background(), env.PGPool); err != nil {
+		t.Fatalf("seed admin test db error: %v", err)
+	}
+	secret := "admin-domain-test-secret-32-chars"
+	auditSvc := audit.NewAuditService(env.PGPool)
+	svc := admin.NewService(admin.NewRepository(env.PGPool), auditSvc)
+	r := chi.NewRouter()
+	admin.NewHandler(svc).RegisterRoutes(r, middleware.Authenticate(secret))
+	adminTok := signAdminJWT(t, secret, "10000000-0000-0000-0000-000000000001", "admin@bridgecare.id", "ADMIN")
+	patientTok := signAdminJWT(t, secret, "60000000-0000-0000-0000-000000000006", "sarah.santoso@bridgecare.id", "PATIENT")
+	return r, adminTok, patientTok, auditSvc
+}
+
+func TestCursorRoundTripAndValidation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	id := uuid.New()
+	encoded := admin.EncodeCursor(now, id)
+	parsedT, parsedID, err := admin.DecodeCursor(encoded)
+	if err != nil || parsedT == nil || parsedID == nil || !parsedT.Equal(now) || *parsedID != id {
+		t.Fatalf("expected clean cursor roundtrip, got t=%v id=%v err=%v", parsedT, parsedID, err)
+	}
+	if _, _, err := admin.DecodeCursor(""); err != nil {
+		t.Fatalf("expected empty cursor to succeed, got %v", err)
+	}
+	for _, bad := range []string{"not-base64!", "bm9fcGlwZQ", "YmFkLXRpbWV8MDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAx", "MjAyNi0xMC0xMFQwMDowMDowMFp8YmFkLXV1aWQ"} {
+		if _, _, err := admin.DecodeCursor(bad); err == nil {
+			t.Fatalf("expected ErrInvalidCursor for %q", bad)
+		}
+	}
+}
+
+func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	r, adminTok, patientTok, _ := setupAdminRouter(t, env)
+	ctx := context.Background()
+
+	recDeny := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/providers", nil, patientTok)
+	if recDeny.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin, got %d", recDeny.Code)
+	}
+
+	recList := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/providers?verification_status=PENDING", nil, adminTok)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("expected 200 list providers, got %d body=%s", recList.Code, recList.Body.String())
+	}
+
+	unverifiedID := "31000000-0000-0000-0000-000000000033"
+	reasonBlank := "  "
+	recBadReject := doAdminHTTP(t, r, http.MethodPatch, "/api/v1/admin/providers/"+unverifiedID+"/verify", admin.VerifyProviderRequest{Status: "REJECTED", RejectionReason: &reasonBlank}, adminTok)
+	if recBadReject.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 rejecting without reason, got %d", recBadReject.Code)
+	}
+	reasonText := "Berkas STR buram"
+	recReject := doAdminHTTP(t, r, http.MethodPatch, "/api/v1/admin/providers/"+unverifiedID+"/verify", admin.VerifyProviderRequest{Status: "REJECTED", RejectionReason: &reasonText}, adminTok)
+	if recReject.Code != http.StatusOK {
+		t.Fatalf("expected 200 reject provider, got %d body=%s", recReject.Code, recReject.Body.String())
+	}
+	recVerify := doAdminHTTP(t, r, http.MethodPatch, "/api/v1/admin/providers/"+unverifiedID+"/verify", admin.VerifyProviderRequest{Status: "VERIFIED"}, adminTok)
+	if recVerify.Code != http.StatusOK {
+		t.Fatalf("expected 200 verify provider, got %d body=%s", recVerify.Code, recVerify.Body.String())
+	}
+
+	recSvcList := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/services", nil, adminTok)
+	if recSvcList.Code != http.StatusOK {
+		t.Fatalf("expected 200 list services, got %d", recSvcList.Code)
+	}
+	recSvcCreate := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", admin.UpsertServiceRequest{
+		ServiceName: "Terapi Infus Rumah",
+		Category:    "HOME_CARE",
+		Description: "Pemasangan infus di rumah",
+		BaseRate:    decimal.NewFromInt(275000),
+	}, adminTok)
+	if recSvcCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create service, got %d body=%s", recSvcCreate.Code, recSvcCreate.Body.String())
+	}
+	var svcEnv struct {
+		Data admin.ServiceCatalogItem `json:"data"`
+	}
+	_ = json.NewDecoder(recSvcCreate.Body).Decode(&svcEnv)
+
+	recSvcDup := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", admin.UpsertServiceRequest{
+		ServiceName: "Terapi Infus Rumah",
+		Category:    "HOME_CARE",
+		BaseRate:    decimal.NewFromInt(275000),
+	}, adminTok)
+	if recSvcDup.Code != http.StatusConflict {
+		t.Fatalf("expected 409 duplicate service name, got %d", recSvcDup.Code)
+	}
+
+	recSvcUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/services/"+svcEnv.Data.ID.String(), admin.UpsertServiceRequest{
+		ServiceName: "Terapi Infus Rumah Lanjut",
+		Category:    "HOME_CARE",
+		BaseRate:    decimal.NewFromInt(300000),
+	}, adminTok)
+	if recSvcUpd.Code != http.StatusOK {
+		t.Fatalf("expected 200 update service, got %d body=%s", recSvcUpd.Code, recSvcUpd.Body.String())
+	}
+	recSvcDel := doAdminHTTP(t, r, http.MethodDelete, "/api/v1/admin/services/"+svcEnv.Data.ID.String(), nil, adminTok)
+	if recSvcDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 soft deactivate service, got %d", recSvcDel.Code)
+	}
+
+	newDriverID := uuid.New()
+	_, err := env.PGPool.Exec(ctx, `
+		INSERT INTO users (id, email, password_hash, full_name, phone_number, role, is_active)
+		VALUES ($1, $2, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'Driver Test Baru', $3, 'AMBULANCE_DRIVER', TRUE)
+	`, newDriverID, "driver.baru@bridgecare.id", "+6281234567890")
+	if err != nil {
+		t.Fatalf("insert test driver user error: %v", err)
+	}
+
+	lat, lon := -6.22, 106.82
+	recFleetCreate := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/fleets", admin.CreateFleetRequest{
+		VehiclePlateNumber: "B 9999 BRC",
+		ModelName:          "Hyundai Staria Medic",
+		DriverID:           newDriverID.String(),
+		OperationalStatus:  "AVAILABLE",
+		Latitude:           &lat,
+		Longitude:          &lon,
+	}, adminTok)
+	if recFleetCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create fleet, got %d body=%s", recFleetCreate.Code, recFleetCreate.Body.String())
+	}
+	var fleetEnv struct {
+		Data admin.FleetItem `json:"data"`
+	}
+	_ = json.NewDecoder(recFleetCreate.Body).Decode(&fleetEnv)
+
+	recBadDriver := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/fleets", admin.CreateFleetRequest{
+		VehiclePlateNumber: "B 8888 BRC",
+		ModelName:          "HiAce Medic",
+		DriverID:           "60000000-0000-0000-0000-000000000006",
+	}, adminTok)
+	if recBadDriver.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 invalid driver role, got %d body=%s", recBadDriver.Code, recBadDriver.Body.String())
+	}
+
+	_, _ = env.PGPool.Exec(ctx, `UPDATE ambulance_fleets SET operational_status = 'DISPATCHED' WHERE id = $1`, fleetEnv.Data.ID)
+	recBusyDel := doAdminHTTP(t, r, http.MethodDelete, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), nil, adminTok)
+	if recBusyDel.Code != http.StatusConflict {
+		t.Fatalf("expected 409 refusing deactivate on DISPATCHED fleet, got %d", recBusyDel.Code)
+	}
+	maint := "MAINTENANCE"
+	if recBusyUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), admin.UpdateFleetRequest{OperationalStatus: &maint}, adminTok); recBusyUpd.Code != http.StatusConflict {
+		t.Fatalf("expected 409 refusing status change on DISPATCHED fleet, got %d", recBusyUpd.Code)
+	}
+	dupPlate := "B 1122 EM"
+	_, _ = env.PGPool.Exec(ctx, `UPDATE ambulance_fleets SET operational_status = 'AVAILABLE' WHERE id = $1`, fleetEnv.Data.ID)
+	if recDupFleet := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), admin.UpdateFleetRequest{VehiclePlateNumber: &dupPlate}, adminTok); recDupFleet.Code != http.StatusConflict {
+		t.Fatalf("expected 409 duplicate fleet plate, got %d", recDupFleet.Code)
+	}
+	newModel := "Hyundai Staria ICU"
+	recFleetUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), admin.UpdateFleetRequest{ModelName: &newModel}, adminTok)
+	if recFleetUpd.Code != http.StatusOK {
+		t.Fatalf("expected 200 update fleet, got %d body=%s", recFleetUpd.Code, recFleetUpd.Body.String())
+	}
+	recFleetDel := doAdminHTTP(t, r, http.MethodDelete, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), nil, adminTok)
+	if recFleetDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 soft deactivate fleet, got %d body=%s", recFleetDel.Code, recFleetDel.Body.String())
+	}
+	recFleetsList := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/fleets", nil, adminTok)
+	if recFleetsList.Code != http.StatusOK {
+		t.Fatalf("expected 200 list fleets, got %d", recFleetsList.Code)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 )
 
@@ -34,6 +35,7 @@ type Service struct {
 	redis            *redis.Client
 	paymentInitiator PaymentInitiator
 	eval             *authz.Evaluator
+	audit            audit.Logger
 }
 
 func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator PaymentInitiator) *Service {
@@ -43,6 +45,20 @@ func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator Pa
 		paymentInitiator: paymentInitiator,
 		eval:             authz.NewEvaluator(),
 	}
+}
+
+func (s *Service) SetAuditLogger(a audit.Logger) {
+	s.audit = a
+}
+
+func (s *Service) recordAudit(userID *uuid.UUID, actorName, role, action, desc, entityType, entityID string, changes map[string]any) {
+	if s.audit == nil {
+		return
+	}
+	s.audit.RecordAsync(audit.Entry{
+		UserID: userID, ActorName: actorName, UserRole: role, Action: action,
+		Description: desc, EntityType: entityType, EntityID: entityID, Changes: changes,
+	})
 }
 
 func (s *Service) ListServices(ctx context.Context) ([]ServiceCatalog, error) {
@@ -121,6 +137,7 @@ func (s *Service) persistAndInitiatePayment(ctx context.Context, patientID uuid.
 		ReleaseSlotLocks(ctx, s.redis, req.HealthcareProviderID, req.StartTime, req.EndTime)
 		return nil, err
 	}
+	s.recordAudit(&patientID, patientID.String(), "PATIENT", "BOOKING_CREATED", audit.FormatBookingCreated(patientID.String(), b.BookingCode, req.HealthcareProviderID.String()), "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"order_id": orderID, "total_price": b.TotalPrice})
 
 	return &CreateBookingResponse{
 		BookingID:     b.ID,
@@ -217,6 +234,7 @@ func (s *Service) MutateBookingStatus(ctx context.Context, sub authz.Subject, bo
 	if nextStatus == "CANCELLED" {
 		ReleaseSlotLocks(ctx, s.redis, b.HealthcareProviderID, b.StartTime, b.EndTime)
 	}
+	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "BOOKING_STATUS_MUTATED", fmt.Sprintf("Status reservasi %s berubah dari %s menjadi %s", b.BookingCode, b.Status, nextStatus), "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"from": b.Status, "to": nextStatus})
 	return &BookingStatusMutationResponse{
 		BookingID:      b.ID,
 		PreviousStatus: b.Status,
@@ -257,6 +275,7 @@ func (s *Service) CreateActionSummary(ctx context.Context, sub authz.Subject, bo
 	if err := s.repo.CreateActionSummary(ctx, summary); err != nil {
 		return nil, err
 	}
+	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "BOOKING_SUMMARY_FILED", "Tenaga kesehatan mencatat ringkasan tindakan untuk reservasi "+b.BookingCode, "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"summary_id": summary.ID})
 	return summary, nil
 }
 

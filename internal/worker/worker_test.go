@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/consultation"
@@ -15,6 +16,10 @@ import (
 	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/testutil"
 )
+
+func goredisZ(at time.Time, member string) goredis.Z {
+	return goredis.Z{Score: float64(at.Unix()), Member: member}
+}
 
 func TestWorkerZSetWarningAndTerminationOnce(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
@@ -165,8 +170,32 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 		t.Fatalf("insert active consultation error: %v", err)
 	}
 
+	expConsID := uuid.New()
+	_, _ = env.PGPool.Exec(ctx, `
+		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, max_duration_seconds, price, status)
+		VALUES ($1, $2, $3, $4, 1800, 150000, 'PENDING_PAYMENT')
+	`, expConsID, "TC-EXP-"+expConsID.String()[:8], patientID, doctorProviderID)
+	_, _ = env.PGPool.Exec(ctx, `
+		INSERT INTO payments (id, order_id, consultation_id, gross_amount, currency, transaction_status, expiry_time)
+		VALUES ($1, $2, $3, 150000, 'IDR', 'PENDING', NOW() - INTERVAL '2 minutes')
+	`, uuid.New(), "ORDER-TC-EXP-"+expConsID.String()[:8], expConsID)
+
+	orphanStart := start.Add(3 * time.Hour)
+	orphanBID := uuid.New()
+	_, _ = env.PGPool.Exec(ctx, `
+		INSERT INTO home_care_bookings (id, booking_code, patient_id, healthcare_provider_id, booking_period, service_address, service_latitude, service_longitude, base_price, total_price, status, created_at)
+		VALUES ($1, $2, $3, $4, tstzrange($5, $6, '[)'), 'Jakarta', -6.2, 106.8, 200000, 200000, 'PENDING_PAYMENT', NOW() - INTERVAL '25 minutes')
+	`, orphanBID, "HC-ORP-"+orphanBID.String()[:8], patientID, nurseProviderID, orphanStart, orphanStart.Add(time.Hour))
+
 	runner := NewRunner(env.PGPool, env.RedisClient, realtime.NewBroker(env.RedisClient))
 	runner.RunReconciliation(ctx)
+
+	var expConsStatus, orphanBStatus string
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM consultations WHERE id = $1", expConsID).Scan(&expConsStatus)
+	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", orphanBID).Scan(&orphanBStatus)
+	if expConsStatus != "EXPIRED" || orphanBStatus != "EXPIRED" {
+		t.Fatalf("expected expired consultation & orphan booking EXPIRED, got cons=%s bkg=%s", expConsStatus, orphanBStatus)
+	}
 
 	var bookingStatus, instantStatus, futureStatus string
 	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", bID).Scan(&bookingStatus)
@@ -201,4 +230,24 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	if zErr != nil || zScore <= 0 {
 		t.Fatalf("expected recovered active session in termination ZSET, score=%v err=%v", zScore, zErr)
 	}
+
+	ambReqID := uuid.New()
+	_, _ = env.PGPool.Exec(ctx, `
+		INSERT INTO ambulance_requests (id, request_code, patient_id, pickup_address, pickup_latitude, pickup_longitude, status, total_fare)
+		VALUES ($1, $2, $3, 'Jakarta', -6.2, 106.8, 'ARRIVED_HOSPITAL', 180000)
+	`, ambReqID, "AMB-ORPH-"+ambReqID.String()[:6], patientID)
+	_, _ = env.PGPool.Exec(ctx, `
+		INSERT INTO payments (id, order_id, ambulance_request_id, gross_amount, currency, transaction_status, expiry_time)
+		VALUES ($1, $2, $3, 180000, 'IDR', 'PENDING', NOW() - INTERVAL '2 minutes')
+	`, uuid.New(), "ORDER-AMB-ORPH-"+ambReqID.String()[:6], ambReqID)
+
+	nilBrokerRunner := NewRunner(env.PGPool, env.RedisClient, nil)
+	nilBrokerRunner.ReconcileExpiredPayments(ctx)
+	_ = env.RedisClient.ZAdd(ctx, consultation.WarningScheduleZSetKey, goredisZ(time.Now().Add(-time.Second), "invalid-uuid")).Err()
+	_ = env.RedisClient.ZAdd(ctx, consultation.TerminationScheduleZSetKey, goredisZ(time.Now().Add(-time.Second), uuid.NewString())).Err()
+	nilBrokerRunner.ProcessDueSchedules(ctx, time.Now().UTC())
+
+	runCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	nilBrokerRunner.Run(runCtx)
 }

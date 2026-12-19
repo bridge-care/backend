@@ -40,10 +40,19 @@ type Record struct {
 	CreatedAt   time.Time      `json:"created_at"`
 }
 
+type CursorFilter struct {
+	Action     string
+	EntityType string
+	CursorTime *time.Time
+	CursorID   *uuid.UUID
+	Limit      int
+}
+
 type Logger interface {
 	Record(ctx context.Context, entry Entry) error
 	RecordAsync(entry Entry)
 	List(ctx context.Context, limit, offset int) ([]Record, error)
+	ListCursor(ctx context.Context, f CursorFilter) ([]Record, bool, error)
 }
 
 type AuditService struct {
@@ -73,17 +82,25 @@ func (s *AuditService) Record(ctx context.Context, entry Entry) error {
 
 	_, err = s.db.Exec(ctx, query,
 		entry.UserID,
-		entry.ActorName,
-		entry.UserRole,
-		entry.Action,
+		clipString(entry.ActorName, 100),
+		clipString(entry.UserRole, 30),
+		clipString(entry.Action, 30),
 		entry.Description,
-		entry.EntityType,
-		entry.EntityID,
+		clipString(entry.EntityType, 30),
+		clipString(entry.EntityID, 64),
 		changesJSON,
-		entry.IPAddress,
+		clipString(entry.IPAddress, 45),
 		entry.UserAgent,
 	)
 	return err
+}
+
+func clipString(val string, maxLen int) string {
+	runes := []rune(val)
+	if len(runes) <= maxLen {
+		return val
+	}
+	return string(runes[:maxLen])
 }
 
 func (s *AuditService) RecordAsync(entry Entry) {
@@ -119,7 +136,54 @@ func (s *AuditService) List(ctx context.Context, limit, offset int) ([]Record, e
 	}
 	defer rows.Close()
 
-	var records []Record
+	return scanAuditRows(rows)
+}
+
+func (s *AuditService) ListCursor(ctx context.Context, f CursorFilter) ([]Record, bool, error) {
+	if s.db == nil {
+		return []Record{}, false, nil
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	query := `
+		SELECT id, user_id, actor_name, user_role, action, description,
+		       entity_type, entity_id, changes, ip_address, user_agent, created_at
+		FROM audit_logs
+		WHERE ($1 = '' OR action = $1)
+		  AND ($2 = '' OR entity_type = $2)
+		  AND ($3::timestamptz IS NULL OR $4::uuid IS NULL OR (created_at, id) < ($3, $4::uuid))
+		ORDER BY created_at DESC, id DESC
+		LIMIT $5
+	`
+	rows, err := s.db.Query(ctx, query, f.Action, f.EntityType, f.CursorTime, f.CursorID, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	records, err := scanAuditRows(rows)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := len(records) > limit
+	if hasMore {
+		records = records[:limit]
+	}
+	return records, hasMore, nil
+}
+
+func scanAuditRows(rows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+}) ([]Record, error) {
+	records := make([]Record, 0)
 	for rows.Next() {
 		var r Record
 		var changesRaw []byte
@@ -145,7 +209,6 @@ func (s *AuditService) List(ctx context.Context, limit, offset int) ([]Record, e
 		}
 		records = append(records, r)
 	}
-
 	return records, rows.Err()
 }
 
@@ -167,4 +230,20 @@ func FormatAmbulanceDispatched(dispatcherName, unitNumber, patientAddress string
 
 func FormatConsultationCompleted(doctorName, patientName string) string {
 	return fmt.Sprintf("Dokter %s menyelesaikan sesi telekonsultasi dengan pasien %s", doctorName, patientName)
+}
+
+func FormatProviderRejected(adminName, nakesName, reason string) string {
+	return fmt.Sprintf("Administrator %s menolak verifikasi berkas STR/SIP %s dengan alasan: %s", adminName, nakesName, reason)
+}
+
+func FormatRefundCompleted(adminName, orderID string, amount decimal.Decimal) string {
+	return fmt.Sprintf("Administrator %s menyelesaikan pengembalian dana pesanan %s senilai Rp %s ke buku besar DEBIT", adminName, orderID, amount.StringFixed(2))
+}
+
+func FormatServiceMutated(adminName, verb, serviceName string) string {
+	return fmt.Sprintf("Administrator %s %s layanan katalog %s", adminName, verb, serviceName)
+}
+
+func FormatFleetMutated(adminName, verb, plate string) string {
+	return fmt.Sprintf("Administrator %s %s unit armada ambulans %s", adminName, verb, plate)
 }
