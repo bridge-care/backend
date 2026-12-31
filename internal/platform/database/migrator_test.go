@@ -2,6 +2,7 @@ package database_test
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -14,8 +15,8 @@ func TestRunMigrationsIdempotentAndTracked(t *testing.T) {
 
 	var trackedCount int
 	err := env.PGPool.QueryRow(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&trackedCount)
-	if err != nil || trackedCount != 10 {
-		t.Fatalf("expected 10 tracked migrations, got %d err=%v", trackedCount, err)
+	if err != nil || trackedCount != countMigrationFiles(t) {
+		t.Fatalf("expected %d tracked migrations, got %d err=%v", countMigrationFiles(t), trackedCount, err)
 	}
 
 	if err := database.RunMigrations(ctx, env.PGPool, testutil.MigrationsDir()); err != nil {
@@ -27,6 +28,15 @@ func TestRunMigrationsIdempotentAndTracked(t *testing.T) {
 	assert000009Enums(ctx, t, env)
 }
 
+func countMigrationFiles(t *testing.T) int {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(testutil.MigrationsDir(), "*.up.sql"))
+	if err != nil {
+		t.Fatalf("list migration files error: %v", err)
+	}
+	return len(files)
+}
+
 func TestRollbackAndReapplyMigrations(t *testing.T) {
 	env := testutil.SetupIsolatedTestEnv(t)
 	ctx := context.Background()
@@ -35,8 +45,8 @@ func TestRollbackAndReapplyMigrations(t *testing.T) {
 		t.Fatalf("expected error for non-positive rollback steps")
 	}
 
-	if err := database.RollbackMigration(ctx, env.PGPool, testutil.MigrationsDir(), 3); err != nil {
-		t.Fatalf("rollback 3 steps failed: %v", err)
+	if err := database.RollbackMigration(ctx, env.PGPool, testutil.MigrationsDir(), countMigrationFiles(t)-7); err != nil {
+		t.Fatalf("rollback to version 7 failed: %v", err)
 	}
 
 	var trackedCount int
@@ -44,7 +54,7 @@ func TestRollbackAndReapplyMigrations(t *testing.T) {
 		t.Fatalf("query schema_migrations after rollback error: %v", err)
 	}
 	if trackedCount != 7 {
-		t.Fatalf("expected 7 tracked migrations after 3-step rollback, got %d", trackedCount)
+		t.Fatalf("expected 7 tracked migrations after rollback, got %d", trackedCount)
 	}
 
 	var uploadedFilesExists bool
