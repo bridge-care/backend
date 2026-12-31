@@ -36,6 +36,8 @@ import (
 	"github.com/bridge-care/backend/internal/platform/storage"
 )
 
+const appVersion = "0.1.0"
+
 type domainHandlers struct {
 	auth         *auth.Handler
 	authChecker  middleware.TokenRevocationChecker
@@ -269,7 +271,7 @@ func newHealthHandler(pgCheck func(context.Context) error, redisCheck func(conte
 		status := map[string]string{
 			"postgres": pgStatus,
 			"redis":    redisStatus,
-			"version":  "1.0.0",
+			"version":  appVersion,
 		}
 		if pgStatus != "up" || redisStatus != "up" {
 			response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "One or more core dependencies are unavailable", status)
