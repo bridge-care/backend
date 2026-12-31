@@ -10,7 +10,6 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 - Skema PostgreSQL 16 lengkap dengan constraint `chk_payments_single_target`, `exclude_provider_overlapping_confirmed_bookings`, dan tabel `ambulance_telemetry_locations`.
 - Standarisasi UUID global dan peniadaan kolom ID pada tabel pivoting `provider_services` berbasis Composite Primary Key.
 - Master tabel `service_catalogs` untuk katalog tindakan medis home care.
-- Berkas panduan operasional agen pada `.agents/AGENTS.md`.
 - Inisialisasi modul Go `github.com/bridge-care/backend` dan manifest dependensi `go.mod`.
 - Berkas migrasi DDL SQL di `migrations/` (`000001` hingga `000005`) dengan PostGIS dan exclusion constraints.
 - Paket platform internal untuk konfigurasi, pool basis data, klien Redis, middleware autentikasi, dan standardisasi JSON.
