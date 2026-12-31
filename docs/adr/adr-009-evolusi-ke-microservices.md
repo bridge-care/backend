@@ -1,0 +1,47 @@
+# ADR-009: Evolusi ke Microservices
+
+**Tanggal:** 2026-12-31  
+**Status:** Diterima, menggantikan [ADR-001](adr-001-isolasi-domain-modular-monolith.md)
+
+## Konteks
+
+Backend v0.1.0 berjalan sebagai modular monolith. Batas paket domain sudah ada, tetapi data belum terpisah: webhook pembayaran mengubah pembayaran, pesanan, dan ledger dalam satu transaksi, modul admin membaca tabel semua domain, dan tabel pembayaran memiliki foreign key ke tiga tabel pesanan.
+
+Proyek ini ditujukan untuk pembelajaran dan portofolio. Pemisahan layanan dipilih untuk mempelajari dan menunjukkan kepemilikan data, saga, dan operasi sistem terdistribusi.
+
+## Alternatif
+
+1. Mempertahankan modular monolith: paling sederhana dioperasikan, tetapi tidak memenuhi tujuan pembelajaran.
+2. Mengeluarkan layanan satu per satu dengan sinkronisasi dua arah: layanan pertama cepat terlihat, tetapi monolith dan layanan baru menulis data yang sama selama peralihan.
+3. Menulis ulang semua layanan sekaligus: struktur akhir langsung tercapai, tetapi sistem tidak dapat dijalankan sampai semuanya selesai.
+4. Memisahkan data dan logika di dalam monolith lebih dahulu, lalu memberi tiap modul proses sendiri (terpilih).
+
+## Keputusan
+
+1. Backend dibagi menjadi tujuh layanan: identity, booking, consultation, ambulance, payment, notification, dan reporting. Kodenya tetap dalam satu repositori dan satu Go module.
+2. Setiap layanan memiliki database, role, dan migrasi sendiri pada satu server PostgreSQL. Akses ke tabel milik layanan lain dilarang.
+3. Data lintas layanan disalin lewat event NATS JetStream. gRPC hanya dipakai saat layanan pesanan meminta transaksi pembayaran.
+4. Event ditulis ke tabel `outbox` dalam transaksi yang sama dengan perubahan datanya. Panggil `Append` setelah semua perubahan pada agregat selesai. Kunci transaksi per agregat memastikan `seq` mengikuti urutan commit. Transaksi yang menyentuh beberapa agregat harus mengambil kunci agregat dalam urutan tetap untuk mencegah deadlock. Saat pindah ke database per layanan, lanjutkan sequence `outbox` dari nilai lama, jangan mulai lagi dari 1. Satu relay aktif mengirimkan event, dijaga advisory lock PostgreSQL.
+5. Penerima mencatat ID event di tabel `inbox` dalam transaksi yang sama dengan perubahannya, sehingga event yang terkirim ulang tidak diproses dua kali.
+6. Jika pemrosesan gagal 10 kali, penerima mencatat event di `dead_events` dan `inbox` dalam satu transaksi. Untuk memproses ulang, operator harus menghapus kedua baris untuk pasangan `consumer` dan `event_id` dalam satu transaksi sebelum menjalankan perintah `republish`. Relay tetap mencoba menerbitkan event yang gagal dikirim. Saat koneksi broker putus, relay tidak menambah jumlah percobaan.
+7. Subjek event berformat `bridgecare.<layanan>.<event>.v1`. Data medis dilarang masuk event. Data kontak identity disimpan paling lama 7 hari sejak `occurred_at`.
+8. Bila alamat NATS kosong, relay meneruskan event langsung ke penerima dalam proses yang sama. Dengan cara ini monolith tetap berjalan selama peralihan.
+9. Konteks trace OpenTelemetry ikut disimpan bersama event, sehingga satu alur dapat ditelusuri lintas layanan.
+
+### Retensi dan pemulihan
+
+- Stream identity menyimpan event selama 3 hari; stream lain 30 hari. Relay menghapus event identity dari `outbox` setelah 3 hari sejak `occurred_at`, termasuk yang belum terkirim, dan mencatat jumlah event kedaluwarsa yang belum terkirim. Event lain dihapus dari `outbox` setelah 30 hari sejak `published_at`.
+- Di `dead_events`, event identity dihapus setelah 6 hari sejak `occurred_at`, sebagai jarak sebelum batas 7 hari; event lain setelah 30 hari sejak `failed_at`. `inbox` hanya menyimpan penanda deduplikasi selama 60 hari sejak `processed_at`, tanpa payload. Penanda dipertahankan lebih lama bila event-nya masih menunggu di `outbox`.
+- Pemulihan menggunakan perintah `republish` agar pengiriman ulang dilakukan setelah penyebab kegagalan diperbaiki dan tidak bergantung pada riwayat stream. Event identity yang sudah kedaluwarsa tidak dikirim ulang; bila perlu sinkronisasi, buat event baru dari data terkini di identity.
+
+## Konsekuensi
+
+- Pembayaran lunas dan konfirmasi pesanan tidak lagi terjadi dalam satu transaksi. Ada jeda singkat, dan kegagalan konfirmasi ditangani lewat refund.
+- Salinan data dapat tertinggal dari pemiliknya. Penerima membandingkan versi event agar data lama tidak menimpa data baru.
+- Urutan event tidak dijamin ketika terjadi percobaan ulang, sehingga penerima tidak boleh bergantung pada urutan kedatangan.
+- Operasi bertambah: broker, tujuh proses, tujuh database, dan pelacakan terdistribusi.
+- PostgreSQL, Redis, dan NATS masing-masing tetap satu server dan menjadi titik gagal bersama. Risiko ini diterima untuk lingkungan lokal.
+
+## Status Implementasi
+
+Fondasi event berada di `internal/platform/events/`, pelacakan di `internal/platform/tracing/`, dan tabelnya pada migrasi `000011_create_event_tables`. Domain belum memakai fondasi ini, dan API masih berjalan sebagai monolith.

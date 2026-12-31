@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS dead_events;
+DROP TABLE IF EXISTS inbox;
+DROP TABLE IF EXISTS outbox;
