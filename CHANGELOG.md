@@ -4,6 +4,10 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
+Rilis pertama backend Bridge Care dengan arsitektur modular monolith.
+
 ### Ditambahkan
 - Inisialisasi struktur dokumentasi teknis domain basis data dan kontrak antarmuka API (`docs/database/ERD.md`, `docs/api/STANDARDIZATION.md`, `docs/api/contracts/`).
 - Spesifikasi kontrak endpoint untuk autentikasi, reservasi, telekonsultasi, logistik ambulans, webhook Midtrans, dan audit ledger.
@@ -31,7 +35,25 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 - Migrasi `000007_create_notification_tables` dan layanan notifikasi terpadu untuk FCM Push dan Transactional Email SMTP Gmail.
 - Modul penyimpanan berkas lokal multipart dokumen kredensial medis STR/SIP dengan validasi MIME magic bytes.
 - Spesifikasi OpenAPI Swagger 2.0 dan penyajian antarmuka interaktif pada rute `/swagger/*`.
+- Pendaftaran terpisah untuk pasien dan tenaga kesehatan, klaim profil nakes, serta pencabutan sesi.
+- Kunci slot reservasi multi-jam yang atomik dan siklus status kunjungan home care hingga ringkasan tindakan medis.
+- Jadwal dan kuota sesi dokter, pembayaran telekonsultasi, kredensial TURN sementara, serta penjadwal durasi sesi berbasis Redis Sorted Set.
+- Validasi area layanan ambulans berbasis poligon PostGIS, pelacakan armada lewat WebSocket, dan tagihan pasca-layanan.
+- Konsol admin untuk verifikasi nakes, katalog layanan, armada, ledger, refund manual, metrik operasional, dan jejak audit.
+- Migrasi `000009_expand_domain_foundation` dan `000010_security_hardening_constraints`, beserta pelacak versi migrasi.
+- Pengujian alur e2e dan workflow CI untuk format, lint, pemindaian kerentanan, build, serta tes dengan race detector.
 
+
+### Diubah
+- Kontrak API dipindahkan ke berkas tunggal OpenAPI 3.1, dan penyajian Swagger dapat dimatikan lewat konfigurasi.
+- Nilai uang diproses sebagai desimal, bukan bilangan floating point.
+- Port lokal dipindahkan ke blok khusus proyek `127.0.0.1:28480-28489`.
+- Versi pada respons health check disamakan dengan versi rilis.
+
+### Keamanan
+- Dokumen unggahan hanya dapat dibuka lewat endpoint terautentikasi yang mencatat kepemilikan berkas.
+- Batas basis data mencegah pembayaran aktif ganda, kredit settlement ganda, dan nilai uang nol atau negatif.
+- Pembatasan laju permintaan pada login, pendaftaran, refresh token, dan unggah dokumen.
 
 ### Diperbaiki
 - Penyesuaian base image dev `Dockerfile` ke `golang:alpine` dan penambahan `ENV GOPROXY` guna menjamin kompatibilitas kompilasi Air versi terbaru.
@@ -42,5 +64,3 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 - Pengalihan status pesanan ke `REQUIRES_REFUND` dan pencatatan ledger debit kompensasi saat terjadi pelanggaran GiST constraint.
 - Penambahan pengujian konkurensi 100 request simultan pada slot identik dengan verifikasi tepat 1 keberhasilan dan 99 penolakan konflik jadwal.
 - Migrasi `000008_align_database_boundaries` untuk penegakan batas fisik alokasi karakter, peniadaan `VARCHAR(255)` generik, penambahan indeks komposit, indeks parsial aktif, covering index autentikasi, dan indeks kursor Keyset Pagination.
-
-

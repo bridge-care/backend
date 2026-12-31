@@ -39,6 +39,9 @@ func TestHealthHandlerHealthy(t *testing.T) {
 	if !body.Success || body.Data["postgres"] != "up" || body.Data["redis"] != "up" {
 		t.Fatalf("unexpected health response: %+v", body)
 	}
+	if body.Data["version"] != "0.1.0" {
+		t.Fatalf("expected release version 0.1.0, got %q", body.Data["version"])
+	}
 }
 
 func TestHealthHandlerUnavailableReturns503(t *testing.T) {
