@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS dead_events (
     envelope JSONB NOT NULL,
     attempts INTEGER NOT NULL CHECK (attempts > 0),
     last_error TEXT NOT NULL,
+    occurred_at TIMESTAMPTZ NOT NULL,
     failed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT pk_dead_events PRIMARY KEY (consumer, event_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_dead_events_failed
+    ON dead_events (failed_at);

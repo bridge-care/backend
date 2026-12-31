@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
 )
@@ -84,12 +86,23 @@ func SetupIsolatedTestEnv(t *testing.T) *TestEnv {
 	return setupContainerEnv(t)
 }
 
+func (e *TestEnv) truncatePublicTables(ctx context.Context) error {
+	for {
+		_, err := e.PGPool.Exec(ctx, truncatePublicTablesSQL)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "40P01" && ctx.Err() == nil {
+			continue
+		}
+		return err
+	}
+}
+
 func (e *TestEnv) ResetState(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if _, err := e.PGPool.Exec(ctx, truncatePublicTablesSQL); err != nil {
+	if err := e.truncatePublicTables(ctx); err != nil {
 		t.Fatalf("truncate public tables error: %v", err)
 	}
 	if err := e.RedisClient.FlushDB(ctx).Err(); err != nil {

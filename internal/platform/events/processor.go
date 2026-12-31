@@ -18,9 +18,12 @@ import (
 )
 
 const (
-	MaxAttempts     = 10
-	handlerTimeout  = 20 * time.Second
-	maxRetryBackoff = time.Minute
+	MaxAttempts      = 10
+	handlerTimeout   = 20 * time.Second
+	afterCommitLimit = 10 * time.Second
+	rollbackTimeout  = 5 * time.Second
+	deadEventTimeout = 5 * time.Second
+	maxRetryBackoff  = time.Minute
 )
 
 type Handler func(ctx context.Context, tx pgx.Tx, event Event) error
@@ -104,7 +107,11 @@ func (p *Processor) handle(ctx context.Context, sub Subscription, event Event) (
 	if err != nil {
 		return fmt.Errorf("begin event tx error: %w", err)
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer func() {
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		defer cancel()
+		_ = tx.Rollback(rollbackCtx)
+	}()
 
 	tag, err := tx.Exec(txCtx, `
 		INSERT INTO inbox (consumer, event_id)
@@ -123,8 +130,10 @@ func (p *Processor) handle(ctx context.Context, sub Subscription, event Event) (
 	if err := tx.Commit(txCtx); err != nil {
 		return fmt.Errorf("commit event tx error: %w", err)
 	}
+	hookCtx, cancelHooks := context.WithTimeout(ctx, afterCommitLimit)
+	defer cancelHooks()
 	for _, hook := range hooks {
-		runHook(ctx, hook)
+		runHook(hookCtx, hook)
 	}
 	return nil
 }
@@ -139,16 +148,23 @@ func runHook(ctx context.Context, hook func(context.Context)) {
 }
 
 func (p *Processor) recordDead(ctx context.Context, sub Subscription, event Event, attempt int, cause error) error {
+	ctx, cancel := context.WithTimeout(ctx, deadEventTimeout)
+	defer cancel()
 	envelope, err := json.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("marshal dead event error: %w", err)
 	}
 	if _, err := p.pool.Exec(ctx, `
-		INSERT INTO dead_events (consumer, event_id, source, name, envelope, attempts, last_error)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (consumer, event_id) DO UPDATE
-		SET attempts = EXCLUDED.attempts, last_error = EXCLUDED.last_error, failed_at = CURRENT_TIMESTAMP
-	`, sub.Consumer, event.ID, event.Source, event.Name, envelope, attempt, cause.Error()); err != nil {
+		WITH terminal AS (
+			INSERT INTO inbox (consumer, event_id)
+			VALUES ($1, $2)
+			ON CONFLICT DO NOTHING
+			RETURNING consumer, event_id
+		)
+		INSERT INTO dead_events (consumer, event_id, source, name, envelope, attempts, last_error, occurred_at)
+		SELECT consumer, event_id, $3, $4, $5, $6, $7, $8 FROM terminal
+		ON CONFLICT DO NOTHING
+	`, sub.Consumer, event.ID, event.Source, event.Name, envelope, attempt, cause.Error(), event.OccurredAt); err != nil {
 		return fmt.Errorf("record dead event error: %w", err)
 	}
 	return nil

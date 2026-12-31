@@ -12,12 +12,11 @@ import (
 )
 
 const (
-	relayLockID         int64 = 728391046
-	relayPageSize             = 100
-	relayPollInterval         = 500 * time.Millisecond
-	relayRetryInterval        = 2 * time.Second
-	relayPublishTimeout       = 30 * time.Second
-	cleanupInterval           = time.Hour
+	relayLockID        int64 = 728391046
+	relayPageSize            = 100
+	relayPollInterval        = 500 * time.Millisecond
+	relayRetryInterval       = 2 * time.Second
+	cleanupInterval          = time.Hour
 )
 
 var ErrBrokerUnavailable = errors.New("event broker unavailable")
@@ -96,9 +95,7 @@ func (r *Relay) publishPending(ctx context.Context, conn *pgxpool.Conn) (int, er
 	}
 	for _, item := range pending {
 		attempt := item.attempts + 1
-		publishCtx, cancel := context.WithTimeout(ctx, relayPublishTimeout)
-		publishErr := r.publisher.Publish(publishCtx, item.event, attempt)
-		cancel()
+		publishErr := r.publisher.Publish(ctx, item.event, attempt)
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
@@ -113,8 +110,11 @@ func (r *Relay) publishPending(ctx context.Context, conn *pgxpool.Conn) (int, er
 			`, item.event.ID, attempt, publishErr.Error(), retryBackoff(attempt)); err != nil {
 				return 0, fmt.Errorf("record publish failure error: %w", err)
 			}
-			slog.Warn(
-				"event_publish_failed",
+			level := slog.LevelWarn
+			if attempt >= MaxAttempts {
+				level = slog.LevelError
+			}
+			slog.Log(ctx, level, "event_publish_failed",
 				slog.String("subject", item.event.Subject()),
 				slog.String("event_id", item.event.ID.String()),
 				slog.Int("attempt", attempt),
@@ -164,10 +164,27 @@ func fetchPending(ctx context.Context, conn *pgxpool.Conn) ([]pendingEvent, erro
 }
 
 func cleanup(ctx context.Context, conn *pgxpool.Conn) error {
+	var unpublished int64
+	if err := conn.QueryRow(ctx, `
+		WITH removed AS (
+			DELETE FROM outbox WHERE source = 'identity' AND occurred_at < CURRENT_TIMESTAMP - INTERVAL '3 days'
+			RETURNING published_at
+		)
+		SELECT COUNT(*) FROM removed WHERE published_at IS NULL
+	`).Scan(&unpublished); err != nil {
+		return fmt.Errorf("clean identity outbox error: %w", err)
+	}
+	if unpublished > 0 {
+		slog.Warn("identity_outbox_expired_unpublished", slog.Int64("count", unpublished))
+	}
 	statements := []string{
-		`DELETE FROM outbox WHERE published_at < CURRENT_TIMESTAMP - CASE WHEN source = 'identity' THEN INTERVAL '7 days' ELSE INTERVAL '30 days' END`,
-		`DELETE FROM inbox WHERE processed_at < CURRENT_TIMESTAMP - INTERVAL '60 days'`,
-		`DELETE FROM dead_events WHERE source = 'identity' AND failed_at < CURRENT_TIMESTAMP - INTERVAL '7 days'`,
+		`DELETE FROM outbox WHERE source <> 'identity' AND published_at < CURRENT_TIMESTAMP - INTERVAL '30 days'`,
+		`DELETE FROM inbox i
+		 WHERE processed_at < CURRENT_TIMESTAMP - INTERVAL '60 days'
+		   AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id = i.event_id AND o.published_at IS NULL)`,
+		`DELETE FROM dead_events
+		 WHERE (source = 'identity' AND occurred_at < CURRENT_TIMESTAMP - INTERVAL '6 days')
+		    OR (source <> 'identity' AND failed_at < CURRENT_TIMESTAMP - INTERVAL '30 days')`,
 	}
 	for _, statement := range statements {
 		if _, err := conn.Exec(ctx, statement); err != nil {

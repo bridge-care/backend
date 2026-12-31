@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	identityRetention = 7 * 24 * time.Hour
-	defaultRetention  = 30 * 24 * time.Hour
-	consumerAckWait   = 45 * time.Second
-	consumerRetryWait = 2 * time.Second
-	natsSetupTimeout  = 10 * time.Second
+	identityRetention  = 3 * 24 * time.Hour
+	defaultRetention   = 30 * 24 * time.Hour
+	consumerAckWait    = 45 * time.Second
+	consumerRetryWait  = 2 * time.Second
+	natsSetupTimeout   = 10 * time.Second
+	natsPublishTimeout = 10 * time.Second
 )
 
 type NATSBus struct {
@@ -60,8 +61,10 @@ func (b *NATSBus) Publish(ctx context.Context, event Event, _ int) error {
 	if !b.Healthy() {
 		return ErrBrokerUnavailable
 	}
+	ctx, cancel := context.WithTimeout(ctx, natsPublishTimeout)
+	defer cancel()
 	if err := b.ensureStream(ctx, event.Source); err != nil {
-		return err
+		return b.publishFailure(err)
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
@@ -69,9 +72,16 @@ func (b *NATSBus) Publish(ctx context.Context, event Event, _ int) error {
 	}
 	if _, err := b.js.Publish(ctx, event.Subject(), data, jetstream.WithMsgID(event.ID.String())); err != nil {
 		b.forgetStream(event.Source)
-		return fmt.Errorf("publish event %s error: %w", event.Subject(), err)
+		return b.publishFailure(fmt.Errorf("publish event %s error: %w", event.Subject(), err))
 	}
 	return nil
+}
+
+func (b *NATSBus) publishFailure(err error) error {
+	if !b.Healthy() {
+		return fmt.Errorf("%w: %w", ErrBrokerUnavailable, err)
+	}
+	return err
 }
 
 func (b *NATSBus) Consume(ctx context.Context, processor *Processor, sub Subscription) {
@@ -153,8 +163,9 @@ func deliver(ctx context.Context, processor *Processor, sub Subscription, msg je
 
 func (b *NATSBus) ensureStream(ctx context.Context, source string) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.streams[source] {
+	ready := b.streams[source]
+	b.mu.Unlock()
+	if ready {
 		return nil
 	}
 	retention := defaultRetention
@@ -169,7 +180,9 @@ func (b *NATSBus) ensureStream(ctx context.Context, source string) error {
 	}); err != nil {
 		return fmt.Errorf("ensure stream %s error: %w", streamName(source), err)
 	}
+	b.mu.Lock()
 	b.streams[source] = true
+	b.mu.Unlock()
 	return nil
 }
 

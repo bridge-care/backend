@@ -54,6 +54,9 @@ func Append(ctx context.Context, tx pgx.Tx, source, name, aggregateID string, da
 	if err != nil {
 		return fmt.Errorf("marshal trace context error: %w", err)
 	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, source+":"+aggregateID); err != nil {
+		return fmt.Errorf("lock event aggregate %s error: %w", subject(source, name), err)
+	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO outbox (id, source, name, aggregate_id, payload, trace_context)
 		VALUES ($1, $2, $3, $4, $5, $6)
