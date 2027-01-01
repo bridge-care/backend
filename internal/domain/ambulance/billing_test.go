@@ -15,6 +15,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 )
 
 type recoveringGateway struct{ calls atomic.Int32 }
@@ -28,6 +29,7 @@ func (g *recoveringGateway) CreateTransaction(_ context.Context, req *payment.Cr
 
 func TestBillingRetryRecoversSingleAmbulancePayment(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := t.Context()
 	id := insertArrivalRequest(t, env, 0)
 	testutil.CopyIdentityFixtures(t, env)

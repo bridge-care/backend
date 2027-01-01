@@ -55,9 +55,7 @@ func (r *Repository) GetDoctorProvider(ctx context.Context, doctorID uuid.UUID) 
 
 func (r *Repository) GetCustomerContact(ctx context.Context, userID uuid.UUID) (*CustomerContact, error) {
 	var c CustomerContact
-	err := identitycopy.WaitForRow(ctx, func(ctx context.Context) error {
-		return r.pool.QueryRow(ctx, `SELECT full_name, email, phone_number FROM consultation_users WHERE id = $1`, userID).Scan(&c.FullName, &c.Email, &c.Phone)
-	})
+	err := identitycopy.WaitForRow(ctx, r.pool, `SELECT full_name, email, phone_number FROM consultation_users WHERE id = $1`, []any{userID}, &c.FullName, &c.Email, &c.Phone)
 	if err != nil {
 		return nil, fmt.Errorf("get customer contact error: %w", err)
 	}
@@ -127,12 +125,19 @@ func (r *Repository) ListDoctorSchedules(ctx context.Context, doctorID uuid.UUID
 }
 
 func (r *Repository) ReplaceDoctorSchedulesTx(ctx context.Context, doctorID uuid.UUID, items []UpsertScheduleItem, actor audit.Actor) ([]DoctorSchedule, error) {
+	const identityQuery = `SELECT 1 FROM consultation_providers WHERE id=$1`
+	if err := identitycopy.WaitForMatch(ctx, r.pool, identityQuery, doctorID); err != nil {
+		return nil, err
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin schedule tx error: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := identitycopy.RequireRow(ctx, tx, identityQuery+` FOR KEY SHARE`, doctorID); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, "DELETE FROM doctor_schedules WHERE doctor_id = $1", doctorID); err != nil {
 		return nil, fmt.Errorf("clear doctor schedules error: %w", err)
 	}
@@ -164,12 +169,19 @@ func (r *Repository) ReplaceDoctorSchedulesTx(ctx context.Context, doctorID uuid
 }
 
 func (r *Repository) CreateConsultationWithQuotaTx(ctx context.Context, c *Consultation, lockKey int64, targetJakarta time.Time) error {
+	const identityQuery = `SELECT 1 FROM consultation_users u CROSS JOIN consultation_providers p WHERE u.id=$1 AND p.id=$2`
+	if err := identitycopy.WaitForMatch(ctx, r.pool, identityQuery, c.PatientID, c.DoctorID); err != nil {
+		return err
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin consultation tx error: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := identitycopy.RequireRow(ctx, tx, identityQuery+` FOR KEY SHARE OF u,p`, c.PatientID, c.DoctorID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey); err != nil {
 		return fmt.Errorf("acquire quota lock error: %w", err)
 	}
@@ -412,6 +424,10 @@ func (r *Repository) ListConsultationsBySubject(ctx context.Context, sub authz.S
 }
 
 func (r *Repository) SaveMessage(ctx context.Context, msg *Message) error {
+	const identityQuery = `SELECT 1 FROM consultation_users WHERE id=$1`
+	if err := identitycopy.WaitForMatch(ctx, r.pool, identityQuery, msg.SenderID); err != nil {
+		return err
+	}
 	var payloadBytes []byte
 	if msg.Payload != nil {
 		payloadBytes, _ = json.Marshal(msg.Payload)
@@ -420,12 +436,17 @@ func (r *Repository) SaveMessage(ctx context.Context, msg *Message) error {
 		INSERT INTO consultation_messages (id, consultation_id, sender_id, message_type, content, payload, sent_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`
-	if _, err := r.pool.Exec(ctx, query,
-		msg.ID, msg.ConsultationID, msg.SenderID, msg.MessageType, msg.Content, payloadBytes, msg.SentAt,
-	); err != nil {
-		return fmt.Errorf("save message error: %w", err)
-	}
-	return nil
+	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := identitycopy.RequireRow(ctx, tx, identityQuery+` FOR KEY SHARE`, msg.SenderID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, query,
+			msg.ID, msg.ConsultationID, msg.SenderID, msg.MessageType, msg.Content, payloadBytes, msg.SentAt,
+		); err != nil {
+			return fmt.Errorf("save message error: %w", err)
+		}
+		return nil
+	})
 }
 
 func (r *Repository) ListMessages(ctx context.Context, consultationID uuid.UUID, limit int) ([]Message, error) {

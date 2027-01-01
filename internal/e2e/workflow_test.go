@@ -45,6 +45,10 @@ type e2eSuite struct {
 
 type stubE2ESnapGateway struct{}
 
+func (s *stubE2ESnapGateway) CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+	return s.CreateTransaction(ctx, req)
+}
+
 func (s *stubE2ESnapGateway) CreateTransaction(_ context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
 	return &payment.CreateSnapTokenResponse{
 		OrderID:     req.OrderID,
@@ -387,7 +391,7 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 	payment.NewHandler(paySvc).RegisterRoutes(r, authMW)
 	consultation.NewHandler(consSvc, hub).RegisterRoutes(r, authMW)
 
-	storage.NewHandler(storage.NewFileStorage(t.TempDir(), "/api/v1/uploads", 1<<20), storage.NewRepository(env.PGPool)).RegisterRoutes(r, authMW)
+	storage.NewHandler(storage.NewFileStorage(t.TempDir(), "/api/v1/uploads", 1<<20), storage.NewRepository(env.PGPool, consultation.NewRepository(env.PGPool))).RegisterRoutes(r, authMW)
 
 	s := &e2eSuite{env: env, router: r, serverKey: cfg.MidtransServerKey}
 	patientTok := s.loginE2EUser(t, "sarah.santoso@bridgecare.id", "E2ETestPass123!")
@@ -631,4 +635,52 @@ func waitForNormalWSClosure(t *testing.T, conn *websocket.Conn) {
 		}
 	}
 	t.Fatalf("timed out waiting for close frame 1000")
+}
+
+func TestB5CheckoutWithoutRelay(t *testing.T) {
+	s := setupE2EOrders(t)
+	patientToken := s.loginSeededPatient(t)
+	start := tomorrowJakartaHour(10)
+	doctor := uuid.MustParse("21000000-0000-0000-0000-000000000002")
+	if _, err := s.env.PGPool.Exec(t.Context(), `INSERT INTO doctor_schedules (doctor_id,day_of_week,start_time,end_time,max_quota,is_active)
+ VALUES ($1,$2,'00:00','23:59',5,true)
+ ON CONFLICT (doctor_id,day_of_week,start_time) DO UPDATE SET is_active=true`, doctor, int(start.In(time.FixedZone("Asia/Jakarta", 7*3600)).Weekday())); err != nil {
+		t.Fatal(err)
+	}
+	var orders []uuid.UUID
+	for _, tc := range []struct {
+		kind, path, idKey string
+		body              any
+	}{
+		{"BOOKING", "/api/v1/bookings", "booking_id", booking.CreateBookingRequest{HealthcareProviderID: uuid.MustParse("31000000-0000-0000-0000-000000000003"), StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta"}},
+		{"CONSULTATION", "/api/v1/consultations", "consultation_id", consultation.CreateConsultationRequest{DoctorID: doctor, ScheduledStart: &start}},
+	} {
+		rec := s.doRequest(http.MethodPost, tc.path, tc.body, patientToken)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("%s without relay: %d %s", tc.kind, rec.Code, rec.Body.String())
+		}
+		var result struct{ Data map[string]json.RawMessage }
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		var id uuid.UUID
+		if err := json.Unmarshal(result.Data[tc.idKey], &id); err != nil {
+			t.Fatal(err)
+		}
+		orders = append(orders, id)
+		var details booking.BookingPaymentDetails
+		if err := json.Unmarshal(result.Data["payment_details"], &details); err != nil || details.SnapToken == "" {
+			t.Fatalf("%s missing token: %v", tc.kind, err)
+		}
+		var version int64
+		if err := s.env.PGPool.QueryRow(t.Context(), `SELECT version FROM payment_orders WHERE order_type=$1 AND order_ref=$2 AND status='PENDING_PAYMENT'`, tc.kind, id).Scan(&version); err != nil || version != 0 {
+			t.Fatalf("%s initial version=%d: %v", tc.kind, version, err)
+		}
+	}
+	sagatest.StartRelay(t, s.env)
+	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
+		var count int
+		err := s.env.PGPool.QueryRow(ctx, `SELECT count(*) FROM payment_orders p JOIN outbox o ON o.aggregate_id=p.order_ref::text AND o.seq=p.version WHERE p.order_ref=ANY($1) AND o.name='order_changed' AND p.version>0 AND p.status='PENDING_PAYMENT'`, orders).Scan(&count)
+		return count == 2, err
+	})
 }

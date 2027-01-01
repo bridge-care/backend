@@ -29,12 +29,21 @@ type FileMetadata struct {
 	CreatedAt      time.Time
 }
 
-type Repository struct {
-	pool *pgxpool.Pool
+type AttachmentAccessChecker interface {
+	CanAccessAttachment(context.Context, uuid.UUID, authz.Subject) (bool, error)
 }
 
-func NewRepository(pool *pgxpool.Pool) *Repository {
-	return &Repository{pool: pool}
+type Repository struct {
+	pool        *pgxpool.Pool
+	attachments AttachmentAccessChecker
+}
+
+func NewRepository(pool *pgxpool.Pool, checker ...AttachmentAccessChecker) *Repository {
+	r := &Repository{pool: pool}
+	if len(checker) > 0 {
+		r.attachments = checker[0]
+	}
+	return r
 }
 
 func (r *Repository) InsertFile(ctx context.Context, meta *FileMetadata) error {
@@ -77,7 +86,10 @@ func (r *Repository) GetFileForAuthorizedUser(ctx context.Context, fileID uuid.U
 		return &meta, nil
 	}
 
-	allowed, err := r.isConsultationParticipantForFile(ctx, fileID, sub)
+	if r.attachments == nil {
+		return nil, ErrFileForbidden
+	}
+	allowed, err := r.attachments.CanAccessAttachment(ctx, fileID, sub)
 	if err != nil {
 		return nil, err
 	}
@@ -85,24 +97,6 @@ func (r *Repository) GetFileForAuthorizedUser(ctx context.Context, fileID uuid.U
 		return nil, ErrFileForbidden
 	}
 	return &meta, nil
-}
-
-func (r *Repository) isConsultationParticipantForFile(ctx context.Context, fileID uuid.UUID, sub authz.Subject) (bool, error) {
-	fileURL := "/api/v1/uploads/" + fileID.String()
-	query := `
-		SELECT EXISTS (
-			SELECT 1
-			FROM consultation_messages cm
-			JOIN consultations c ON c.id = cm.consultation_id
-			WHERE cm.payload->>'file_url' = $1
-			  AND (c.patient_id = $2 OR ($3::uuid IS NOT NULL AND c.doctor_id = $3))
-		)
-	`
-	var allowed bool
-	if err := r.pool.QueryRow(ctx, query, fileURL, sub.UserID, sub.ProviderID).Scan(&allowed); err != nil {
-		return false, fmt.Errorf("check consultation file authorization error: %w", err)
-	}
-	return allowed, nil
 }
 
 func (r *Repository) IsOwnedByUser(ctx context.Context, fileID uuid.UUID, userID uuid.UUID) (bool, error) {

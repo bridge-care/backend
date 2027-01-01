@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
@@ -239,8 +240,8 @@ func (s *Service) GetPaymentAuthorized(ctx context.Context, sub authz.Subject, o
 }
 
 func validateSnapRequest(req *CreateSnapTokenRequest) error {
-	if strings.TrimSpace(req.OrderID) == "" || req.GrossAmount.LessThanOrEqual(decimal.Zero) {
-		return fmt.Errorf("%w: order_id and positive gross_amount are required", ErrValidation)
+	if strings.TrimSpace(req.OrderID) == "" || req.PatientID == uuid.Nil || req.GrossAmount.LessThanOrEqual(decimal.Zero) {
+		return fmt.Errorf("%w: order_id, patient_id and positive gross_amount are required", ErrValidation)
 	}
 	if !req.GrossAmount.Equal(req.GrossAmount.Round(0)) {
 		return fmt.Errorf("%w: gross_amount must be a whole number of rupiah", ErrValidation)

@@ -20,8 +20,8 @@ type Payment struct {
 	Currency           string          `json:"currency"`
 	PaymentType        *string         `json:"payment_type,omitempty"`
 	TransactionStatus  string          `json:"transaction_status"`
-	PaymentToken       *string         `json:"payment_token,omitempty"`
-	RedirectURL        *string         `json:"redirect_url,omitempty"`
+	PaymentToken       *string         `json:"payment_token"`
+	RedirectURL        *string         `json:"redirect_url"`
 	SettlementTime     *time.Time      `json:"settlement_time,omitempty"`
 	ExpiryTime         time.Time       `json:"expiry_time"`
 	CreatedAt          time.Time       `json:"created_at"`

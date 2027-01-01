@@ -228,6 +228,24 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 	if recBusyUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), ambulance.UpdateFleetRequest{OperationalStatus: &maint}, adminTok); recBusyUpd.Code != http.StatusConflict {
 		t.Fatalf("expected 409 refusing status change on DISPATCHED fleet, got %d", recBusyUpd.Code)
 	}
+	missingDriver := uuid.NewString()
+	for _, tc := range []struct {
+		id     uuid.UUID
+		status int
+		code   string
+	}{
+		{uuid.New(), http.StatusNotFound, "NOT_FOUND"},
+		{fleetEnv.Data.ID, http.StatusConflict, "CONFLICT"},
+	} {
+		started := time.Now()
+		rec := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+tc.id.String(), ambulance.UpdateFleetRequest{DriverID: &missingDriver}, adminTok)
+		elapsed := time.Since(started)
+		var got response.ErrorEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != tc.status || got.Error.Code != tc.code || elapsed >= 1500*time.Millisecond {
+			t.Errorf("expected %d %s without waiting for driver: got %d %s in %v: %v", tc.status, tc.code, rec.Code, rec.Body.String(), elapsed, err)
+		}
+	}
+
 	dupPlate := "B 1122 EM"
 	_, _ = env.PGPool.Exec(ctx, `UPDATE ambulance_fleets SET operational_status = 'AVAILABLE' WHERE id = $1`, fleetEnv.Data.ID)
 	if recDupFleet := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), ambulance.UpdateFleetRequest{VehiclePlateNumber: &dupPlate}, adminTok); recDupFleet.Code != http.StatusConflict {

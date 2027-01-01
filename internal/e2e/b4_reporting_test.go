@@ -262,9 +262,7 @@ func (s *metricsSender) SendDevice(context.Context, string, string, string, map[
 
 func TestBookingCreationAuditedInOrderTransaction(t *testing.T) {
 	s := setupE2EOrders(t)
-	cfg := &config.Config{}
-	pay := payment.NewService(payment.NewRepository(s.env.PGPool), cfg, s.env.RedisClient)
-	book := booking.NewService(booking.NewRepository(s.env.PGPool), s.env.RedisClient, pay)
+	book := booking.NewService(booking.NewRepository(s.env.PGPool), s.env.RedisClient, &stubE2ESnapGateway{})
 	book.SetAuditLogger(audit.NewAuditService(s.env.PGPool, "booking"))
 	start := tomorrowJakartaHour(12)
 	res, err := book.CreateBooking(t.Context(), sagaPatient, &booking.CreateBookingRequest{HealthcareProviderID: sagaProvider, StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "alamat privat"})

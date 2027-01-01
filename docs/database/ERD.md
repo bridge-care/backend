@@ -28,13 +28,13 @@ Migrasi `000012_create_identity_copies` membuat enam tabel tanpa FK ke identity.
 | `consultation_providers` | `healthcare_providers` | `user_id`, `is_verified`, `hourly_rate` |
 | `consultation_files` | `uploaded_files` | `uploader_id` |
 
-Kolom salinan memakai tipe dan panjang kolom sumber. Kedua salinan provider memiliki indeks `user_id`. Pencarian substring tetap memakai `ILIKE` tanpa ekstensi tambahan. FK pada tabel transaksi lama tetap berlaku hingga B5.
+Kolom salinan memakai tipe dan panjang kolom sumber. Kedua salinan provider memiliki indeks `user_id`. Pencarian substring tetap memakai `ILIKE` tanpa ekstensi tambahan.
 
 ## Saga pembayaran
 
 Migrasi `000013_payment_saga` menambah salinan `payment_orders` milik payment. PK `(order_type, order_ref)` mengidentifikasi pesanan; kolom lainnya adalah `patient_id`, `status`, `amount`, `refund_reason`, `paid_at`, `version`, dan `updated_at`. Pengisian awal memakai batas sequence outbox saat tabel sumber dikunci. Konsumen hanya menerima versi lebih tinggi.
 
-`payments` menyimpan `patient_id`, waktu pengiriman settlement, `settlement_retry_count`, serta penanda pengambilan hak menerbitkan token. Booking, consultation, dan ambulance menyimpan `paid_at` dan `refund_reason`. Ambulans juga menyimpan `billing_status`, `billing_attempts`, dan `billing_next_attempt_at`. FK lama tetap berlaku sampai B5.
+`payments` menyimpan `patient_id`, waktu pengiriman settlement, `settlement_retry_count`, serta penanda pengambilan hak menerbitkan token. Booking, consultation, dan ambulance menyimpan `paid_at` dan `refund_reason`. Ambulans juga menyimpan `billing_status`, `billing_attempts`, dan `billing_next_attempt_at`.
 
 `paid_at` menandakan settlement sudah diterapkan oleh domain pesanan. Migrasi membiarkannya kosong pada pesanan yang masih menunggu pembayaran, kedaluwarsa, atau batal, dan perjalanan yang baru tiba di rumah sakit. Payment mengirim ulang settlement saat salinan belum memiliki `paid_at`. Untuk payment lama berstatus `SETTLEMENT` atau `CAPTURE` tanpa `settlement_time`, migrasi memakai `updated_at` sebelum perubahan `patient_id`.
 
@@ -44,6 +44,12 @@ Migrasi `000013_payment_saga` menambah salinan `payment_orders` milik payment. P
 
 Migrasi `000014` mengisi `reporting_orders`, `reporting_providers`, `reporting_fleets`, dan `reporting_ledger` dari tabel asal dengan batas versi outbox. Indeks `(order_type, status)` mendukung hitungan status pesanan. `ambulance_requests.billing_audited` mencegah audit penerbitan tagihan ganda saat percobaan ulang atau settlement. `notification_users` menyimpan email dan status aktif; `notification_orders` menyimpan kode dan pemilik pesanan. `notification_deliveries` unik per jenis, referensi pesanan, kejadian, dan kanal. Indeks parsial mendukung pengambilan antrean `PENDING`. `notification_push_receipts` menyimpan perangkat yang sudah menerima pengiriman. Data lama tidak dimasukkan ke antrean. `audit_logs.event_id` unik dan nullable agar baris lama tetap utuh.
 
+## Batas FK lintas layanan
+
+Migrasi `000015` melepas 16 FK lintas layanan tanpa menghapus data atau indeks. Booking, consultation, ambulance, dan notification memeriksa referensi terhadap salinan identity sendiri. Checkout membuat baris `payment_orders` versi 0 dari permintaan layanan pesanan yang dipercaya bila salinan belum tersedia. Event `order_changed` menggantikannya saat versi event lebih tinggi. Reservasi menolak pasien yang berbeda atau pesanan yang sudah batal, kedaluwarsa, atau masuk alur refund. `audit_logs.user_id` dan `notification_logs.user_id` menyimpan ID historis tanpa FK ke `users`. FK dalam satu layanan, termasuk `uploaded_files.uploader_id`, tetap berlaku. Rollback mengembalikan FK dengan `NOT VALID` serta aturan `ON DELETE` semula.
+
+Pada diagram, garis bertanda `logical_` menghubungkan ID yang tidak lagi memakai FK. Kamus data dan DDL di bawah tetap memakai `FK` untuk constraint di dalam layanan.
+
 ## 2. Diagram Hubungan Entitas (ERD) per Proses Bisnis
 
 ### 2.1 Diagram Global Seluruh Domain Sistem
@@ -51,31 +57,31 @@ Migrasi `000014` mengisi `reporting_orders`, `reporting_providers`, `reporting_f
 erDiagram
     USERS ||--o| USER_PROFILES : owns
     USERS ||--o| HEALTHCARE_PROVIDERS : registers_as
-    USERS ||--o{ HOME_CARE_BOOKINGS : requests
-    USERS ||--o{ CONSULTATIONS : attends
-    USERS ||--o{ AMBULANCE_REQUESTS : initiates
-    USERS ||--o{ AMBULANCE_FLEETS : drives
-    USERS ||--o{ CONSULTATION_MESSAGES : writes
+    USERS ||--o{ HOME_CARE_BOOKINGS : logical_requests
+    USERS ||--o{ CONSULTATIONS : logical_attends
+    USERS ||--o{ AMBULANCE_REQUESTS : logical_initiates
+    USERS ||--o{ AMBULANCE_FLEETS : logical_drives
+    USERS ||--o{ CONSULTATION_MESSAGES : logical_writes
     USERS ||--o{ UPLOADED_FILES : uploads
 
-    HEALTHCARE_PROVIDERS ||--o{ PROVIDER_SERVICES : offers
-    HEALTHCARE_PROVIDERS ||--o{ DOCTOR_SCHEDULES : defines
+    HEALTHCARE_PROVIDERS ||--o{ PROVIDER_SERVICES : logical_offers
+    HEALTHCARE_PROVIDERS ||--o{ DOCTOR_SCHEDULES : logical_defines
     SERVICE_CATALOGS ||--o{ PROVIDER_SERVICES : categorized_in
 
-    HEALTHCARE_PROVIDERS ||--o{ HOME_CARE_BOOKINGS : assigned_to
+    HEALTHCARE_PROVIDERS ||--o{ HOME_CARE_BOOKINGS : logical_assigned_to
     SERVICE_CATALOGS ||--o{ HOME_CARE_BOOKINGS : includes_service
     HOME_CARE_BOOKINGS ||--o| HOME_CARE_ACTION_SUMMARIES : summarizes
-    HEALTHCARE_PROVIDERS ||--o{ HOME_CARE_ACTION_SUMMARIES : records
-    HEALTHCARE_PROVIDERS ||--o{ CONSULTATIONS : provides
+    HEALTHCARE_PROVIDERS ||--o{ HOME_CARE_ACTION_SUMMARIES : logical_records
+    HEALTHCARE_PROVIDERS ||--o{ CONSULTATIONS : logical_provides
 
     CONSULTATIONS ||--o{ CONSULTATION_MESSAGES : contains
 
     AMBULANCE_FLEETS ||--o{ AMBULANCE_TELEMETRY_LOCATIONS : emits
     AMBULANCE_FLEETS ||--o{ AMBULANCE_REQUESTS : dispatched_for
 
-    HOME_CARE_BOOKINGS ||--o| PAYMENTS : billed_in
-    CONSULTATIONS ||--o| PAYMENTS : billed_in
-    AMBULANCE_REQUESTS ||--o| PAYMENTS : billed_in
+    HOME_CARE_BOOKINGS ||--o| PAYMENTS : logical_billed_in
+    CONSULTATIONS ||--o| PAYMENTS : logical_billed_in
+    AMBULANCE_REQUESTS ||--o| PAYMENTS : logical_billed_in
 
     PAYMENTS ||--o{ FINANCIAL_LEDGER_ENTRIES : reconciles
     PAYMENTS ||--o{ PAYMENT_WEBHOOK_EVENTS : verifies
@@ -137,7 +143,7 @@ erDiagram
 
     DOCTOR_SCHEDULES {
         uuid id PK
-        uuid doctor_id FK
+        uuid doctor_id
         smallint day_of_week
         time start_time
         time end_time
@@ -159,7 +165,7 @@ erDiagram
     }
 
     PROVIDER_SERVICES {
-        uuid provider_id PK, FK
+        uuid provider_id PK
         uuid service_id PK, FK
         numeric custom_rate
         timestamptz created_at
@@ -167,8 +173,8 @@ erDiagram
 
     USERS ||--o| USER_PROFILES : profile_details
     USERS ||--o| HEALTHCARE_PROVIDERS : provider_credentials
-    HEALTHCARE_PROVIDERS ||--o{ PROVIDER_SERVICES : provides
-    HEALTHCARE_PROVIDERS ||--o{ DOCTOR_SCHEDULES : defines
+    HEALTHCARE_PROVIDERS ||--o{ PROVIDER_SERVICES : logical_provides
+    HEALTHCARE_PROVIDERS ||--o{ DOCTOR_SCHEDULES : logical_defines
     SERVICE_CATALOGS ||--o{ PROVIDER_SERVICES : associates
 ```
 
@@ -179,16 +185,16 @@ Mengatur reservasi layanan home care dengan keterikatan ke katalog tindakan medi
 
 ```mermaid
 erDiagram
-    USERS ||--o{ HOME_CARE_BOOKINGS : places_order
-    HEALTHCARE_PROVIDERS ||--o{ HOME_CARE_BOOKINGS : renders_service
+    USERS ||--o{ HOME_CARE_BOOKINGS : logical_places_order
+    HEALTHCARE_PROVIDERS ||--o{ HOME_CARE_BOOKINGS : logical_renders_service
     SERVICE_CATALOGS ||--o{ HOME_CARE_BOOKINGS : applies_service
     HOME_CARE_BOOKINGS ||--o| HOME_CARE_ACTION_SUMMARIES : summarizes
-    HOME_CARE_BOOKINGS ||--o| PAYMENTS : generates_invoice
+    HOME_CARE_BOOKINGS ||--o| PAYMENTS : logical_generates_invoice
 
     HOME_CARE_ACTION_SUMMARIES {
         uuid id PK
         uuid booking_id FK, UK
-        uuid healthcare_provider_id FK
+        uuid healthcare_provider_id
         string blood_pressure
         smallint heart_rate_bpm
         numeric temperature_celsius
@@ -203,8 +209,8 @@ erDiagram
     HOME_CARE_BOOKINGS {
         uuid id PK
         string booking_code UK
-        uuid patient_id FK
-        uuid healthcare_provider_id FK
+        uuid patient_id
+        uuid healthcare_provider_id
         uuid service_id FK
         tstzrange booking_period
         text service_address
@@ -220,7 +226,7 @@ erDiagram
     PAYMENTS {
         uuid id PK
         string order_id UK
-        uuid booking_id FK
+        uuid booking_id
         numeric gross_amount
         payment_gateway_status_enum transaction_status
         timestamptz expiry_time
@@ -234,16 +240,16 @@ Mengelola sesi konsultasi dokter, batas durasi 30 menit, riwayat percakapan, dan
 
 ```mermaid
 erDiagram
-    USERS ||--o{ CONSULTATIONS : consults_as_patient
-    HEALTHCARE_PROVIDERS ||--o{ CONSULTATIONS : consults_as_doctor
+    USERS ||--o{ CONSULTATIONS : logical_consults_as_patient
+    HEALTHCARE_PROVIDERS ||--o{ CONSULTATIONS : logical_consults_as_doctor
     CONSULTATIONS ||--o{ CONSULTATION_MESSAGES : contains_chats
-    CONSULTATIONS ||--o| PAYMENTS : generates_invoice
+    CONSULTATIONS ||--o| PAYMENTS : logical_generates_invoice
 
     CONSULTATIONS {
         uuid id PK
         string consultation_code UK
-        uuid patient_id FK
-        uuid doctor_id FK
+        uuid patient_id
+        uuid doctor_id
         timestamptz scheduled_start
         timestamptz actual_started_at
         timestamptz actual_ended_at
@@ -259,7 +265,7 @@ erDiagram
     CONSULTATION_MESSAGES {
         uuid id PK
         uuid consultation_id FK
-        uuid sender_id FK
+        uuid sender_id
         string message_type
         text content
         jsonb payload
@@ -274,17 +280,17 @@ Mengalokasikan armada secara atomik via `FOR UPDATE SKIP LOCKED` dan mencatat je
 
 ```mermaid
 erDiagram
-    USERS ||--o{ AMBULANCE_FLEETS : driver_assignment
-    USERS ||--o{ AMBULANCE_REQUESTS : caller_patient
+    USERS ||--o{ AMBULANCE_FLEETS : logical_driver_assignment
+    USERS ||--o{ AMBULANCE_REQUESTS : logical_caller_patient
     AMBULANCE_FLEETS ||--o{ AMBULANCE_TELEMETRY_LOCATIONS : location_stream
     AMBULANCE_FLEETS ||--o{ AMBULANCE_REQUESTS : assigned_vehicle
-    AMBULANCE_REQUESTS ||--o| PAYMENTS : generates_bill
+    AMBULANCE_REQUESTS ||--o| PAYMENTS : logical_generates_bill
 
     AMBULANCE_FLEETS {
         uuid id PK
         string vehicle_plate_number UK
         string model_name
-        uuid driver_id FK, UK
+        uuid driver_id UK
         ambulance_operational_status_enum operational_status
         boolean is_active
         geometry current_location
@@ -307,7 +313,7 @@ erDiagram
     AMBULANCE_REQUESTS {
         uuid id PK
         string request_code UK
-        uuid patient_id FK
+        uuid patient_id
         uuid assigned_fleet_id FK
         text pickup_address
         numeric pickup_latitude
@@ -350,9 +356,9 @@ erDiagram
     PAYMENTS {
         uuid id PK
         string order_id UK
-        uuid booking_id FK
-        uuid consultation_id FK
-        uuid ambulance_request_id FK
+        uuid booking_id
+        uuid consultation_id
+        uuid ambulance_request_id
         numeric gross_amount
         string currency
         string payment_type
@@ -474,7 +480,7 @@ Tabel pivoting many-to-many antara mitra medis dan tindakan layanan. Murni mengg
 
 | Nama Kolom | Tipe Data | Nullable | Nilai Default | Atribut & Constraint | Keterangan Fungsional |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `provider_id` | `UUID` | No | - | PK Bagian 1, FK `healthcare_providers(id)` | Kunci asing mitra medis |
+| `provider_id` | `UUID` | No | - | PK Bagian 1, referensi logis nakes | Kunci asing mitra medis |
 | `service_id` | `UUID` | No | - | PK Bagian 2, FK `service_catalogs(id)` | Kunci asing tindakan layanan |
 | `custom_rate` | `NUMERIC(12, 2)`| Yes | - | - | Penyesuaian tarif per mitra |
 | `created_at` | `TIMESTAMPTZ` | No | `CURRENT_TIMESTAMP` | - | Waktu asosiasi dibentuk |
@@ -491,8 +497,8 @@ Mencatat pesanan reservasi paramedis ke rumah dengan proteksi exclusion constrai
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier internal pesanan |
 | `booking_code` | `VARCHAR(64)` | No | - | Unique Index | Kode bisnis (`HC-YYYYMMDD-XXXX`) |
-| `patient_id` | `UUID` | No | - | FK `users(id)`, Index | Pasien pemesan layanan |
-| `healthcare_provider_id`| `UUID` | No | - | FK `healthcare_providers(id)` | Tenaga medis yang ditugaskan |
+| `patient_id` | `UUID` | No | - | Referensi logis pengguna, Index | Pasien pemesan layanan |
+| `healthcare_provider_id`| `UUID` | No | - | Referensi logis nakes | Tenaga medis yang ditugaskan |
 | `service_id` | `UUID` | Yes | - | FK `service_catalogs(id)` | Tindakan layanan yang dipesan |
 | `booking_period` | `TSTZRANGE` | No | - | GiST Exclusion Constraint | Rentang waktu mulai s/d selesai |
 | `service_address` | `TEXT` | No | - | - | Alamat tujuan tindakan medis |
@@ -513,8 +519,8 @@ Mengelola sesi telekonsultasi dokter secara real-time.
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik sesi telekonsultasi |
 | `consultation_code` | `VARCHAR(64)` | No | - | Unique Index | Kode bisnis (`TC-YYYYMMDD-XXXX`) |
-| `patient_id` | `UUID` | No | - | FK `users(id)`, Index | Pasien peserta sesi |
-| `doctor_id` | `UUID` | No | - | FK `healthcare_providers(id)` | Dokter penyedia telekonsultasi |
+| `patient_id` | `UUID` | No | - | Referensi logis pengguna, Index | Pasien peserta sesi |
+| `doctor_id` | `UUID` | No | - | Referensi logis nakes | Dokter penyedia telekonsultasi |
 | `scheduled_start` | `TIMESTAMPTZ` | Yes | - | - | Waktu reservasi jadwal mulai |
 | `actual_started_at` | `TIMESTAMPTZ` | Yes | - | - | Waktu koneksi WebSocket aktif pertama |
 | `actual_ended_at` | `TIMESTAMPTZ` | Yes | - | - | Waktu sesi diterminasi sistem |
@@ -535,7 +541,7 @@ Menyimpan riwayat teks dan metadata frame komunikasi sesi telekonsultasi.
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik rekaman pesan |
 | `consultation_id` | `UUID` | No | - | FK `consultations(id)` ON DELETE CASCADE | Sesi konsultasi pemilik pesan |
-| `sender_id` | `UUID` | No | - | FK `users(id)` | Penulis pesan |
+| `sender_id` | `UUID` | No | - | Referensi logis pengguna | Penulis pesan |
 | `message_type` | `VARCHAR(32)` | No | `'TEXT'` | - | Tipe konten (`TEXT`, `FILE`, `SYSTEM`) |
 | `content` | `TEXT` | No | - | - | Isi pesan percakapan |
 | `payload` | `JSONB` | Yes | - | - | Metadata lampiran atau sinyal |
@@ -551,7 +557,7 @@ Menyimpan data fisik kendaraan armada ambulans dan status operasional.
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik unit ambulans |
 | `vehicle_plate_number` | `VARCHAR(32)` | No | - | Unique Index | Nomor plat kendaraan bermotor |
 | `model_name` | `VARCHAR(128)`| No | - | - | Tipe dan jenis armada |
-| `driver_id` | `UUID` | No | - | FK `users(id)`, Unique | Pengemudi yang ditugaskan |
+| `driver_id` | `UUID` | No | - | Referensi logis pengguna, Unique | Pengemudi yang ditugaskan |
 | `operational_status` | `ambulance_operational_status_enum`| No| `'OFF_DUTY'`| Index | Status operasional ketersediaan |
 | `is_active` | `BOOLEAN` | No | `TRUE` | Index | Status kelaikan operasional |
 | `current_location` | `GEOMETRY(Point, 4326)`| Yes| - | Spatial Index GIST | Titik koordinat statis terakhir |
@@ -584,7 +590,7 @@ Menyimpan transaksi panggilan ambulans darurat dan armada terpilih.
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik panggilan darurat |
 | `request_code` | `VARCHAR(64)` | No | - | Unique Index | Kode bisnis (`AMB-YYYYMMDD-XXXX`) |
-| `patient_id` | `UUID` | No | - | FK `users(id)` | Pasien pemanggil darurat |
+| `patient_id` | `UUID` | No | - | Referensi logis pengguna | Pasien pemanggil darurat |
 | `assigned_fleet_id` | `UUID` | Yes | - | FK `ambulance_fleets(id)` | Unit armada yang dialokasikan |
 | `pickup_address` | `TEXT` | No | - | - | Alamat penjemputan |
 | `pickup_latitude` | `NUMERIC(10, 7)`| No | - | - | Koordinat lintang penjemputan |
@@ -609,9 +615,9 @@ Mencatat tagihan pembayaran, token Midtrans, dan status pelunasan transaksi.
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik rekaman pembayaran |
 | `order_id` | `VARCHAR(128)`| No | - | Unique Index | Nomor order rujukan payment gateway |
-| `booking_id` | `UUID` | Yes | - | FK `home_care_bookings(id)` | Relasi transaksi home care |
-| `consultation_id`| `UUID` | Yes | - | FK `consultations(id)` | Relasi transaksi telekonsultasi |
-| `ambulance_request_id`| `UUID` | Yes | - | FK `ambulance_requests(id)` | Relasi transaksi ambulans |
+| `booking_id` | `UUID` | Yes | - | Referensi logis pesanan booking | Relasi transaksi home care |
+| `consultation_id`| `UUID` | Yes | - | Referensi logis pesanan konsultasi | Relasi transaksi telekonsultasi |
+| `ambulance_request_id`| `UUID` | Yes | - | Referensi logis pesanan ambulans | Relasi transaksi ambulans |
 | `gross_amount` | `NUMERIC(12, 2)`| No | - | - | Total tagihan wajib bayar |
 | `currency` | `VARCHAR(8)` | No | `'IDR'` | - | Mata uang pembayaran |
 | `payment_type` | `VARCHAR(64)` | Yes | - | - | Metode bayar |
@@ -669,7 +675,7 @@ Menyimpan tanda vital pasien dan resume tindakan medis kunjungan home care.
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik resume kunjungan |
 | `booking_id` | `UUID` | No | - | Unique Index, FK `home_care_bookings(id)` ON DELETE CASCADE | Reservasi home care terkait |
-| `healthcare_provider_id` | `UUID` | No | - | Index, FK `healthcare_providers(id)` | Tenaga kesehatan pencatat resume |
+| `healthcare_provider_id` | `UUID` | No | - | Index, Referensi logis nakes | Tenaga kesehatan pencatat resume |
 | `blood_pressure` | `VARCHAR(20)` | No | - | - | Pengukuran tekanan darah (contoh: `120/80 mmHg`) |
 | `heart_rate_bpm` | `SMALLINT` | No | - | `CHECK (1..300)` | Detak nadi per menit |
 | `temperature_celsius` | `NUMERIC(4, 1)` | No | - | `CHECK (30.0..45.0)` | Suhu tubuh dalam Celcius |
@@ -688,7 +694,7 @@ Menyimpan jadwal praktik mingguan dan batas kuota sesi dokter.
 | Nama Kolom | Tipe Data | Nullable | Nilai Default | Atribut & Constraint | Keterangan Fungsional |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | No | `uuid_generate_v4()` | Primary Key | Identifier unik jadwal dokter |
-| `doctor_id` | `UUID` | No | - | Index, FK `healthcare_providers(id)` ON DELETE CASCADE | Dokter pemilik jadwal praktik |
+| `doctor_id` | `UUID` | No | - | Index, Referensi logis dokter | Dokter pemilik jadwal praktik |
 | `day_of_week` | `SMALLINT` | No | - | `CHECK (0..6)` | Indeks hari mingguan (`0`=Minggu .. `6`=Sabtu) |
 | `start_time` | `TIME` | No | - | Unique Komposit | Jam mulai sesi praktik |
 | `end_time` | `TIME` | No | - | `CHECK (end_time > start_time)` | Jam berakhir sesi praktik |
@@ -892,7 +898,6 @@ CREATE TABLE provider_services (
     custom_rate NUMERIC(12, 2),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (provider_id, service_id),
-    CONSTRAINT fk_provider_services_provider FOREIGN KEY (provider_id) REFERENCES healthcare_providers (id) ON DELETE CASCADE,
     CONSTRAINT fk_provider_services_service FOREIGN KEY (service_id) REFERENCES service_catalogs (id) ON DELETE CASCADE
 );
 
@@ -912,8 +917,6 @@ CREATE TABLE home_care_bookings (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_bookings_code UNIQUE (booking_code),
-    CONSTRAINT fk_bookings_patient FOREIGN KEY (patient_id) REFERENCES users (id),
-    CONSTRAINT fk_bookings_provider FOREIGN KEY (healthcare_provider_id) REFERENCES healthcare_providers (id),
     CONSTRAINT fk_bookings_service FOREIGN KEY (service_id) REFERENCES service_catalogs (id),
     CONSTRAINT exclude_provider_overlapping_confirmed_bookings EXCLUDE USING gist (
         healthcare_provider_id WITH =,
@@ -936,9 +939,7 @@ CREATE TABLE consultations (
     prescription_data JSONB,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT uq_consultations_code UNIQUE (consultation_code),
-    CONSTRAINT fk_consultations_patient FOREIGN KEY (patient_id) REFERENCES users (id),
-    CONSTRAINT fk_consultations_doctor FOREIGN KEY (doctor_id) REFERENCES healthcare_providers (id)
+    CONSTRAINT uq_consultations_code UNIQUE (consultation_code)
 );
 
 CREATE TABLE consultation_messages (
@@ -949,8 +950,7 @@ CREATE TABLE consultation_messages (
     content TEXT NOT NULL,
     payload JSONB,
     sent_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_messages_consultation FOREIGN KEY (consultation_id) REFERENCES consultations (id) ON DELETE CASCADE,
-    CONSTRAINT fk_messages_sender FOREIGN KEY (sender_id) REFERENCES users (id)
+    CONSTRAINT fk_messages_consultation FOREIGN KEY (consultation_id) REFERENCES consultations (id) ON DELETE CASCADE
 );
 
 CREATE TABLE ambulance_fleets (
@@ -967,8 +967,7 @@ CREATE TABLE ambulance_fleets (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_ambulance_plate UNIQUE (vehicle_plate_number),
-    CONSTRAINT uq_ambulance_driver UNIQUE (driver_id),
-    CONSTRAINT fk_ambulance_driver FOREIGN KEY (driver_id) REFERENCES users (id)
+    CONSTRAINT uq_ambulance_driver UNIQUE (driver_id)
 );
 
 CREATE TABLE ambulance_telemetry_locations (
@@ -1000,7 +999,6 @@ CREATE TABLE ambulance_requests (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_ambulance_request_code UNIQUE (request_code),
-    CONSTRAINT fk_requests_patient FOREIGN KEY (patient_id) REFERENCES users (id),
     CONSTRAINT fk_requests_fleet FOREIGN KEY (assigned_fleet_id) REFERENCES ambulance_fleets (id)
 );
 
@@ -1021,9 +1019,6 @@ CREATE TABLE payments (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_payments_order UNIQUE (order_id),
-    CONSTRAINT fk_payments_booking FOREIGN KEY (booking_id) REFERENCES home_care_bookings (id),
-    CONSTRAINT fk_payments_consultation FOREIGN KEY (consultation_id) REFERENCES consultations (id),
-    CONSTRAINT fk_payments_ambulance FOREIGN KEY (ambulance_request_id) REFERENCES ambulance_requests (id),
     CONSTRAINT chk_payments_single_target CHECK (
         (booking_id IS NOT NULL)::int +
         (consultation_id IS NOT NULL)::int +
@@ -1067,8 +1062,7 @@ CREATE TABLE home_care_action_summaries (
     recorded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_action_summaries_booking FOREIGN KEY (booking_id) REFERENCES home_care_bookings (id) ON DELETE CASCADE,
-    CONSTRAINT fk_action_summaries_provider FOREIGN KEY (healthcare_provider_id) REFERENCES healthcare_providers (id)
+    CONSTRAINT fk_action_summaries_booking FOREIGN KEY (booking_id) REFERENCES home_care_bookings (id) ON DELETE CASCADE
 );
 
 CREATE UNIQUE INDEX idx_action_summaries_booking ON home_care_action_summaries (booking_id);
@@ -1083,8 +1077,7 @@ CREATE TABLE doctor_schedules (
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT uq_doctor_schedule_window UNIQUE (doctor_id, day_of_week, start_time),
-    CONSTRAINT fk_doctor_schedules_doctor FOREIGN KEY (doctor_id) REFERENCES healthcare_providers (id) ON DELETE CASCADE
+    CONSTRAINT uq_doctor_schedule_window UNIQUE (doctor_id, day_of_week, start_time)
 );
 
 CREATE TABLE ambulance_coverage_areas (

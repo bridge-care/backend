@@ -8,6 +8,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
 
 var ErrSnapUnavailable = errors.New("payment gateway is temporarily unavailable")
@@ -52,15 +54,26 @@ func (r *Repository) reserveSnap(ctx context.Context, req *CreateSnapTokenReques
 	var p *Payment
 	var acquired bool
 	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
-		patient := req.PatientID
-		if patient == uuid.Nil {
-			target := requested.target()
-			if err := tx.QueryRow(ctx, `SELECT patient_id FROM payment_orders WHERE order_type = $1 AND order_ref = $2`, target.Type, target.Ref).Scan(&patient); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return ErrValidation
-				}
-				return err
-			}
+		target := requested.target()
+		initialStatus := "PENDING_PAYMENT"
+		if target.Type == ordersaga.AmbulanceType {
+			initialStatus = "ARRIVED_HOSPITAL"
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO payment_orders (order_type,order_ref,patient_id,status,amount,version)
+          VALUES ($1,$2,$3,$4,$5,0) ON CONFLICT (order_type,order_ref) DO NOTHING`, target.Type, target.Ref, req.PatientID, initialStatus, req.GrossAmount); err != nil {
+			return err
+		}
+		var patient uuid.UUID
+		var orderStatus string
+		if err := tx.QueryRow(ctx, `SELECT patient_id,status FROM payment_orders WHERE order_type=$1 AND order_ref=$2 FOR SHARE`, target.Type, target.Ref).Scan(&patient, &orderStatus); err != nil {
+			return err
+		}
+		if req.PatientID != patient {
+			return ErrValidation
+		}
+		switch orderStatus {
+		case "CANCELLED", "EXPIRED", "REQUIRES_REFUND", "REFUNDED":
+			return ErrSnapUnavailable
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO payments (order_id, booking_id, consultation_id, ambulance_request_id, patient_id, gross_amount, expiry_time)

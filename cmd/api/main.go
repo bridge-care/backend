@@ -171,7 +171,8 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	}, pgPool)
 
 	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/api/v1/uploads", 5*1024*1024)
-	storageRepo := storage.NewRepository(pgPool)
+	consultationRepo := consultation.NewRepository(pgPool)
+	storageRepo := storage.NewRepository(pgPool, consultationRepo)
 	authService := auth.NewService(auth.NewRepository(pgPool), cfg, redisClient, signer)
 	authAudit := audit.NewAuditService(pgPool, "identity")
 	authService.SetAuditLogger(authAudit)
@@ -181,7 +182,7 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	bookingAudit := audit.NewAuditService(pgPool, "booking")
 	bookingService.SetAuditLogger(bookingAudit)
 	broker := realtime.NewBroker(redisClient)
-	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
+	consultationService := consultation.NewService(consultationRepo, redisClient, paymentService, broker, cfg)
 	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
 	go wsHub.Run()
 	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, paymentService, broker, cfg)

@@ -226,3 +226,17 @@ func assert000009Enums(ctx context.Context, t *testing.T, env *testutil.TestEnv)
 		}
 	}
 }
+
+func TestSeedRejectsUnexpectedProviderID(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := t.Context()
+	if _, err := env.PGPool.Exec(ctx, `INSERT INTO users (id,email,password_hash,full_name,phone_number,role)
+ VALUES ('20000000-0000-0000-0000-000000000002','doctor.handoko@bridgecare.id','no-login','Doctor','+6281100000002','DOCTOR');
+ INSERT INTO healthcare_providers (user_id,str_number,sip_number,specialization,hourly_rate)
+ VALUES ('20000000-0000-0000-0000-000000000002','other-str','other-sip','Doctor',150000)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SeedAll(ctx, env.PGPool); err == nil {
+		t.Fatal("seed accepted an unexpected provider ID")
+	}
+}

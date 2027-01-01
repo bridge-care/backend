@@ -79,6 +79,19 @@ func SeedAll(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := seedProviders(ctx, tx, ids, now); err != nil {
 		return err
 	}
+	if err := CopyIdentityBaseline(ctx, tx); err != nil {
+		return err
+	}
+	var referencesReady bool
+	if err := tx.QueryRow(ctx, `SELECT
+  (SELECT count(*) FROM booking_providers WHERE id IN ($1,$2,$3))=3
+  AND EXISTS (SELECT 1 FROM consultation_providers WHERE id=$1)
+  AND (SELECT count(*) FROM ambulance_users WHERE id IN ($4,$5))=2`, ids.doctorProviderID, ids.nurseProviderID, ids.physioProviderID, ids.driver1UserID, ids.driver2UserID).Scan(&referencesReady); err != nil {
+		return fmt.Errorf("check seed identity references: %w", err)
+	}
+	if !referencesReady {
+		return fmt.Errorf("seed identity references do not match expected IDs")
+	}
 	if err := seedServicesAndLinks(ctx, tx, ids, now); err != nil {
 		return err
 	}
@@ -86,9 +99,6 @@ func SeedAll(ctx context.Context, pool *pgxpool.Pool) error {
 		return err
 	}
 	if err := seedAmbulanceResources(ctx, tx, ids, now); err != nil {
-		return err
-	}
-	if err := CopyIdentityBaseline(ctx, tx); err != nil {
 		return err
 	}
 	for _, query := range []string{

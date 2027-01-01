@@ -10,6 +10,7 @@ import (
 
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 )
 
 func (r *Repository) ListAdminFleets(ctx context.Context) ([]FleetItem, error) {
@@ -47,6 +48,9 @@ func (r *Repository) ListAdminFleets(ctx context.Context) ([]FleetItem, error) {
 }
 
 func (r *Repository) CreateFleet(ctx context.Context, actor audit.Actor, driverID uuid.UUID, req *CreateFleetRequest) (*FleetItem, error) {
+	if err := r.waitForDriver(ctx, driverID); err != nil {
+		return nil, err
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -86,6 +90,20 @@ func (r *Repository) CreateFleet(ctx context.Context, actor audit.Actor, driverI
 }
 
 func (r *Repository) UpdateFleet(ctx context.Context, actor audit.Actor, id uuid.UUID, newDriverID *uuid.UUID, req *UpdateFleetRequest) (*FleetItem, error) {
+	var driverErr error
+	if newDriverID != nil {
+		currentStatus, err := scanFleetStatus(r.pool.QueryRow(ctx, fleetStatusQuery, id))
+		if err != nil {
+			return nil, err
+		}
+		if err := guardActiveFleetMutation(currentStatus, newDriverID, req); err != nil {
+			return nil, err
+		}
+		driverErr = r.waitForDriver(ctx, *newDriverID)
+		if driverErr != nil && !errors.Is(driverErr, ErrDriverInvalid) {
+			return nil, driverErr
+		}
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin update fleet tx error: %w", err)
@@ -98,6 +116,9 @@ func (r *Repository) UpdateFleet(ctx context.Context, actor audit.Actor, id uuid
 	}
 	if err := guardActiveFleetMutation(currentStatus, newDriverID, req); err != nil {
 		return nil, err
+	}
+	if driverErr != nil {
+		return nil, driverErr
 	}
 	if newDriverID != nil {
 		if _, err := r.verifyActiveDriver(ctx, tx, *newDriverID); err != nil {
@@ -158,25 +179,41 @@ func (r *Repository) DeactivateFleet(ctx context.Context, actor audit.Actor, id 
 	return &item, nil
 }
 
-func (r *Repository) verifyActiveDriver(ctx context.Context, q interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, driverID uuid.UUID) (string, error) {
-	var role, fullName string
-	err := q.QueryRow(ctx, `SELECT role::text, full_name FROM ambulance_users WHERE id = $1 AND is_active = TRUE`, driverID).Scan(&role, &fullName)
-	if err != nil || role != "AMBULANCE_DRIVER" {
-		return "", ErrDriverInvalid
+func (r *Repository) waitForDriver(ctx context.Context, driverID uuid.UUID) error {
+	err := identitycopy.WaitForMatch(ctx, r.pool, `SELECT 1 FROM ambulance_users WHERE id=$1`, driverID)
+	if errors.Is(err, identitycopy.ErrNotReady) {
+		return ErrDriverInvalid
 	}
-	return fullName, nil
+	return err
 }
 
+func (r *Repository) verifyActiveDriver(ctx context.Context, tx pgx.Tx, driverID uuid.UUID) (string, error) {
+	var fullName string
+	var valid bool
+	err := tx.QueryRow(ctx, `SELECT full_name,is_active AND role='AMBULANCE_DRIVER' FROM ambulance_users WHERE id=$1 FOR SHARE`, driverID).Scan(&fullName, &valid)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", identitycopy.ErrNotReady
+	}
+	if err == nil && !valid {
+		return "", ErrDriverInvalid
+	}
+	return fullName, err
+}
+
+const fleetStatusQuery = `SELECT operational_status::text FROM ambulance_fleets WHERE id = $1`
+
 func lockFleetStatusTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, error) {
+	return scanFleetStatus(tx.QueryRow(ctx, fleetStatusQuery+` FOR UPDATE`, id))
+}
+
+func scanFleetStatus(row pgx.Row) (string, error) {
 	var status string
-	err := tx.QueryRow(ctx, `SELECT operational_status::text FROM ambulance_fleets WHERE id = $1 FOR UPDATE`, id).Scan(&status)
+	err := row.Scan(&status)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", ErrFleetNotFound
 		}
-		return "", fmt.Errorf("lock fleet error: %w", err)
+		return "", fmt.Errorf("read fleet status error: %w", err)
 	}
 	return status, nil
 }

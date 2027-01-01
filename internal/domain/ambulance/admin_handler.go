@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/bridge-care/backend/internal/platform/adminhttp"
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/response"
 )
@@ -81,6 +82,8 @@ func handleAdminError(w http.ResponseWriter, err error) {
 		response.Error(w, 404, "NOT_FOUND", err.Error(), nil)
 	case errors.Is(err, ErrFleetBusy), errors.Is(err, ErrFleetConflict):
 		response.Error(w, 409, "CONFLICT", err.Error(), nil)
+	case errors.Is(err, identitycopy.ErrNotReady):
+		response.Error(w, 503, "SERVICE_UNAVAILABLE", "Identity data is temporarily unavailable", nil)
 	case errors.Is(err, errAdminValidation), errors.Is(err, ErrDriverInvalid):
 		response.Error(w, 422, "VALIDATION_ERROR", err.Error(), nil)
 	default:

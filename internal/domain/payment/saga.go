@@ -3,6 +3,7 @@ package payment
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -43,32 +44,38 @@ func projectOrder(kind string) events.Handler {
 			return err
 		}
 		if o.Status == "CANCELLED" || o.Status == "EXPIRED" {
-			return closeUnissued(ctx, tx, o)
+			return closePending(ctx, tx, o)
 		}
 		return nil
 	}
 }
 
-func closeUnissued(ctx context.Context, tx pgx.Tx, o ordersaga.Order) error {
+func closePending(ctx context.Context, tx pgx.Tx, o ordersaga.Order) error {
 	status := "CANCEL"
 	if o.Status == "EXPIRED" {
 		status = "EXPIRE"
 	}
-	var orderID string
-	err := tx.QueryRow(ctx, `
+	rows, err := tx.Query(ctx, `
 		UPDATE payments SET transaction_status = $3::payment_gateway_status_enum
 		WHERE CASE $1 WHEN 'BOOKING' THEN booking_id WHEN 'CONSULTATION' THEN consultation_id ELSE ambulance_request_id END = $2
-		  AND transaction_status = 'PENDING' AND payment_token IS NULL
+		  AND transaction_status = 'PENDING'
 		RETURNING order_id
-	`, o.Type, o.Ref, status).Scan(&orderID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
+	`, o.Type, o.Ref, status)
 	if err != nil {
 		return err
 	}
-	target := ordersaga.Target{OrderID: orderID, Type: o.Type, Ref: o.Ref}
-	return ordersaga.AppendPayment(ctx, tx, orderID, ordersaga.Closed, ordersaga.Closure{Target: target, Reason: o.Status})
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	slices.Sort(ids)
+	for _, orderID := range ids {
+		target := ordersaga.Target{OrderID: orderID, Type: o.Type, Ref: o.Ref}
+		if err := ordersaga.AppendPayment(ctx, tx, orderID, ordersaga.Closed, ordersaga.Closure{Target: target, Reason: o.Status}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type RefundReceipt struct {
@@ -85,22 +92,22 @@ func (s *Service) Refund(ctx context.Context, orderID, reason string) (*RefundRe
 func (s *Service) refund(ctx context.Context, orderID, reason string, actor audit.Actor) (*RefundReceipt, error) {
 	var receipt *RefundReceipt
 	err := pgx.BeginFunc(ctx, s.repo.pool, func(tx pgx.Tx) error {
+		var status string
+		projectionErr := tx.QueryRow(ctx, `SELECT o.status FROM payment_orders o JOIN payments p
+          ON o.order_ref=COALESCE(p.booking_id,p.consultation_id,p.ambulance_request_id)
+          AND o.order_type=CASE WHEN p.booking_id IS NOT NULL THEN 'BOOKING' WHEN p.consultation_id IS NOT NULL THEN 'CONSULTATION' ELSE 'AMBULANCE' END
+          WHERE p.order_id=$1 FOR UPDATE OF o`, orderID).Scan(&status)
+		if projectionErr != nil && !errors.Is(projectionErr, pgx.ErrNoRows) {
+			return projectionErr
+		}
 		p, err := s.repo.LockPaymentByOrderIDTx(ctx, tx, orderID)
 		if err != nil {
 			return err
 		}
-		if p.TransactionStatus != "SETTLEMENT" && p.TransactionStatus != "CAPTURE" {
+		if status != "REQUIRES_REFUND" || (p.TransactionStatus != "SETTLEMENT" && p.TransactionStatus != "CAPTURE") {
 			return ErrRefundNotEligible
 		}
 		target := p.target()
-		var status string
-		err = tx.QueryRow(ctx, `SELECT status FROM payment_orders WHERE order_type = $1 AND order_ref = $2 FOR UPDATE`, target.Type, target.Ref).Scan(&status)
-		if errors.Is(err, pgx.ErrNoRows) || err == nil && status != "REQUIRES_REFUND" {
-			return ErrRefundNotEligible
-		}
-		if err != nil {
-			return err
-		}
 		if _, err := tx.Exec(ctx, `UPDATE payments SET transaction_status = 'REFUND' WHERE id = $1`, p.ID); err != nil {
 			return err
 		}

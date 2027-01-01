@@ -23,6 +23,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 )
 
 func doAmbHTTP(t *testing.T, r http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
@@ -43,6 +44,7 @@ func doAmbHTTP(t *testing.T, r http.Handler, method, path string, body any, bear
 
 func TestAmbulanceHandlerEndpointsIDORAndLiveWebSocket(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
 		t.Fatalf("seed db error: %v", err)

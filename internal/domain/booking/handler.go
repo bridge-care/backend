@@ -239,6 +239,8 @@ func handleCreateBookingError(w http.ResponseWriter, err error) {
 
 func handleBookingAuthzError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, identitycopy.ErrNotReady):
+		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Identity data is temporarily unavailable", nil)
 	case errors.Is(err, ErrBookingNotFound):
 		response.Error(w, http.StatusNotFound, "BOOKING_NOT_FOUND", "Booking record not found", nil)
 	case errors.Is(err, ErrSummaryAlreadyExists):
