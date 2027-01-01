@@ -82,10 +82,7 @@ func (c *Client) enqueue(frame outboundFrame) bool {
 }
 
 func (c *Client) ReadPump(ctx context.Context) {
-	defer func() {
-		c.Hub.requestUnregister(c)
-		_ = c.Conn.Close()
-	}()
+	defer func() { _ = c.Conn.Close() }()
 
 	c.Conn.SetReadLimit(512 * 1024)
 	_ = c.Conn.SetReadDeadline(time.Now().Add(60 * time.Second))

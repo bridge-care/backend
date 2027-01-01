@@ -12,8 +12,8 @@ import (
 
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
-	"github.com/bridge-care/backend/internal/domain/consultation"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
+	"github.com/bridge-care/backend/services/consultation"
 )
 
 func TestNewPatientOrdersWaitForIdentityRelay(t *testing.T) {

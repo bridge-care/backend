@@ -30,6 +30,6 @@ State machine konsultasi antara dokter dan pasien tersinkronisasi, pasien memper
 
 Seluruh alur telah aktif dan terintegrasi pada modul produksi maupun worker latar belakang:
 
-1. Aktivasi kehadiran ganda pasien serta dokter menuju status `ACTIVE`, penulisan `actual_started_at`, serta pendaftaran batas waktu 1.740 detik dan 1.800 detik ke Redis Sorted Set tersedia pada `internal/domain/consultation/service.go`, `internal/domain/consultation/repository.go`, dan `internal/domain/consultation/websocket.go`.
+1. Aktivasi kehadiran ganda pasien serta dokter menuju status `ACTIVE`, penulisan `actual_started_at`, serta pendaftaran batas waktu 1.740 detik dan 1.800 detik ke Redis Sorted Set tersedia pada `services/consultation/service.go`, `services/consultation/repository.go`, dan `services/consultation/websocket.go`.
 2. Penjadwal Redis ZSET berinterval 1 detik pada `internal/worker/scheduler.go` menerbitkan `SESSION_WARNING` tepat satu kali melalui kunci penjaga `SET NX` dan memutuskan sesi pada batas durasi menjadi `CONSULTATION_ENDED` disertai sinyal `SESSION_TERMINATED` dan penutupan WebSocket RFC 6455 kode `1000`.
 3. Rekonsiliasi periodik 60 detik pada `internal/worker/reconciler.go` memulihkan sesi aktif ke ZSET pasca mulai ulang Redis dan mengubah sesi `PAID_WAITING_DOCTOR` yang melewati batas tunggu 10 menit menjadi `REQUIRES_REFUND` disertai pencatatan entri buku besar `CREDIT` berantai (`WAITING_ROOM_SLA_TIMEOUT`) di bawah penguncian penasihat PostgreSQL.

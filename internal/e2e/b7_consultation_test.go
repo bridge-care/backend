@@ -7,8 +7,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/bridge-care/backend/internal/domain/consultation"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
+	"github.com/bridge-care/backend/services/consultation"
 )
 
 func TestB7SplitConsultationCancelsWhenPaymentDownThenRefundsWaitingRoom(t *testing.T) {

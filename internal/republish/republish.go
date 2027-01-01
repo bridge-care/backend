@@ -10,6 +10,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/services/ambulance"
+	"github.com/bridge-care/backend/services/consultation"
 	"github.com/bridge-care/backend/services/payment"
 )
 
@@ -43,12 +44,13 @@ func Run(ctx context.Context, pool *pgxpool.Pool, only string) error {
 func runTarget(ctx context.Context, pool *pgxpool.Pool, name string) error {
 	switch name {
 	case "orders":
-		for _, store := range []ordersaga.Store{ordersaga.Booking, ordersaga.Consultation} {
-			if err := store.Republish(ctx, pool); err != nil {
-				return err
-			}
+		if err := ordersaga.Booking.Republish(ctx, pool); err != nil {
+			return err
 		}
-		return ambulance.RepublishOrders(ctx, pool)
+		if err := ambulance.RepublishOrders(ctx, pool); err != nil {
+			return err
+		}
+		return consultation.RepublishOrders(ctx, pool)
 	case "fleets":
 		return ambulance.RepublishFleets(ctx, pool)
 	case "ledger":

@@ -24,17 +24,15 @@ import (
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
-	"github.com/bridge-care/backend/internal/domain/consultation"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
-	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/platform/storage"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
-	"github.com/bridge-care/backend/internal/worker"
+	"github.com/bridge-care/backend/services/consultation"
 	"github.com/bridge-care/backend/services/payment"
 )
 
@@ -386,17 +384,19 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 	signer, verifier := tokentest.New(t)
 	authSvc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, signer)
 	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubE2ESnapGateway{})
-	broker := realtime.NewBroker(env.RedisClient)
-	consSvc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, paySvc, broker, cfg)
-	hub := consultation.NewHub(consSvc, broker, cfg.AllowedOrigins)
-	go hub.Run()
-	t.Cleanup(hub.Stop)
 
 	r := chi.NewRouter()
 	authMW := middleware.Authenticate(verifier, authSvc)
 	auth.NewHandler(authSvc, false, cfg.RefreshTokenExpiryDays).RegisterRoutes(r, authMW)
 	payment.NewHandler(paySvc).RegisterRoutes(r, authMW)
-	consultation.NewHandler(consSvc, hub).RegisterRoutes(r, authMW)
+	consultations := consultation.New(env.PGPool, env.RedisClient, cfg, authMW, paySvc)
+	consultations.Routes(r)
+	jobsCtx, stopJobs := context.WithCancel(ctx)
+	var jobs sync.WaitGroup
+	for _, job := range consultations.Jobs {
+		jobs.Go(func() { job(jobsCtx) })
+	}
+	t.Cleanup(func() { stopJobs(); jobs.Wait() })
 
 	storage.NewHandler(storage.NewFileStorage(t.TempDir(), "/api/v1/uploads", 1<<20), storage.NewRepository(env.PGPool, consultation.NewRepository(env.PGPool))).RegisterRoutes(r, authMW)
 
@@ -498,26 +498,22 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 
 	nowScore := float64(time.Now().UTC().Add(-time.Second).Unix())
 	_ = env.RedisClient.ZAdd(ctx, consultation.WarningScheduleZSetKey, goredis.Z{Score: nowScore, Member: consID.String()}).Err()
-	runner := worker.NewRunner(env.PGPool, env.RedisClient, broker)
-	runner.ProcessDueSchedules(ctx, time.Now().UTC())
 	warnEnv := waitForE2EWSEvent(t, pConn, "SESSION_WARNING")
 	if warnEnv.Event != "SESSION_WARNING" {
 		t.Fatalf("expected SESSION_WARNING, got %s", warnEnv.Event)
 	}
 
 	_ = env.RedisClient.ZAdd(ctx, consultation.WarningScheduleZSetKey, goredis.Z{Score: nowScore, Member: consID.String()}).Err()
-	runner.ProcessDueSchedules(ctx, time.Now().UTC())
 
 	termScore := float64(time.Now().UTC().Add(-time.Second).Unix())
 	_ = env.RedisClient.ZAdd(ctx, consultation.TerminationScheduleZSetKey, goredis.Z{Score: termScore, Member: consID.String()}).Err()
-	runner.ProcessDueSchedules(ctx, time.Now().UTC())
 
 	waitForNormalWSClosure(t, dConn)
 
 	var endedStatus string
 	_ = env.PGPool.QueryRow(ctx, `SELECT status::text FROM consultations WHERE id = $1`, consID).Scan(&endedStatus)
 	if endedStatus != "CONSULTATION_ENDED" {
-		t.Fatalf("expected CONSULTATION_ENDED after worker termination, got %s", endedStatus)
+		t.Fatalf("expected CONSULTATION_ENDED after scheduler termination, got %s", endedStatus)
 	}
 
 	sumRec := s.doRequest(http.MethodPost, "/api/v1/consultations/"+consID.String()+"/summary", consultation.FileSummaryRequest{

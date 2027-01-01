@@ -22,33 +22,37 @@ type hubRegistration struct {
 }
 
 type Hub struct {
-	mu             sync.RWMutex
-	rooms          map[uuid.UUID]map[*Client]bool
-	subscribers    map[uuid.UUID]*redis.PubSub
-	register       chan hubRegistration
-	unregister     chan *Client
-	ctx            context.Context
-	cancel         context.CancelFunc
-	runOnce        sync.Once
-	workers        sync.WaitGroup
-	service        *Service
-	broker         realtime.Broker
-	allowedOrigins []string
-	upgrader       websocket.Upgrader
+	mu                sync.RWMutex
+	rooms             map[uuid.UUID]map[*Client]bool
+	subscribers       map[uuid.UUID]*redis.PubSub
+	register          chan hubRegistration
+	unregister        chan *Client
+	ctx               context.Context
+	cancel            context.CancelFunc
+	runOnce           sync.Once
+	workers           sync.WaitGroup
+	presenceHeartbeat time.Duration
+	presenceTTL       time.Duration
+	service           *Service
+	broker            realtime.Broker
+	allowedOrigins    []string
+	upgrader          websocket.Upgrader
 }
 
 func NewHub(service *Service, broker realtime.Broker, allowedOrigins []string) *Hub {
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &Hub{
-		rooms:          make(map[uuid.UUID]map[*Client]bool),
-		subscribers:    make(map[uuid.UUID]*redis.PubSub),
-		register:       make(chan hubRegistration),
-		unregister:     make(chan *Client, 64),
-		ctx:            ctx,
-		cancel:         cancel,
-		service:        service,
-		broker:         broker,
-		allowedOrigins: allowedOrigins,
+		rooms:             make(map[uuid.UUID]map[*Client]bool),
+		subscribers:       make(map[uuid.UUID]*redis.PubSub),
+		register:          make(chan hubRegistration),
+		unregister:        make(chan *Client, 64),
+		ctx:               ctx,
+		cancel:            cancel,
+		presenceHeartbeat: presenceHeartbeat,
+		presenceTTL:       presenceTTL,
+		service:           service,
+		broker:            broker,
+		allowedOrigins:    allowedOrigins,
 	}
 	h.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
@@ -98,14 +102,19 @@ func (h *Hub) run() {
 }
 
 func (h *Hub) startClient(reg hubRegistration) {
-	h.workers.Go(reg.client.WritePump)
+	ctx, cancel := context.WithCancel(reg.ctx)
+	stop := context.AfterFunc(h.ctx, cancel)
 	h.workers.Go(func() {
-		ctx, cancel := context.WithCancel(reg.ctx)
 		defer cancel()
-		stop := context.AfterFunc(h.ctx, cancel)
+		reg.client.WritePump()
+	})
+	h.workers.Go(func() {
 		defer stop()
 		reg.client.ReadPump(ctx)
+		cancel()
+		h.requestUnregister(reg.client)
 	})
+	h.workers.Go(func() { h.trackPresence(ctx, reg.client) })
 }
 
 func (h *Hub) shutdownRooms() {
@@ -136,23 +145,7 @@ func (h *Hub) handleRegister(client *Client) {
 	}
 	h.rooms[client.ConsultationID][client] = true
 
-	hasPatient := false
-	hasDoctor := false
-	for c := range h.rooms[client.ConsultationID] {
-		switch c.Role {
-		case "DOCTOR":
-			hasDoctor = true
-		case "PATIENT":
-			hasPatient = true
-		}
-	}
 	h.mu.Unlock()
-
-	if hasPatient && hasDoctor {
-		h.workers.Go(func() {
-			_ = h.service.EngageSession(h.ctx, client.ConsultationID)
-		})
-	}
 }
 
 func (h *Hub) handleUnregister(client *Client) {
@@ -246,7 +239,6 @@ func (h *Hub) requestUnregister(client *Client) {
 	select {
 	case h.unregister <- client:
 	case <-h.ctx.Done():
-	default:
 	}
 }
 
@@ -298,7 +290,7 @@ func (h *Hub) HandleIncomingMessage(ctx context.Context, client *Client, raw []b
 			SentAt:         time.Now().UTC(),
 		}
 		if err := h.service.SaveMessage(ctx, msg); err != nil {
-			logger.Warn("consultation message persist failed", "consultation_id", client.ConsultationID.String(), "error", err.Error())
+			logger.Warn("consultation message persist failed", "consultation_id", client.ConsultationID.String())
 			return
 		}
 		if h.broker != nil {

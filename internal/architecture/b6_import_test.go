@@ -36,7 +36,7 @@ func TestServiceImportBoundaries(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if strings.HasPrefix(path, "services/ambulance/") && strings.HasPrefix(imported, "github.com/bridge-care/backend/internal/domain/") {
+				if (strings.HasPrefix(path, "services/ambulance/") || strings.HasPrefix(path, "services/consultation/")) && strings.HasPrefix(imported, "github.com/bridge-care/backend/internal/domain/") {
 					t.Errorf("%s imports %s", path, imported)
 				}
 				if service, ok := strings.CutPrefix(imported, prefix); ok && (root != "services" || strings.Split(path, "/")[1] != strings.Split(service, "/")[0]) {

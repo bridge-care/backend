@@ -10,7 +10,7 @@ import (
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/booking"
-	"github.com/bridge-care/backend/internal/domain/consultation"
+	"github.com/bridge-care/backend/services/consultation"
 )
 
 type failOnceForOrder struct{ failNext bool }

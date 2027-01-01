@@ -1,4 +1,4 @@
-package worker
+package consultation
 
 import (
 	"context"
@@ -11,7 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
 
-	"github.com/bridge-care/backend/internal/domain/consultation"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 )
@@ -24,7 +23,7 @@ end
 return members
 `
 
-type Runner struct {
+type scheduler struct {
 	pool              *pgxpool.Pool
 	redis             *goredis.Client
 	broker            realtime.Broker
@@ -32,20 +31,20 @@ type Runner struct {
 	reconcileInterval time.Duration
 }
 
-func NewRunner(pool *pgxpool.Pool, redisClient *goredis.Client, broker realtime.Broker) *Runner {
+func newScheduler(pool *pgxpool.Pool, redisClient *goredis.Client, broker realtime.Broker) *scheduler {
 	if broker == nil && redisClient != nil {
 		broker = realtime.NewBroker(redisClient)
 	}
-	return &Runner{
+	return &scheduler{
 		pool:              pool,
 		redis:             redisClient,
 		broker:            broker,
-		tickInterval:      1 * time.Second,
+		tickInterval:      time.Second,
 		reconcileInterval: 60 * time.Second,
 	}
 }
 
-func (r *Runner) Run(ctx context.Context) {
+func (r *scheduler) Run(ctx context.Context) {
 	r.RunReconciliation(ctx)
 	r.ProcessDueSchedules(ctx, time.Now().UTC())
 
@@ -66,7 +65,7 @@ func (r *Runner) Run(ctx context.Context) {
 	}
 }
 
-func (r *Runner) ProcessDueSchedules(ctx context.Context, now time.Time) {
+func (r *scheduler) ProcessDueSchedules(ctx context.Context, now time.Time) {
 	if r.redis == nil || r.pool == nil {
 		return
 	}
@@ -75,10 +74,10 @@ func (r *Runner) ProcessDueSchedules(ctx context.Context, now time.Time) {
 	r.processDueTerminations(ctx, cutoff)
 }
 
-func (r *Runner) processDueWarnings(ctx context.Context, cutoff string) {
-	ids, err := popDueMembers(ctx, r.redis, consultation.WarningScheduleZSetKey, cutoff)
+func (r *scheduler) processDueWarnings(ctx context.Context, cutoff string) {
+	ids, err := popDueMembers(ctx, r.redis, WarningScheduleZSetKey, cutoff)
 	if err != nil {
-		slog.Error("worker_pop_warning_zset_failed", slog.String("error", err.Error()))
+		slog.Error("consultation_pop_warning_zset_failed", slog.String("error", err.Error()))
 		return
 	}
 	for _, idStr := range ids {
@@ -86,18 +85,18 @@ func (r *Runner) processDueWarnings(ctx context.Context, cutoff string) {
 	}
 }
 
-func (r *Runner) dispatchSingleWarning(ctx context.Context, idStr string) {
+func (r *scheduler) dispatchSingleWarning(ctx context.Context, idStr string) {
 	parsedID, err := uuid.Parse(idStr)
 	if err != nil {
 		return
 	}
-	guardKey := consultation.WarnedGuardKeyPrefix + idStr
+	guardKey := WarnedGuardKeyPrefix + idStr
 	acquired, err := r.redis.SetNX(ctx, guardKey, "1", time.Hour).Result()
 	if err != nil || !acquired {
 		return
 	}
 
-	status, err := consultation.NewRepository(r.pool).GetConsultationStatus(ctx, parsedID)
+	status, err := NewRepository(r.pool).GetConsultationStatus(ctx, parsedID)
 	if err != nil || status != "ACTIVE" {
 		return
 	}
@@ -110,14 +109,14 @@ func (r *Runner) dispatchSingleWarning(ctx context.Context, idStr string) {
 		"remaining_seconds": 60,
 		"message":           "Sesi telekonsultasi akan berakhir dalam 60 detik.",
 	}); err != nil {
-		slog.Error("worker_publish_warning_failed", slog.String("consultation_id", idStr), slog.String("error", err.Error()))
+		slog.Error("consultation_publish_warning_failed", slog.String("consultation_id", idStr), slog.String("error", err.Error()))
 	}
 }
 
-func (r *Runner) processDueTerminations(ctx context.Context, cutoff string) {
-	ids, err := popDueMembers(ctx, r.redis, consultation.TerminationScheduleZSetKey, cutoff)
+func (r *scheduler) processDueTerminations(ctx context.Context, cutoff string) {
+	ids, err := popDueMembers(ctx, r.redis, TerminationScheduleZSetKey, cutoff)
 	if err != nil {
-		slog.Error("worker_pop_termination_zset_failed", slog.String("error", err.Error()))
+		slog.Error("consultation_pop_termination_zset_failed", slog.String("error", err.Error()))
 		return
 	}
 	for _, idStr := range ids {
@@ -125,17 +124,17 @@ func (r *Runner) processDueTerminations(ctx context.Context, cutoff string) {
 	}
 }
 
-func (r *Runner) terminateConsultation(ctx context.Context, idStr string) {
+func (r *scheduler) terminateConsultation(ctx context.Context, idStr string) {
 	parsedID, err := uuid.Parse(idStr)
 	if err != nil {
 		return
 	}
-	_, err = consultation.NewRepository(r.pool).EndConsultationEarly(ctx, parsedID, audit.Actor{Role: "SYSTEM"})
-	if err != nil && !errors.Is(err, consultation.ErrInvalidSessionState) {
-		slog.Error("worker_terminate_consultation_failed", slog.String("consultation_id", idStr), slog.String("error", err.Error()))
+	_, err = NewRepository(r.pool).EndConsultationEarly(ctx, parsedID, audit.Actor{Role: "SYSTEM"})
+	if err != nil && !errors.Is(err, ErrInvalidSessionState) {
+		slog.Error("consultation_terminate_consultation_failed", slog.String("consultation_id", idStr), slog.String("error", err.Error()))
 		return
 	}
-	_ = r.redis.ZRem(ctx, consultation.WarningScheduleZSetKey, idStr).Err()
+	_ = r.redis.ZRem(ctx, WarningScheduleZSetKey, idStr).Err()
 	if err != nil || r.broker == nil {
 		return
 	}
@@ -145,7 +144,7 @@ func (r *Runner) terminateConsultation(ctx context.Context, idStr string) {
 		"reason":          "MAX_DURATION_REACHED",
 		"message":         "Batas waktu telekonsultasi 30 menit telah berakhir.",
 	}); err != nil {
-		slog.Error("worker_publish_termination_failed", slog.String("consultation_id", idStr), slog.String("error", err.Error()))
+		slog.Error("consultation_publish_termination_failed", slog.String("consultation_id", idStr), slog.String("error", err.Error()))
 	}
 }
 
