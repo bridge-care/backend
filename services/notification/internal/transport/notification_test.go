@@ -25,3 +25,16 @@ func TestSendEmailRejectsCRLFAndInvalidAddress(t *testing.T) {
 		t.Fatalf("expected full redaction for short token, got %s", got)
 	}
 }
+
+func TestEnabledMisconfiguredChannelsAreNotSkipped(t *testing.T) {
+	svc := NewNotificationService(t.Context(), Config{SMTPHost: "smtp.invalid", SMTPPort: 0, FirebaseCredentialsFile: "missing-firebase-config.json"}, nil)
+	if !svc.Configured("EMAIL") || !svc.Configured("FCM") {
+		t.Fatal("enabled but misconfigured channel treated as disabled")
+	}
+	if err := svc.SendEmail(t.Context(), "patient@example.test", "Test", "body"); err == nil || err == ErrSkipped {
+		t.Fatalf("SMTP configuration outcome: %v", err)
+	}
+	if err := svc.SendDevice(t.Context(), "token", "Test", "body", nil); err == nil || err == ErrSkipped {
+		t.Fatalf("FCM configuration outcome: %v", err)
+	}
+}

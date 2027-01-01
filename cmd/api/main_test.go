@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/servicehost"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 )
@@ -28,7 +29,7 @@ func TestServeWithGracefulShutdownReturnsBindError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := serveWithGracefulShutdown(t.Context(), host, port, http.NotFoundHandler()); !errors.Is(err, syscall.EADDRINUSE) {
+	if err := servicehost.Serve(t.Context(), host, port, http.NotFoundHandler()); !errors.Is(err, syscall.EADDRINUSE) {
 		t.Fatalf("expected address in use, got %v", err)
 	}
 }
@@ -36,7 +37,7 @@ func TestServeWithGracefulShutdownReturnsBindError(t *testing.T) {
 func TestServeWithGracefulShutdownReturnsNilOnStop(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := serveWithGracefulShutdown(ctx, "127.0.0.1", "0", http.NotFoundHandler()); err != nil {
+	if err := servicehost.Serve(ctx, "127.0.0.1", "0", http.NotFoundHandler()); err != nil {
 		t.Fatalf("expected normal shutdown, got %v", err)
 	}
 }
@@ -245,5 +246,16 @@ func TestOpenAPISpecValid31(t *testing.T) {
 		if !strings.Contains(content, "\n    "+name+":") {
 			t.Fatalf("unresolved component $ref #/components/%s/%s", m[1], name)
 		}
+	}
+}
+
+func TestStartupConnectionCauseDoesNotExposeDSN(t *testing.T) {
+	cfg := &config.Config{DatabaseURL: "postgres://secret-user:secret-password@%zz.invalid/bridgecare"}
+	err := servicehost.Run("api", os.DirFS("migrations"), cfg, nil)
+	if err == nil || !strings.Contains(err.Error(), "invalid PostgreSQL connection settings") {
+		t.Fatalf("missing sanitized cause: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-") || strings.Contains(err.Error(), "postgres://") {
+		t.Fatal("startup error exposes connection settings")
 	}
 }

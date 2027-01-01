@@ -88,21 +88,27 @@ func setupE2EOrders(t *testing.T, gateways ...payment.SnapGateway) *e2eSuite {
 	r := chi.NewRouter()
 	authMW := middleware.Authenticate(verifier, authSvc)
 	auth.NewHandler(authSvc, false, cfg.RefreshTokenExpiryDays).RegisterRoutes(r, authMW)
-	booking.NewHandler(bkgSvc).RegisterRoutes(r, authMW)
+	checkoutMW := func(next http.Handler) http.Handler {
+		return authMW(middleware.Idempotency(env.RedisClient, 24*time.Hour)(next))
+	}
+	booking.NewHandler(bkgSvc).RegisterRoutes(r, checkoutMW)
 	consSvc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, paySvc, nil, cfg)
-	consultation.NewHandler(consSvc, nil).RegisterRoutes(r, authMW)
+	consultation.NewHandler(consSvc, nil).RegisterRoutes(r, checkoutMW)
 	payment.NewHandler(paySvc).RegisterRoutes(r, authMW)
 
 	return &e2eSuite{env: env, router: r, serverKey: cfg.MidtransServerKey}
 }
 
-func (s *e2eSuite) doRequest(method string, path string, body any, bearer string) *httptest.ResponseRecorder {
+func (s *e2eSuite) doRequest(method string, path string, body any, bearer string, idempotencyKey ...string) *httptest.ResponseRecorder {
 	var buf bytes.Buffer
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
 	req := httptest.NewRequest(method, path, &buf)
 	req.Header.Set("Content-Type", "application/json")
+	if len(idempotencyKey) != 0 {
+		req.Header.Set("Idempotency-Key", idempotencyKey[0])
+	}
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}

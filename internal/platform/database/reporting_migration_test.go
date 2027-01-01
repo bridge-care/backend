@@ -4,6 +4,7 @@ import (
 	"errors"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"os"
 	"testing"
 
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -27,7 +28,7 @@ func TestReportingMigrationPreservesLegacyRows(t *testing.T) {
  INSERT INTO consultations (consultation_code,patient_id,doctor_id,price,status) VALUES ('TC-B4-LEGACY','60000000-0000-0000-0000-000000000006','21000000-0000-0000-0000-000000000002',50,'ACTIVE')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RunMigrations(ctx, env.PGPool, dir); err != nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
 	}
 	var good bool

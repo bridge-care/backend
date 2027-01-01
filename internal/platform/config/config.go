@@ -16,6 +16,7 @@ type Config struct {
 	RedisURL                string
 	NATSURL                 string
 	OTLPTracesEndpoint      string
+	IdentityJWKSURL         string
 	JWTSigningKey           string
 	JWTExpiryMinutes        int
 	RefreshTokenExpiryDays  int
@@ -89,6 +90,10 @@ func loadExternalConfig(cfg *Config) {
 	if cfg.TURNTTLSeconds <= 0 {
 		cfg.TURNTTLSeconds = 3600
 	}
+	loadNotificationConfig(cfg)
+}
+
+func loadNotificationConfig(cfg *Config) {
 	cfg.FirebaseCredentialsFile = os.Getenv("FIREBASE_CREDENTIALS_FILE")
 	cfg.SMTPHost = os.Getenv("SMTP_HOST")
 	cfg.SMTPPort = envIntOrDefault("SMTP_PORT", 28485)

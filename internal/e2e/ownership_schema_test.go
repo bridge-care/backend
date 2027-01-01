@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -103,7 +104,7 @@ func TestB5MigrationRoundTripPreservesLegacyAndOrphanRows(t *testing.T) {
 	if err := insert(patient, "legacy"); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RunMigrations(ctx, env.PGPool, dir); err != nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
 	}
 	if err := insert(orphan, "orphan"); err != nil {
@@ -119,7 +120,7 @@ func TestB5MigrationRoundTripPreservesLegacyAndOrphanRows(t *testing.T) {
 	if err := insert(orphan, "blocked"); database.ErrorCode(err) != "23503" {
 		t.Fatalf("restored FK did not reject orphan: %v", err)
 	}
-	if err := database.RunMigrations(ctx, env.PGPool, dir); err != nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
 	}
 	var preserved int

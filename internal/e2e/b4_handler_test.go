@@ -16,7 +16,6 @@ import (
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/payment"
-	"github.com/bridge-care/backend/internal/domain/reporting"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -86,8 +85,8 @@ func TestAdminRefundsMetricsCursorLedgerAndAuditLogs(t *testing.T) {
 	sagatest.PublishFixture(t, env, ordersaga.Consultation, consID)
 	sagatest.WaitStatus(t, env, "BOOKING", bkgID, "REQUIRES_REFUND")
 	sagatest.WaitStatus(t, env, "CONSULTATION", consID, "REQUIRES_REFUND")
-	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
-		m, err := reporting.NewRepository(env.PGPool).GetOperationalMetrics(ctx)
+	testutil.WaitIdentity(t, func(_ context.Context) (bool, error) {
+		m, err := readMetrics(t, r, adminTok)
 		return err == nil && m.RequiresRefundCount == 2 && m.LedgerBalance.Equal(decimal.NewFromInt(350000)), err
 	})
 	recMetricsBefore := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/metrics", nil, adminTok)
@@ -95,7 +94,7 @@ func TestAdminRefundsMetricsCursorLedgerAndAuditLogs(t *testing.T) {
 		t.Fatalf("expected 200 metrics, got %d body=%s", recMetricsBefore.Code, recMetricsBefore.Body.String())
 	}
 	var metricsEnv struct {
-		Data reporting.OperationalMetrics `json:"data"`
+		Data operationalMetrics `json:"data"`
 	}
 	_ = json.NewDecoder(recMetricsBefore.Body).Decode(&metricsEnv)
 	if metricsEnv.Data.RequiresRefundCount != 2 || !metricsEnv.Data.LedgerBalance.Equal(decimal.NewFromInt(350000)) {

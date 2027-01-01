@@ -195,7 +195,7 @@ func TestJWKSRefreshSurvivesCallerCancellation(t *testing.T) {
 	}
 }
 
-func TestJWKSEmptySetPreservesCacheAndRetriesAfterFailure(t *testing.T) {
+func TestJWKSMalformedSetPreservesCacheAndRetriesAfterFailure(t *testing.T) {
 	ctx := context.Background()
 	old, next := testSigner(t, 'a'), testSigner(t, 'b')
 	var published atomic.Pointer[Signer]
@@ -205,7 +205,7 @@ func TestJWKSEmptySetPreservesCacheAndRetriesAfterFailure(t *testing.T) {
 			NewJWKSHandler(signer.PublicKey()).ServeHTTP(w, r)
 			return
 		}
-		_, _ = w.Write([]byte(`{"keys":[]}`))
+		_, _ = w.Write([]byte(`{"keys":null}`))
 	}))
 	defer server.Close()
 	v := NewJWKSVerifier(server.URL)
@@ -219,7 +219,7 @@ func TestJWKSEmptySetPreservesCacheAndRetriesAfterFailure(t *testing.T) {
 		t.Fatal("accepted absent key")
 	}
 	if _, err := v.Verify(ctx, oldRaw, Access); err != nil {
-		t.Fatalf("empty set discarded cached key: %v", err)
+		t.Fatalf("malformed set discarded cached key: %v", err)
 	}
 	published.Store(next)
 	if _, err := v.Verify(ctx, nextRaw, Access); err == nil {
@@ -239,5 +239,141 @@ func TestNewSignerRequiresConfiguredSeedOutsideDevAndTest(t *testing.T) {
 	}
 	if _, err := NewSigner("", true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestJWKSRefreshesKnownKeyAndBoundsOutage(t *testing.T) {
+	signer := testSigner(t, 'a')
+	raw := signedAccess(t, signer)
+	for _, tc := range []struct {
+		name  string
+		age   time.Duration
+		reply http.HandlerFunc
+	}{
+		{"removed", 5 * time.Minute, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"keys":[]}`)) }},
+		{"outage", 15 * time.Minute, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fetches atomic.Int32
+			reached := make(chan struct{}, 1)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			allowResponse := func() { releaseOnce.Do(func() { close(release) }) }
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if fetches.Add(1) == 1 {
+					NewJWKSHandler(signer.PublicKey()).ServeHTTP(w, r)
+					return
+				}
+				select {
+				case reached <- struct{}{}:
+				default:
+				}
+				if tc.name == "removed" {
+					<-release
+				}
+				tc.reply(w, r)
+			}))
+			defer server.Close()
+			defer allowResponse()
+			v := NewJWKSVerifier(server.URL)
+			if _, err := v.Verify(t.Context(), raw, Access); err != nil {
+				t.Fatal(err)
+			}
+			v.lastAttempt = time.Now().Add(-tc.age)
+			v.lastSuccess = v.lastAttempt
+			requestCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err := v.Verify(requestCtx, raw, Access)
+			if tc.name == "outage" && err == nil {
+				t.Fatal("accepted cached key after 15 minutes")
+			}
+			if tc.name == "removed" && err != nil {
+				t.Fatalf("slow refresh blocked verification with a cached key: %v", err)
+			}
+			select {
+			case <-reached:
+			case <-time.After(time.Second):
+				t.Fatal("known kid did not trigger refresh")
+			}
+			if fetches.Load() != 2 {
+				t.Fatal("expected a single refresh")
+			}
+			allowResponse()
+			deadline := time.After(time.Second)
+			for {
+				if _, err := v.Verify(t.Context(), raw, Access); err != nil {
+					break
+				}
+				select {
+				case <-deadline:
+					t.Fatal("accepted removed known key")
+				case <-time.After(time.Millisecond):
+				}
+			}
+		})
+	}
+}
+
+func TestJWKSSharesRefreshAfterIdleHardExpiry(t *testing.T) {
+	signer := testSigner(t, 'a')
+	raw := signedAccess(t, signer)
+	for _, tc := range []struct {
+		name      string
+		available bool
+	}{{"healthy", true}, {"offline", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			reached := make(chan struct{}, 1)
+			release := make(chan struct{})
+			allow := sync.OnceFunc(func() { close(release) })
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) > 1 {
+					select {
+					case reached <- struct{}{}:
+					default:
+					}
+					<-release
+					if !tc.available {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+				}
+				NewJWKSHandler(signer.PublicKey()).ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			defer allow()
+			verifier := NewJWKSVerifier(server.URL)
+			if _, err := verifier.Verify(t.Context(), raw, Access); err != nil {
+				t.Fatal(err)
+			}
+			verifier.lastSuccess = time.Now().Add(-15*time.Minute - time.Second)
+			verifier.lastAttempt = verifier.lastSuccess
+			const callers = 12
+			start := make(chan struct{})
+			done := make(chan error, callers)
+			for range callers {
+				go func() { <-start; _, err := verifier.Verify(t.Context(), raw, Access); done <- err }()
+			}
+			close(start)
+			select {
+			case <-reached:
+			case <-time.After(time.Second):
+				t.Fatal("refresh did not start")
+			}
+			allow()
+			for range callers {
+				select {
+				case err := <-done:
+					if (err == nil) != tc.available {
+						t.Errorf("identity available=%v, got %v", tc.available, err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("verification did not finish")
+				}
+			}
+			if requests.Load() != 2 {
+				t.Fatalf("expected initial fetch and one shared refresh, got %d fetches", requests.Load())
+			}
+		})
 	}
 }

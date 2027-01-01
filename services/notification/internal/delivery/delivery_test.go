@@ -18,8 +18,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/bridge-care/backend/internal/platform/events"
-	transport "github.com/bridge-care/backend/internal/platform/notification"
 	"github.com/bridge-care/backend/internal/testutil"
+	transport "github.com/bridge-care/backend/services/notification/internal/transport"
 )
 
 type fakeSender struct {

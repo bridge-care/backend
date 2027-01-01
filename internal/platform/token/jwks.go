@@ -16,6 +16,8 @@ import (
 const (
 	JWKSPath          = "/.well-known/jwks.json"
 	minReloadInterval = 30 * time.Second
+	jwksFreshFor      = 5 * time.Minute
+	jwksMaxAge        = 15 * time.Minute
 	maxJWKSBytes      = 64 << 10
 )
 
@@ -48,6 +50,7 @@ type JWKSVerifier struct {
 	mu          sync.Mutex
 	keys        map[string]ed25519.PublicKey
 	lastAttempt time.Time
+	lastSuccess time.Time
 	retryAfter  time.Duration
 	loading     chan struct{}
 }
@@ -62,17 +65,19 @@ func (v *JWKSVerifier) Verify(ctx context.Context, raw, expectedType string) (*C
 
 func (v *JWKSVerifier) lookup(ctx context.Context, kid string) (ed25519.PublicKey, error) {
 	v.mu.Lock()
-	if key := v.keys[kid]; key != nil {
-		v.mu.Unlock()
-		return key, nil
-	}
+	now := time.Now()
+	key := v.keys[kid]
+	age := now.Sub(v.lastSuccess)
 	loading := v.loading
-	if loading == nil && time.Since(v.lastAttempt) >= v.retryAfter {
+	if loading == nil && (key == nil || age >= jwksFreshFor) && now.Sub(v.lastAttempt) >= v.retryAfter {
 		loading = make(chan struct{})
 		v.loading = loading
 		go v.reload(context.WithoutCancel(ctx))
 	}
 	v.mu.Unlock()
+	if key != nil && age < jwksMaxAge {
+		return key, nil
+	}
 	if loading == nil {
 		return nil, errUnknownKey
 	}
@@ -94,6 +99,7 @@ func (v *JWKSVerifier) reload(ctx context.Context) {
 	v.retryAfter = 2 * time.Second
 	if err == nil {
 		v.keys = keys
+		v.lastSuccess = v.lastAttempt
 		v.retryAfter = minReloadInterval
 	}
 	close(v.loading)
@@ -103,7 +109,7 @@ func (v *JWKSVerifier) reload(ctx context.Context) {
 func (v *JWKSVerifier) cached(kid string) (ed25519.PublicKey, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if key := v.keys[kid]; key != nil {
+	if key := v.keys[kid]; key != nil && time.Since(v.lastSuccess) < jwksMaxAge {
 		return key, nil
 	}
 	return nil, errUnknownKey
@@ -137,6 +143,9 @@ func decodeJWKS(body []byte) (map[string]ed25519.PublicKey, error) {
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, fmt.Errorf("decode JWKS: %w", err)
 	}
+	if set.Keys == nil {
+		return nil, errors.New("missing keys in JWKS")
+	}
 	keys := make(map[string]ed25519.PublicKey, len(set.Keys))
 	for _, key := range set.Keys {
 		if key.KeyType != "OKP" || key.Curve != "Ed25519" || key.Use != "sig" || key.Alg != "EdDSA" {
@@ -147,9 +156,6 @@ func decodeJWKS(body []byte) (map[string]ed25519.PublicKey, error) {
 			return nil, errors.New("invalid Ed25519 key in JWKS")
 		}
 		keys[key.ID] = ed25519.PublicKey(public)
-	}
-	if len(keys) == 0 {
-		return nil, errors.New("no usable keys in JWKS")
 	}
 	return keys, nil
 }

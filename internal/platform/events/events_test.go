@@ -592,3 +592,41 @@ func TestRetryBackoff(t *testing.T) {
 		}
 	}
 }
+
+func TestNATSHealthTracksConsumerCreationAndRecovery(t *testing.T) {
+	pool := setupEvents(t)
+	natsServer := testutil.StartNATS(t)
+	bus, err := NewNATSBus(natsServer.URL, "test-health-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+	ctx := t.Context()
+	if err := bus.ensureStream(ctx, "payment"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = bus.js.CreateOrUpdateConsumer(ctx, streamName("payment"), jetstream.ConsumerConfig{
+		Durable: testConsumer, DeliverSubject: "health.push", FilterSubject: subject("payment", "settled"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := Subscription{Consumer: testConsumer, Source: "payment", Names: []string{"settled"}, Handler: func(context.Context, pgx.Tx, Event) error { return nil }}
+	stop, check, err := StartWithHealth(ctx, pool, natsServer.URL, "health-test", sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if err := check(ctx); err == nil {
+		t.Error("ready while pull consumer cannot be created")
+	}
+	if err := bus.js.DeleteConsumer(ctx, streamName("payment"), testConsumer); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) { return check(ctx) == nil, nil })
+	if err := bus.js.DeleteConsumer(ctx, streamName("payment"), testConsumer); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) { return check(ctx) != nil, nil })
+	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) { return check(ctx) == nil, nil })
+}

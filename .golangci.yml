@@ -36,7 +36,11 @@ linters:
         linters:
           - gosec
         text: "G117"
-      - path: internal/platform/notification/notification\.go$
+      - path: internal/e2e/b6_images_test\.go$
+        linters:
+          - gosec
+        text: "G204"
+      - path: services/notification/internal/transport/notification\.go$
         linters:
           - staticcheck
         text: "Token is deprecated: Use Fid instead"

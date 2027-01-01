@@ -11,8 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/bridge-care/backend/internal/platform/notification"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
+	notification "github.com/bridge-care/backend/services/notification/internal/transport"
 )
 
 type Sender interface {
@@ -109,12 +109,15 @@ func (w *Worker) send(ctx context.Context, d delivery) error {
 		action = "Pengembalian dana selesai"
 	}
 	if action == "" {
-		return notification.ErrSkipped
+		return errors.New("notification event has no message")
 	}
 	const subject = "Kabar pesanan Bridge Care"
 	body := action + " untuk pesanan " + code + "."
 	if d.channel == "FCM" {
 		return w.sendPush(ctx, d, user, subject, body)
+	}
+	if *email == "" {
+		return notification.ErrSkipped
 	}
 	return w.sender.SendEmail(ctx, *email, subject, "<p>"+html.EscapeString(body)+"</p>")
 }

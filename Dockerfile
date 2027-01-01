@@ -18,7 +18,7 @@ EXPOSE 8080
 
 CMD ["air", "-c", ".air.toml"]
 
-FROM golang:alpine AS builder
+FROM golang:alpine AS build-base
 
 WORKDIR /src
 
@@ -28,6 +28,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+
+FROM build-base AS builder
 
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /bin/api ./cmd/api
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /bin/worker ./cmd/worker
@@ -56,3 +58,26 @@ ENV HTTP_PORT=8080
 EXPOSE 8080
 
 CMD ["/bin/api"]
+
+FROM build-base AS service-builder
+
+ARG SERVICE
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    case "$SERVICE" in notification|reporting) ;; *) exit 1 ;; esac \
+    && CGO_ENABLED=0 GOOS=linux go build -p 2 -ldflags="-w -s" -o /bin/service "./services/$SERVICE/cmd"
+
+FROM alpine:3.20 AS service
+
+WORKDIR /app
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -S app \
+    && adduser -S app -G app
+COPY --from=service-builder /bin/service /bin/service
+
+USER app
+ENV HTTP_HOST=0.0.0.0 HTTP_PORT=28489
+EXPOSE 28489
+HEALTHCHECK CMD wget -q -O /dev/null "http://127.0.0.1:${HTTP_PORT}/api/v1/health" || exit 1
+CMD ["/bin/service"]
+
+FROM production AS default

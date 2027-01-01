@@ -2,6 +2,7 @@ package database_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -19,7 +20,7 @@ func TestRunMigrationsIdempotentAndTracked(t *testing.T) {
 		t.Fatalf("expected %d tracked migrations, got %d err=%v", countMigrationFiles(t), trackedCount, err)
 	}
 
-	if err := database.RunMigrations(ctx, env.PGPool, testutil.MigrationsDir()); err != nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(testutil.MigrationsDir())); err != nil {
 		t.Fatalf("second RunMigrations call failed: %v", err)
 	}
 
@@ -84,10 +85,10 @@ func TestRollbackAndReapplyMigrations(t *testing.T) {
 		t.Fatalf("expected users.email reverted to 255, got %d err=%v", emailMaxLen, err)
 	}
 
-	if err := database.RunMigrations(ctx, env.PGPool, testutil.MigrationsDir()); err != nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(testutil.MigrationsDir())); err != nil {
 		t.Fatalf("re-apply RunMigrations failed: %v", err)
 	}
-	if err := database.RunMigrations(ctx, env.PGPool, "non-existent-dir"); err == nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS("non-existent-dir")); err == nil {
 		t.Fatalf("expected error on missing migrations directory")
 	}
 }

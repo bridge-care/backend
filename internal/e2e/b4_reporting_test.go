@@ -2,8 +2,11 @@ package e2e_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,9 +18,7 @@ import (
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/domain/notification"
 	"github.com/bridge-care/backend/internal/domain/payment"
-	"github.com/bridge-care/backend/internal/domain/reporting"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
@@ -26,6 +27,8 @@ import (
 	"github.com/bridge-care/backend/internal/platform/republish"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
+	"github.com/bridge-care/backend/services/notification"
+	"github.com/bridge-care/backend/services/reporting"
 )
 
 func TestReportingMatchesSourcesAndRebuilds(t *testing.T) {
@@ -72,7 +75,7 @@ func TestReportingMatchesSourcesAndRebuilds(t *testing.T) {
 		err := env.PGPool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM reporting_fleets WHERE id=$1 AND operational_status='ASSIGNED')`, ride.AssignedFleet.FleetID).Scan(&assigned)
 		return assigned, err
 	})
-	if got, err := reporting.NewRepository(env.PGPool).GetOperationalMetrics(ctx); err != nil || got.DispatchedFleets != 1 {
+	if got, err := readMetrics(t, r, admin); err != nil || got.DispatchedFleets != 1 {
 		t.Errorf("ASSIGNED active fleet must count as dispatched: %+v %v", got, err)
 	}
 	for _, status := range []string{"EN_ROUTE_PICKUP", "ON_SCENE"} {
@@ -105,7 +108,7 @@ func TestReportingMatchesSourcesAndRebuilds(t *testing.T) {
 	sagatest.WaitStatus(t, env, "BOOKING", refundBook, "REFUNDED")
 
 	check := func(ctx context.Context) (bool, error) {
-		var expected reporting.OperationalMetrics
+		var expected operationalMetrics
 		err := env.PGPool.QueryRow(ctx, `SELECT
   (SELECT count(*) FROM home_care_bookings WHERE status IN ('CONFIRMED','IN_TRANSIT','IN_SERVICE')),
   (SELECT count(*) FROM consultations WHERE status IN ('PAID_WAITING_DOCTOR','ACTIVE')),
@@ -118,7 +121,7 @@ func TestReportingMatchesSourcesAndRebuilds(t *testing.T) {
 		if err != nil {
 			return false, err
 		}
-		actual, err := reporting.NewRepository(env.PGPool).GetOperationalMetrics(ctx)
+		actual, err := readMetrics(t, r, admin)
 		if err != nil {
 			return false, err
 		}
@@ -126,7 +129,7 @@ func TestReportingMatchesSourcesAndRebuilds(t *testing.T) {
 			return false, nil
 		}
 		actual.LedgerBalance, expected.LedgerBalance = decimal.Zero, decimal.Zero
-		return *actual == expected, nil
+		return actual == expected, nil
 	}
 	testutil.WaitIdentity(t, check)
 	papers := []struct {
@@ -148,18 +151,19 @@ func TestReportingMatchesSourcesAndRebuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	sender := &metricsSender{}
-	worker := notification.NewWorker(env.PGPool, sender)
-	for {
-		worked, err := worker.DeliverNext(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !worked {
-			break
-		}
-	}
-	if sender.emails != 7 || sender.pushes != 7 {
-		t.Errorf("expected seven distinct email and push events, got %d/%d", sender.emails, sender.pushes)
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() { defer close(workerDone); notification.New(env.PGPool, nil, sender).Jobs[0](workerCtx) }()
+	defer func() { cancelWorker(); <-workerDone }()
+	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
+		var pending int
+		err := env.PGPool.QueryRow(ctx, `SELECT count(*) FROM notification_deliveries WHERE status='PENDING'`).Scan(&pending)
+		return pending == 0, err
+	})
+	cancelWorker()
+	<-workerDone
+	if sender.emails.Load() != 7 || sender.pushes.Load() != 7 {
+		t.Errorf("expected seven distinct email and push events, got %d/%d", sender.emails.Load(), sender.pushes.Load())
 	}
 	for _, p := range papers {
 		var status string
@@ -232,7 +236,7 @@ func TestAuditSurvivesRelayRestartAndDeduplicatesEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	processor := events.NewProcessor(env.PGPool)
-	for _, sub := range reporting.Subscriptions() {
+	for _, sub := range reporting.New(env.PGPool, nil).Subscriptions {
 		if sub.Consumer == "reporting_audit_ambulance" {
 			if err := processor.Process(ctx, sub, e, 1); err != nil {
 				t.Fatal(err)
@@ -248,15 +252,15 @@ func TestAuditSurvivesRelayRestartAndDeduplicatesEvent(t *testing.T) {
 	}
 }
 
-type metricsSender struct{ emails, pushes int }
+type metricsSender struct{ emails, pushes atomic.Int32 }
 
 func (*metricsSender) Configured(string) bool { return true }
 func (s *metricsSender) SendEmail(context.Context, string, string, string) error {
-	s.emails++
+	s.emails.Add(1)
 	return nil
 }
 func (s *metricsSender) SendDevice(context.Context, string, string, string, map[string]string) error {
-	s.pushes++
+	s.pushes.Add(1)
 	return nil
 }
 
@@ -273,4 +277,28 @@ func TestBookingCreationAuditedInOrderTransaction(t *testing.T) {
 	if err := s.env.PGPool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM outbox o JOIN outbox a ON a.xmin=o.xmin WHERE o.aggregate_id=$1 AND o.name='order_changed' AND a.name='audit_recorded' AND a.payload->>'action'='BOOKING_CREATED' AND a.payload->>'entity_id'=$1)`, res.BookingID.String()).Scan(&same); err != nil || !same {
 		t.Fatalf("booking audit not committed with order_changed: %v", err)
 	}
+}
+
+type operationalMetrics struct {
+	ActiveBookings              int             `json:"active_bookings"`
+	ActiveConsultations         int             `json:"active_consultations"`
+	ActiveAmbulanceRequests     int             `json:"active_ambulance_requests"`
+	PendingProviderVerification int             `json:"pending_provider_verifications"`
+	RequiresRefundCount         int             `json:"requires_refund_count"`
+	AvailableFleets             int             `json:"available_fleets"`
+	DispatchedFleets            int             `json:"dispatched_fleets"`
+	LedgerBalance               decimal.Decimal `json:"ledger_balance"`
+}
+
+func readMetrics(t *testing.T, r http.Handler, bearer string) (operationalMetrics, error) {
+	t.Helper()
+	rec := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/metrics", nil, bearer)
+	if rec.Code != http.StatusOK {
+		return operationalMetrics{}, fmt.Errorf("metrics HTTP %d: %s", rec.Code, rec.Body)
+	}
+	var result struct {
+		Data operationalMetrics `json:"data"`
+	}
+	err := json.NewDecoder(rec.Body).Decode(&result)
+	return result.Data, err
 }
