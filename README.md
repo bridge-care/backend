@@ -62,6 +62,8 @@ go run ./cmd/republish -only=users,providers,files
 
 Tanpa `-only`, perintah menerbitkan seluruh jenis snapshot. Ini tidak menghapus data sumber atau memutar ulang event lama.
 
+Hentikan API dan worker versi lama sebelum menerapkan migrasi `000013`. Setelah dinyalakan kembali, API menjalankan relay saga pembayaran dan mencoba ulang tagihan ambulans yang tertunda. Worker tetap menangani kedaluwarsa, SLA ruang tunggu, dan rekonsiliasi settlement tanpa menjalankan relay.
+
 Periksa kesehatan server API pada `127.0.0.1:28480`:
 
 ```bash

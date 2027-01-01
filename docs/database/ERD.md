@@ -30,6 +30,16 @@ Migrasi `000012_create_identity_copies` membuat enam tabel tanpa FK ke identity.
 
 Kolom salinan memakai tipe dan panjang kolom sumber. Kedua salinan provider memiliki indeks `user_id`. Pencarian substring tetap memakai `ILIKE` tanpa ekstensi tambahan. FK pada tabel transaksi lama tetap berlaku hingga B5.
 
+## Saga pembayaran
+
+Migrasi `000013_payment_saga` menambah salinan `payment_orders` milik payment. PK `(order_type, order_ref)` mengidentifikasi pesanan; kolom lainnya adalah `patient_id`, `status`, `amount`, `refund_reason`, `paid_at`, `version`, dan `updated_at`. Pengisian awal memakai batas sequence outbox saat tabel sumber dikunci. Konsumen hanya menerima versi lebih tinggi.
+
+`payments` menyimpan `patient_id`, waktu pengiriman settlement, `settlement_retry_count`, serta penanda pengambilan hak menerbitkan token. Booking, consultation, dan ambulance menyimpan `paid_at` dan `refund_reason`. Ambulans juga menyimpan `billing_status`, `billing_attempts`, dan `billing_next_attempt_at`. FK lama tetap berlaku sampai B5.
+
+`paid_at` menandakan settlement sudah diterapkan oleh domain pesanan. Migrasi membiarkannya kosong pada pesanan yang masih menunggu pembayaran, kedaluwarsa, atau batal, dan perjalanan yang baru tiba di rumah sakit. Payment mengirim ulang settlement saat salinan belum memiliki `paid_at`. Untuk payment lama berstatus `SETTLEMENT` atau `CAPTURE` tanpa `settlement_time`, migrasi memakai `updated_at` sebelum perubahan `patient_id`.
+
+`ledger_opening_balance` menyimpan saldo bersih dan waktu ledger terakhir pada saat migrasi, tanpa mengubah entri lama. Setelah migrasi, penulisan ledger memakai saldo entri terbaru lewat `idx_ledger_latest`.
+
 ## 2. Diagram Hubungan Entitas (ERD) per Proses Bisnis
 
 ### 2.1 Diagram Global Seluruh Domain Sistem

@@ -40,7 +40,7 @@ Response (200 OK):
 ```
 
 ## 2. POST /api/v1/admin/refunds
-Menyelesaikan pengembalian dana manual transaksi `REQUIRES_REFUND` menjadi `REFUNDED`, menandai pembayaran sebagai `REFUND`, dan mencatat entri `DEBIT` berantai dengan penguncian penasihat PostgreSQL.
+Refund manual berlaku untuk booking, konsultasi, dan ambulans. Payment hanya menerima refund setelah salinan pesanan menunjukkan `REQUIRES_REFUND`. Sebelum event tersebut diterima, API mengembalikan `409`. Satu transaksi mencatat pembayaran `REFUND`, satu entri `DEBIT MANUAL_ADMIN_REFUND`, dan event `payment.refunded`. Status sumber pesanan menjadi `REFUNDED` setelah event diproses.
 
 Request Payload:
 ```json
@@ -80,6 +80,8 @@ Request Payload (`PATCH /providers/{id}/verify`):
 ```
 
 ## 4. CRUD Katalog Layanan: /api/v1/admin/services
+
+`base_rate` pada POST dan PUT wajib berupa rupiah bulat positif. Tarif pecahan ditolak dengan `422`.
 - `GET /api/v1/admin/services`: Daftar penuh layanan termasuk yang dinonaktifkan.
 - `POST /api/v1/admin/services`: Tambah layanan baru (`service_name`, `category`, `description`, `base_rate`, `is_active`).
 - `PUT /api/v1/admin/services/{id}`: Ubah entri layanan katalog.

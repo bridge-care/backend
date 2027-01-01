@@ -19,6 +19,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 )
 
@@ -248,11 +249,12 @@ func (s *Service) UpdateStatus(ctx context.Context, sub authz.Subject, id uuid.U
 
 	var payDetails *PostServicePayment
 	if nextStatus == "ARRIVED_HOSPITAL" && res.TotalFare.GreaterThan(decimal.Zero) {
-		payDetails, err = s.issuePostServicePayment(ctx, res)
+		_, payDetails, err = s.tryBilling(ctx, &id)
 		if err != nil {
-			return nil, err
+			logger.Warn("ambulance_billing_failed", "request_id", id.String())
+		} else if payDetails != nil {
+			s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "AMBULANCE_BILLED", "Tagihan pasca-layanan ambulans diterbitkan untuk "+res.RequestCode, "PAYMENT", payDetails.OrderID, map[string]any{"total_fare": res.TotalFare})
 		}
-		s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "AMBULANCE_BILLED", "Tagihan pasca-layanan ambulans diterbitkan untuk "+res.RequestCode, "PAYMENT", payDetails.OrderID, map[string]any{"total_fare": res.TotalFare})
 	}
 	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "AMBULANCE_STATUS_MUTATED", fmt.Sprintf("Status ambulans %s berubah dari %s menjadi %s", res.RequestCode, res.PreviousStatus, res.CurrentStatus), "AMBULANCE_REQUEST", res.RequestID.String(), nil)
 
@@ -276,14 +278,19 @@ func (s *Service) issuePostServicePayment(ctx context.Context, res *TransitionRe
 			RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + res.RequestID.String()[:8],
 		}, nil
 	}
+	contact, err := s.repo.readCustomerContact(ctx, res.PatientID)
+	if err != nil {
+		return nil, err
+	}
 	snapReq := &payment.CreateSnapTokenRequest{
+		PatientID:          res.PatientID,
 		OrderID:            orderID,
 		AmbulanceRequestID: &res.RequestID,
 		GrossAmount:        res.TotalFare,
 	}
-	snapReq.Customer.FullName = res.contact.FullName
-	snapReq.Customer.Email = res.contact.Email
-	snapReq.Customer.Phone = res.contact.Phone
+	snapReq.Customer.FullName = contact.FullName
+	snapReq.Customer.Email = contact.Email
+	snapReq.Customer.Phone = contact.Phone
 	resp, err := s.paymentInitiator.CreateSnapTransaction(ctx, snapReq)
 	if err != nil {
 		return nil, fmt.Errorf("create ambulance post-service invoice error: %w", err)

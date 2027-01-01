@@ -13,7 +13,7 @@ import (
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/platform/identitycopy"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 )
 
 func TestNewPatientOrdersWaitForIdentityRelay(t *testing.T) {
@@ -58,7 +58,7 @@ func TestNewPatientOrdersWaitForIdentityRelay(t *testing.T) {
 	started := make(chan error, 1)
 	timer := time.AfterFunc(250*time.Millisecond, func() {
 		defer close(finished)
-		stop, err := identitycopy.Start(ctx, s.env.PGPool, "")
+		stop, err := sagatest.Start(ctx, s.env)
 		started <- err
 		if stop != nil {
 			<-ctx.Done()

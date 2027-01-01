@@ -21,7 +21,7 @@ func TestIdentityCopyMigrationRebuildsFromLegacyRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := testutil.MigrationsDir()
-	if err := database.RollbackMigration(ctx, env.PGPool, dir, 1); err != nil {
+	if err := database.RollbackMigration(ctx, env.PGPool, dir, countMigrationFiles(t)-11); err != nil {
 		t.Fatal(err)
 	}
 	var dropped bool
@@ -63,7 +63,7 @@ func TestIdentityCopyMigrationRejectsStaleEvents(t *testing.T) {
 	provider := uuid.MustParse("21000000-0000-0000-0000-000000000002")
 	pruned := capturePrunedProviderEvent(t, env, provider)
 	dir := testutil.MigrationsDir()
-	if err := database.RollbackMigration(ctx, env.PGPool, dir, 1); err != nil {
+	if err := database.RollbackMigration(ctx, env.PGPool, dir, countMigrationFiles(t)-11); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := env.PGPool.Exec(ctx, `UPDATE users SET full_name = 'Legacy change' WHERE id = $1`, patient); err != nil {

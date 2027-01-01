@@ -134,22 +134,27 @@ func (s *Service) persistAndInitiatePayment(ctx context.Context, patientID uuid.
 		return nil, err
 	}
 	bookingID := uuid.New()
+	b := buildNewBooking(bookingID, patientID, req, hourlyRate, durationHours)
+	if !b.TotalPrice.IsPositive() {
+		return nil, fmt.Errorf("%w: total price must be at least one rupiah", ErrValidation)
+	}
 	if err := AcquireSlotLocks(ctx, s.redis, req.HealthcareProviderID, bookingID, req.StartTime, req.EndTime); err != nil {
 		return nil, err
 	}
 
-	b := buildNewBooking(bookingID, patientID, req, hourlyRate, durationHours)
 	if err := s.repo.CreateBookingTx(ctx, b); err != nil {
 		ReleaseSlotLocks(ctx, s.redis, req.HealthcareProviderID, bookingID, req.StartTime, req.EndTime)
 		return nil, err
 	}
 
 	orderID := "ORDER-" + b.BookingCode
-	snapToken, redirectURL, err := s.initiateSnap(ctx, contact, b.ID, orderID, b.TotalPrice)
+	snapToken, redirectURL, err := s.initiateSnap(ctx, patientID, contact, b.ID, orderID, b.TotalPrice)
 	if err != nil {
-		_ = s.repo.UpdateBookingStatusConditional(ctx, b.ID, "PENDING_PAYMENT", "CANCELLED")
-		ReleaseSlotLocks(ctx, s.redis, req.HealthcareProviderID, bookingID, req.StartTime, req.EndTime)
-		return nil, err
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		cancelErr := s.repo.UpdateBookingStatusConditional(cleanup, b.ID, "PENDING_PAYMENT", "CANCELLED")
+		ReleaseSlotLocks(cleanup, s.redis, req.HealthcareProviderID, bookingID, req.StartTime, req.EndTime)
+		return nil, errors.Join(payment.ErrSnapUnavailable, err, cancelErr)
 	}
 	s.recordAudit(&patientID, patientID.String(), "PATIENT", "BOOKING_CREATED", audit.FormatBookingCreated(patientID.String(), b.BookingCode, req.HealthcareProviderID.String()), "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"order_id": orderID, "total_price": b.TotalPrice})
 
@@ -167,11 +172,12 @@ func (s *Service) persistAndInitiatePayment(ctx context.Context, patientID uuid.
 	}, nil
 }
 
-func (s *Service) initiateSnap(ctx context.Context, contact CustomerContact, bookingID uuid.UUID, orderID string, totalPrice decimal.Decimal) (string, string, error) {
+func (s *Service) initiateSnap(ctx context.Context, patientID uuid.UUID, contact CustomerContact, bookingID uuid.UUID, orderID string, totalPrice decimal.Decimal) (string, string, error) {
 	if s.paymentInitiator == nil {
 		return "snap-token-" + bookingID.String()[:8], "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + bookingID.String()[:8], nil
 	}
 	snapReq := &payment.CreateSnapTokenRequest{
+		PatientID:   patientID,
 		OrderID:     orderID,
 		BookingID:   &bookingID,
 		GrossAmount: totalPrice,
@@ -366,7 +372,7 @@ func validateSummaryRequest(req *CreateSummaryRequest) error {
 
 func buildNewBooking(bookingID uuid.UUID, patientID uuid.UUID, req *CreateBookingRequest, hourlyRate decimal.Decimal, durationHours int64) *HomeCareBooking {
 	now := time.Now().UTC()
-	totalPrice := hourlyRate.Mul(decimal.NewFromInt(durationHours))
+	totalPrice := hourlyRate.Mul(decimal.NewFromInt(durationHours)).Round(0)
 	bookingCode := fmt.Sprintf("HC-%s-%s", now.Format("20060102"), bookingID.String()[:8])
 	return &HomeCareBooking{
 		ID:                   bookingID,

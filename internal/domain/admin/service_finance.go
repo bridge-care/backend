@@ -2,9 +2,11 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/audit"
 )
 
@@ -42,12 +44,22 @@ func (s *Service) ProcessRefund(ctx context.Context, actor Actor, req *ProcessRe
 	if orderID == "" || reason == "" {
 		return nil, fmt.Errorf("%w: order_id and reason are required", ErrValidation)
 	}
-	res, err := s.repo.ProcessManualRefundTx(ctx, orderID, reason)
+	if s.refunder == nil {
+		return nil, ErrRefundNotEligible
+	}
+	receipt, err := s.refunder.Refund(ctx, orderID, reason)
+	if errors.Is(err, payment.ErrPaymentNotFound) {
+		return nil, ErrRefundNotFound
+	}
+	if errors.Is(err, payment.ErrRefundNotEligible) {
+		return nil, ErrRefundNotEligible
+	}
 	if err != nil {
 		return nil, err
 	}
+	res := ProcessRefundResponse(*receipt)
 	s.record(actor, "REFUND_COMPLETED", audit.FormatRefundCompleted(actor.Name, res.OrderID, res.RefundedAmount), "PAYMENT", res.OrderID, map[string]any{"refunded_amount": res.RefundedAmount, "reason": reason})
-	return res, nil
+	return &res, nil
 }
 
 func (s *Service) GetMetrics(ctx context.Context) (*OperationalMetrics, error) {

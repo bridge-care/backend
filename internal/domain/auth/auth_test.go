@@ -11,6 +11,7 @@ import (
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
@@ -94,9 +95,23 @@ func TestRegisterProviderAtomicAndClaims(t *testing.T) {
 		Email: "nurse.maya@bridgecare.id", Password: "Password123!", FullName: "Ns. Maya Putri", PhoneNumber: "+628123450001",
 		Role: "NURSE", STRNumber: "STR-NURSE-7788", SIPNumber: "SIP-NURSE-7788", Specialization: "Perawat Medis", HourlyRate: decimal.NewFromInt(185000),
 	}
+	fraction := *provReq
+	fraction.Email = "fractional.nurse@bridgecare.id"
+	fraction.PhoneNumber = "+628123450002"
+	fraction.STRNumber = "STR-NURSE-FRACTION"
+	fraction.SIPNumber = "SIP-NURSE-FRACTION"
+	fraction.HourlyRate = decimal.RequireFromString("185000.25")
+	if _, err := svc.RegisterProvider(ctx, &fraction); !errors.Is(err, auth.ErrValidation) {
+		t.Errorf("fractional registration rate must fail validation: %v", err)
+	}
+
 	regResp, err := svc.RegisterProvider(ctx, provReq)
 	if err != nil || regResp.ProviderID == nil || *regResp.ProviderID == uuid.Nil {
 		t.Fatalf("unexpected provider register resp=%+v err=%v", regResp, err)
+	}
+
+	if _, err := svc.UpdateProfile(ctx, &middleware.UserClaims{UserID: regResp.UserID.String(), Role: "NURSE"}, &auth.UpdateProfileRequest{HourlyRate: &fraction.HourlyRate}); !errors.Is(err, auth.ErrValidation) {
+		t.Errorf("fractional profile rate must fail validation: %v", err)
 	}
 
 	loginResp, _, err := svc.Login(ctx, &auth.LoginRequest{Email: provReq.Email, Password: provReq.Password})

@@ -28,6 +28,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/middleware"
@@ -43,15 +44,17 @@ import (
 const appVersion = "0.1.0"
 
 type domainHandlers struct {
-	auth         *auth.Handler
-	authChecker  middleware.TokenRevocationChecker
-	publicKey    ed25519.PublicKey
-	booking      *booking.Handler
-	consultation *consultation.Handler
-	ambulance    *ambulance.Handler
-	payment      *payment.Handler
-	storage      *storage.Handler
-	admin        *admin.Handler
+	auth          *auth.Handler
+	authChecker   middleware.TokenRevocationChecker
+	publicKey     ed25519.PublicKey
+	booking       *booking.Handler
+	consultation  *consultation.Handler
+	ambulance     *ambulance.Handler
+	payment       *payment.Handler
+	storage       *storage.Handler
+	admin         *admin.Handler
+	billing       *ambulance.Service
+	subscriptions []events.Subscription
 }
 
 func main() {
@@ -102,15 +105,24 @@ func run() error {
 		}
 	}()
 
-	stopEvents, err := identitycopy.Start(ctx, pgPool, cfg.NATSURL)
+	handlers, stopHubs := wireDomains(ctx, cfg, pgPool, redisClient, signer)
+	defer stopHubs()
+	stopEvents, err := events.Start(ctx, pgPool, cfg.NATSURL, handlers.subscriptions...)
 	if err != nil {
-		logger.Error("identity events initialization failed")
+		logger.Error("application events initialization failed")
 		return err
 	}
 	defer stopEvents()
-
-	handlers, stopHubs := wireDomains(ctx, cfg, pgPool, redisClient, signer)
-	defer stopHubs()
+	billingCtx, cancelBilling := context.WithCancel(ctx)
+	billingDone := make(chan struct{})
+	go func() {
+		defer close(billingDone)
+		handlers.billing.RunBilling(billingCtx)
+	}()
+	defer func() {
+		cancelBilling()
+		<-billingDone
+	}()
 	router := buildRouter(cfg, pgPool, redisClient, handlers)
 	stopCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -175,16 +187,22 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	adminService := admin.NewService(admin.NewRepository(pgPool), auditService)
 	adminService.SetTokenRevoker(authService, time.Duration(cfg.RefreshTokenExpiryDays)*24*time.Hour)
 
+	adminService.SetRefunder(paymentService)
+	subs := append(identitycopy.Subscriptions(), payment.Subscriptions()...)
+	subs = append(subs, booking.PaymentSubscription(redisClient, auditService), consultation.PaymentSubscription(auditService), ambulance.PaymentSubscription(auditService))
+
 	return &domainHandlers{
-			auth:         auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
-			authChecker:  authService,
-			publicKey:    signer.PublicKey(),
-			booking:      booking.NewHandler(bookingService),
-			consultation: consultation.NewHandler(consultationService, wsHub),
-			ambulance:    ambulance.NewHandler(ambulanceService, ambHub),
-			payment:      payment.NewHandler(paymentService),
-			storage:      storage.NewHandler(fileStorage, storageRepo),
-			admin:        admin.NewHandler(adminService),
+			auth:          auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
+			authChecker:   authService,
+			publicKey:     signer.PublicKey(),
+			booking:       booking.NewHandler(bookingService),
+			consultation:  consultation.NewHandler(consultationService, wsHub),
+			ambulance:     ambulance.NewHandler(ambulanceService, ambHub),
+			payment:       payment.NewHandler(paymentService),
+			storage:       storage.NewHandler(fileStorage, storageRepo),
+			admin:         admin.NewHandler(adminService),
+			billing:       ambulanceService,
+			subscriptions: subs,
 		}, func() {
 			wsHub.Stop()
 			ambHub.Stop()

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
@@ -19,6 +18,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
 
 var (
@@ -111,13 +111,6 @@ func (s *Service) applyWebhookTx(ctx context.Context, payload *MidtransWebhookPa
 	if !amount.Equal(p.GrossAmount) {
 		return nil, ErrGrossAmountMismatch
 	}
-	targetAmount, err := s.repo.GetTargetAuthoritativeAmountTx(ctx, tx, p)
-	if err != nil {
-		return nil, err
-	}
-	if !amount.Equal(targetAmount) {
-		return nil, ErrGrossAmountMismatch
-	}
 	if cur := strings.TrimSpace(payload.Currency); cur != "" && !strings.EqualFold(cur, strings.TrimSpace(p.Currency)) {
 		return nil, fmt.Errorf("%w: currency mismatch", ErrValidation)
 	}
@@ -127,36 +120,43 @@ func (s *Service) applyWebhookTx(ctx context.Context, payload *MidtransWebhookPa
 	hashRaw := sha512.Sum512(payloadBytes)
 	payloadHash := hex.EncodeToString(hashRaw[:])
 
-	isNew, err := s.repo.InsertWebhookEventIfNewTx(ctx, tx, payload.OrderID, txStatus, payloadHash, payloadBytes)
+	key := webhookStatusKey(txStatus, strings.TrimSpace(payload.StatusCode), strings.ToLower(strings.TrimSpace(payload.FraudStatus)))
+	isNew, err := s.repo.InsertWebhookEventIfNewTx(ctx, tx, payload.OrderID, key, payloadHash, payloadBytes)
 	if err != nil {
 		return nil, err
 	}
-	if !isNew {
-		_ = tx.Commit(ctx)
-		return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "NOOP_DUPLICATE_EVENT_IGNORED", Status: p.TransactionStatus}, nil
-	}
-	if isIgnoredTransition(p.TransactionStatus, txStatus) {
-		_ = tx.Commit(ctx)
+	if !isNew || isIgnoredTransition(p.TransactionStatus, txStatus) {
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
 		return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "NOOP_DUPLICATE_EVENT_IGNORED", Status: p.TransactionStatus}, nil
 	}
 
-	res, slotInfo, err := s.mutatePaymentStateTx(ctx, tx, p, payload, txStatus, amount)
+	res, err := s.mutatePaymentStateTx(ctx, tx, p, payload, txStatus, amount)
 	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit webhook tx error: %w", err)
 	}
-	if slotInfo != nil {
-		s.releaseOwnedBookingSlotLocks(ctx, slotInfo.providerID, *p.BookingID, slotInfo.start, slotInfo.end)
+	if res.Action == "SETTLEMENT_RECORDED" {
+		s.recordAudit("PAYMENT_SETTLED", audit.FormatPaymentSettled("Pelanggan", amount, p.OrderID), p.OrderID, map[string]any{"amount": amount, "payment_type": payload.PaymentType})
 	}
 	return res, nil
 }
 
-type bookingSlotWindow struct {
-	providerID uuid.UUID
-	start      time.Time
-	end        time.Time
+func webhookStatusKey(status, code, fraud string) string {
+	switch {
+	case status == "settlement" && code != "200":
+		return "settlement_rejected"
+	case status == "capture" && (code != "200" || fraud != "accept"):
+		if fraud == "deny" {
+			return "capture_denied"
+		}
+		return "capture_pending"
+	default:
+		return status
+	}
 }
 
 func isIgnoredTransition(currentStatus, nextEvent string) bool {
@@ -169,124 +169,54 @@ func isIgnoredTransition(currentStatus, nextEvent string) bool {
 	return false
 }
 
-func (s *Service) mutatePaymentStateTx(ctx context.Context, tx pgx.Tx, p *Payment, payload *MidtransWebhookPayload, txStatus string, amount decimal.Decimal) (*WebhookProcessingResult, *bookingSlotWindow, error) {
+func (s *Service) mutatePaymentStateTx(ctx context.Context, tx pgx.Tx, p *Payment, payload *MidtransWebhookPayload, txStatus string, amount decimal.Decimal) (*WebhookProcessingResult, error) {
 	statusCode := strings.TrimSpace(payload.StatusCode)
 	fraudStatus := strings.ToLower(strings.TrimSpace(payload.FraudStatus))
-	if txStatus == "settlement" {
+	if txStatus == "settlement" || txStatus == "capture" && statusCode == "200" && fraudStatus == "accept" {
 		if statusCode != "200" {
-			return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "STATUS_UPDATED", Status: p.TransactionStatus}, nil, nil
+			return &WebhookProcessingResult{OrderID: p.OrderID, Action: "STATUS_UPDATED", Status: p.TransactionStatus}, nil
 		}
 		return s.handleSettlementTx(ctx, tx, p, payload, amount)
 	}
 	if txStatus == "capture" {
-		switch {
-		case statusCode == "200" && fraudStatus == "accept":
-			return s.handleSettlementTx(ctx, tx, p, payload, amount)
-		case fraudStatus == "deny":
-			txStatus = "deny"
-		default:
-			return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "STATUS_UPDATED", Status: "PENDING"}, nil, nil
+		if fraudStatus != "deny" {
+			return &WebhookProcessingResult{OrderID: p.OrderID, Action: "STATUS_UPDATED", Status: p.TransactionStatus}, nil
 		}
+		txStatus = "deny"
 	}
 
 	mapped := mapGatewayStatus(txStatus)
+	if mapped == "PENDING" && p.TransactionStatus != "PENDING" {
+		return &WebhookProcessingResult{OrderID: p.OrderID, Action: "NOOP_DUPLICATE_EVENT_IGNORED", Status: p.TransactionStatus}, nil
+	}
 	if err := s.repo.UpdatePaymentStatusTx(ctx, tx, p.OrderID, mapped, payload.PaymentType, nil); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-
-	var slotInfo *bookingSlotWindow
-	if txStatus == "expire" || txStatus == "cancel" || txStatus == "deny" {
-		targetStatus := "CANCELLED"
-		if txStatus == "expire" {
-			targetStatus = "EXPIRED"
+	if mapped == "EXPIRE" || mapped == "CANCEL" || mapped == "DENY" {
+		reason := "CANCELLED"
+		if mapped == "EXPIRE" {
+			reason = "EXPIRED"
 		}
-		if err := s.repo.CancelOrExpireTargetPendingTx(ctx, tx, p, targetStatus); err != nil {
-			return nil, nil, err
+		if err := ordersaga.AppendPayment(ctx, tx, p.OrderID, ordersaga.Closed, ordersaga.Closure{Target: p.target(), Reason: reason}); err != nil {
+			return nil, err
 		}
-		slotInfo = s.loadBookingSlotInfo(ctx, tx, p)
 	}
-	return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "STATUS_UPDATED", Status: mapped}, slotInfo, nil
+	return &WebhookProcessingResult{OrderID: p.OrderID, Action: "STATUS_UPDATED", Status: mapped}, nil
 }
 
-func (s *Service) handleSettlementTx(ctx context.Context, tx pgx.Tx, p *Payment, payload *MidtransWebhookPayload, amount decimal.Decimal) (*WebhookProcessingResult, *bookingSlotWindow, error) {
+func (s *Service) handleSettlementTx(ctx context.Context, tx pgx.Tx, p *Payment, payload *MidtransWebhookPayload, amount decimal.Decimal) (*WebhookProcessingResult, error) {
 	now := time.Now().UTC()
-	confirmed, err := s.repo.ConfirmTargetPendingTx(ctx, tx, p)
-	if err != nil && !errors.Is(err, ErrSlotOverlapConflict) {
-		return nil, nil, err
-	}
-	if err != nil || !confirmed {
-		if err := s.repo.MarkTargetRequiresRefundTx(ctx, tx, p); err != nil {
-			return nil, nil, err
-		}
-		if err := s.repo.UpdatePaymentStatusTx(ctx, tx, p.OrderID, "SETTLEMENT", payload.PaymentType, &now); err != nil {
-			return nil, nil, err
-		}
-		if err := s.repo.AppendChainedLedgerTx(
-			ctx, tx, &p.ID, p.OrderID, "CREDIT", amount,
-			"LATE_SETTLEMENT_OVERLAP_REFUND", "Late settlement or slot conflict requires manual refund",
-		); err != nil {
-			return nil, nil, err
-		}
-		s.recordAudit("PAYMENT_REQUIRES_REFUND", fmt.Sprintf("Pembayaran pesanan %s senilai Rp %s memicu kompensasi REQUIRES_REFUND", p.OrderID, amount.StringFixed(2)), p.OrderID, map[string]any{"amount": amount})
-		return &WebhookProcessingResult{
-			OrderID: payload.OrderID,
-			Action:  "MUTATION_REQUIRES_REFUND",
-			Status:  "REQUIRES_REFUND",
-			Reason:  "SLOT_OVERLAPPED_DURING_LATE_SETTLEMENT",
-		}, nil, nil
-	}
-
 	if err := s.repo.UpdatePaymentStatusTx(ctx, tx, p.OrderID, "SETTLEMENT", payload.PaymentType, &now); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := s.repo.AppendChainedLedgerTx(ctx, tx, &p.ID, p.OrderID, "CREDIT", amount, "PAYMENT_SETTLEMENT", "Payment settled via webhook"); err != nil {
-		return nil, nil, err
-	}
-	s.recordAudit("PAYMENT_SETTLED", audit.FormatPaymentSettled("Pelanggan", amount, p.OrderID), p.OrderID, map[string]any{"amount": amount, "payment_type": payload.PaymentType})
-	slotInfo := s.loadBookingSlotInfo(ctx, tx, p)
-	return &WebhookProcessingResult{OrderID: payload.OrderID, Action: "MUTATION_APPLIED", Status: "CONFIRMED"}, slotInfo, nil
-}
-
-func (s *Service) loadBookingSlotInfo(ctx context.Context, tx pgx.Tx, p *Payment) *bookingSlotWindow {
-	if p.BookingID == nil {
-		return nil
-	}
-	provID, st, en, err := s.repo.GetBookingSlotPeriodTx(ctx, tx, *p.BookingID)
-	if err != nil {
-		return nil
-	}
-	return &bookingSlotWindow{providerID: provID, start: st, end: en}
-}
-
-func (s *Service) CreateSnapTransaction(ctx context.Context, req *CreateSnapTokenRequest) (*CreateSnapTokenResponse, error) {
-	req.GrossAmount = req.GrossAmount.Round(0)
-	if err := validateSnapRequest(req); err != nil {
 		return nil, err
 	}
-	gwResp, err := s.gateway.CreateTransaction(ctx, req)
-	if err != nil {
+	event := ordersaga.Settlement{Target: p.target(), Amount: amount, At: now}
+	if err := ordersaga.AppendPayment(ctx, tx, p.OrderID, ordersaga.Settled, event); err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
-	p := &Payment{
-		ID:                 uuid.New(),
-		OrderID:            req.OrderID,
-		BookingID:          req.BookingID,
-		ConsultationID:     req.ConsultationID,
-		AmbulanceRequestID: req.AmbulanceRequestID,
-		GrossAmount:        req.GrossAmount,
-		Currency:           "IDR",
-		TransactionStatus:  "PENDING",
-		PaymentToken:       &gwResp.Token,
-		RedirectURL:        &gwResp.RedirectURL,
-		ExpiryTime:         now.Add(15 * time.Minute),
-		CreatedAt:          now,
-		UpdatedAt:          now,
-	}
-	if err := s.repo.CreatePayment(ctx, p); err != nil {
-		return nil, err
-	}
-	return gwResp, nil
+	return &WebhookProcessingResult{OrderID: p.OrderID, Action: "SETTLEMENT_RECORDED", Status: "SETTLEMENT"}, nil
 }
 
 func (s *Service) ListPayments(ctx context.Context, sub authz.Subject, status string, serviceType string, page int, limit int) ([]PaymentOwnerInfo, int, error) {
@@ -324,6 +254,9 @@ func (s *Service) GetPaymentAuthorized(ctx context.Context, sub authz.Subject, o
 func validateSnapRequest(req *CreateSnapTokenRequest) error {
 	if strings.TrimSpace(req.OrderID) == "" || req.GrossAmount.LessThanOrEqual(decimal.Zero) {
 		return fmt.Errorf("%w: order_id and positive gross_amount are required", ErrValidation)
+	}
+	if !req.GrossAmount.Equal(req.GrossAmount.Round(0)) {
+		return fmt.Errorf("%w: gross_amount must be a whole number of rupiah", ErrValidation)
 	}
 	targets := 0
 	if req.BookingID != nil {

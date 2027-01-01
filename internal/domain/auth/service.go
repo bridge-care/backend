@@ -11,7 +11,6 @@ import (
 
 	"github.com/google/uuid"
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/shopspring/decimal"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/bridge-care/backend/internal/platform/audit"
@@ -123,8 +122,8 @@ func (s *Service) RegisterProvider(ctx context.Context, req *RegisterProviderReq
 	if strings.TrimSpace(req.STRNumber) == "" || strings.TrimSpace(req.SIPNumber) == "" || strings.TrimSpace(req.Specialization) == "" {
 		return nil, fmt.Errorf("%w: str_number, sip_number, and specialization are required", ErrValidation)
 	}
-	if req.HourlyRate.LessThanOrEqual(decimal.Zero) {
-		return nil, fmt.Errorf("%w: hourly_rate must be positive", ErrValidation)
+	if !req.HourlyRate.IsPositive() || !req.HourlyRate.Equal(req.HourlyRate.Round(0)) {
+		return nil, fmt.Errorf("%w: hourly_rate must be a positive whole number of rupiah", ErrValidation)
 	}
 	if hasNonEmptyString(req.STRDocumentURL) || hasNonEmptyString(req.SIPDocumentURL) {
 		return nil, fmt.Errorf("%w: credential document URLs must be uploaded after authentication", ErrValidation)
@@ -257,8 +256,8 @@ func (s *Service) UpdateProfile(ctx context.Context, claims *middleware.UserClai
 	if err != nil {
 		return nil, err
 	}
-	if req.HourlyRate != nil && req.HourlyRate.LessThanOrEqual(decimal.Zero) {
-		return nil, fmt.Errorf("%w: hourly_rate must be positive", ErrValidation)
+	if req.HourlyRate != nil && (!req.HourlyRate.IsPositive() || !req.HourlyRate.Equal(req.HourlyRate.Round(0))) {
+		return nil, fmt.Errorf("%w: hourly_rate must be a positive whole number of rupiah", ErrValidation)
 	}
 	var errVal error
 	req.STRDocumentURL, errVal = s.validateOwnedDocumentURL(ctx, userID, req.STRDocumentURL)

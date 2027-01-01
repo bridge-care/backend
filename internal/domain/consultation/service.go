@@ -88,7 +88,8 @@ func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, r
 	if !doctor.IsVerified {
 		return nil, ErrProviderUnverified
 	}
-	if doctor.HourlyRate.LessThanOrEqual(decimal.Zero) {
+	price := doctor.HourlyRate.Round(0)
+	if !price.IsPositive() {
 		return nil, fmt.Errorf("%w: doctor consultation rate must be positive", ErrValidation)
 	}
 
@@ -115,7 +116,7 @@ func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, r
 		DoctorID:           req.DoctorID,
 		ScheduledStart:     req.ScheduledStart,
 		MaxDurationSeconds: 1800,
-		Price:              doctor.HourlyRate,
+		Price:              price,
 		Status:             "PENDING_PAYMENT",
 		CreatedAt:          now,
 		UpdatedAt:          now,
@@ -127,10 +128,12 @@ func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, r
 	}
 
 	orderID := "ORDER-" + code
-	snapToken, redirectURL, err := s.initiateSnap(ctx, contact, consultationID, orderID, c.Price)
+	snapToken, redirectURL, err := s.initiateSnap(ctx, patientID, contact, consultationID, orderID, c.Price)
 	if err != nil {
-		_ = s.repo.CancelPendingConsultation(ctx, consultationID)
-		return nil, err
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		cancelErr := s.repo.CancelPendingConsultation(cleanup, consultationID)
+		return nil, errors.Join(payment.ErrSnapUnavailable, err, cancelErr)
 	}
 	s.recordAudit(&patientID, patientID.String(), "PATIENT", "CONSULTATION_CREATED", "Pasien membuat sesi telekonsultasi "+code, "CONSULTATION", consultationID.String(), map[string]any{"order_id": orderID, "price": c.Price})
 
@@ -147,11 +150,12 @@ func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, r
 	}, nil
 }
 
-func (s *Service) initiateSnap(ctx context.Context, contact *CustomerContact, consultationID uuid.UUID, orderID string, amount decimal.Decimal) (string, string, error) {
+func (s *Service) initiateSnap(ctx context.Context, patientID uuid.UUID, contact *CustomerContact, consultationID uuid.UUID, orderID string, amount decimal.Decimal) (string, string, error) {
 	if s.paymentInitiator == nil {
 		return "snap-token-" + consultationID.String()[:8], "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + consultationID.String()[:8], nil
 	}
 	snapReq := &payment.CreateSnapTokenRequest{
+		PatientID:      patientID,
 		OrderID:        orderID,
 		ConsultationID: &consultationID,
 		GrossAmount:    amount,

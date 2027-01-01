@@ -11,6 +11,8 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/platform/authz"
+
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
 
 type transitionState struct {
@@ -20,24 +22,21 @@ type transitionState struct {
 	pickupLat, pickupLon float64
 	estimatedDistance    *float64
 	createdAt            time.Time
+	paidAt               *time.Time
 }
 
-func readTransition(ctx context.Context, db interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, id uuid.UUID, sub authz.Subject, nextStatus string, lock bool) (transitionState, error) {
+func readTransition(ctx context.Context, tx pgx.Tx, id uuid.UUID, sub authz.Subject, nextStatus string) (transitionState, error) {
 	query := `
 		SELECT ar.status::text, ar.request_code, ar.patient_id, ar.assigned_fleet_id, f.driver_id,
-		       ar.pickup_latitude, ar.pickup_longitude, ar.estimated_distance_km, ar.created_at
+		       ar.pickup_latitude, ar.pickup_longitude, ar.estimated_distance_km, ar.created_at, ar.paid_at
 		FROM ambulance_requests ar
 		LEFT JOIN ambulance_fleets f ON f.id = ar.assigned_fleet_id
 		WHERE ar.id = $1
+		FOR UPDATE OF ar
 	`
-	if lock {
-		query += "FOR UPDATE OF ar"
-	}
 	var state transitionState
-	err := db.QueryRow(ctx, query, id).Scan(&state.status, &state.code, &state.patientID, &state.fleetID, &state.driverID,
-		&state.pickupLat, &state.pickupLon, &state.estimatedDistance, &state.createdAt)
+	err := tx.QueryRow(ctx, query, id).Scan(&state.status, &state.code, &state.patientID, &state.fleetID, &state.driverID,
+		&state.pickupLat, &state.pickupLon, &state.estimatedDistance, &state.createdAt, &state.paidAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if nextStatus == "ARRIVED_HOSPITAL" && sub.Role != "ADMIN" && sub.Role != "DISPATCHER" {
 			return state, authz.ErrAccessDenied
@@ -57,19 +56,6 @@ func readTransition(ctx context.Context, db interface {
 }
 
 func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub authz.Subject, nextStatus string) (*TransitionResult, error) {
-	var patientID uuid.UUID
-	var contact *CustomerContact
-	if nextStatus == "ARRIVED_HOSPITAL" {
-		state, err := readTransition(ctx, r.pool, id, sub, nextStatus, false)
-		if err != nil {
-			return nil, err
-		}
-		patientID = state.patientID
-		contact, err = r.readCustomerContact(ctx, patientID)
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -77,25 +63,12 @@ func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub a
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	state, err := readTransition(ctx, tx, id, sub, nextStatus, true)
+	state, err := readTransition(ctx, tx, id, sub, nextStatus)
 	if err != nil {
 		return nil, err
 	}
-	if contact != nil && patientID != state.patientID {
-		return nil, ErrInvalidTransition
-	}
-	if state.status == "ARRIVED_HOSPITAL" && nextStatus == "COMPLETED" {
-		var settled bool
-		if err := tx.QueryRow(
-			ctx,
-			"SELECT EXISTS (SELECT 1 FROM payments WHERE ambulance_request_id = $1 AND transaction_status IN ('SETTLEMENT', 'CAPTURE'))",
-			id,
-		).Scan(&settled); err != nil {
-			return nil, fmt.Errorf("verify ambulance payment settlement error: %w", err)
-		}
-		if !settled {
-			return nil, fmt.Errorf("%w: ambulance request requires settled payment before completion", ErrInvalidTransition)
-		}
+	if state.status == "ARRIVED_HOSPITAL" && nextStatus == "COMPLETED" && state.paidAt == nil {
+		return nil, fmt.Errorf("%w: ambulance request requires settled payment before completion", ErrInvalidTransition)
 	}
 
 	totalFare := decimal.Zero
@@ -112,7 +85,9 @@ func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub a
 	if nextStatus == "ARRIVED_HOSPITAL" {
 		_, err = tx.Exec(ctx, `
 			UPDATE ambulance_requests
-			SET status = $1::ambulance_request_status_enum, total_fare = $2, updated_at = CURRENT_TIMESTAMP
+			SET status = $1::ambulance_request_status_enum, total_fare = $2, updated_at = CURRENT_TIMESTAMP,
+			    billing_status = CASE WHEN $2::numeric > 0 THEN 'PENDING' ELSE 'NONE' END,
+			    billing_next_attempt_at = CASE WHEN $2::numeric > 0 THEN clock_timestamp() END
 			WHERE id = $3
 		`, nextStatus, totalFare, id)
 	} else {
@@ -126,6 +101,9 @@ func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub a
 		return nil, fmt.Errorf("update ambulance request status error: %w", err)
 	}
 
+	if err := ordersaga.Ambulance.Append(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit status tx error: %w", err)
 	}
@@ -137,7 +115,6 @@ func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub a
 		PreviousStatus: state.status,
 		CurrentStatus:  nextStatus,
 		TotalFare:      totalFare,
-		contact:        contact,
 	}, nil
 }
 
@@ -225,7 +202,7 @@ func computePostServiceFareTx(ctx context.Context, tx pgx.Tx, fleetID *uuid.UUID
 
 func authorizeStatusTransition(sub authz.Subject, patientID uuid.UUID, driverID *uuid.UUID, current, next string) error {
 	if current == "ARRIVED_HOSPITAL" && next == "COMPLETED" {
-		if sub.Role == "ADMIN" {
+		if sub.Role == "ADMIN" || sub.Role == "AMBULANCE_DRIVER" && driverID != nil && *driverID == sub.UserID {
 			return nil
 		}
 		return authz.ErrAccessDenied

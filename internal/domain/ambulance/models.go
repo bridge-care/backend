@@ -99,7 +99,7 @@ type UpdateStatusResponse struct {
 	PreviousStatus string              `json:"previous_status"`
 	CurrentStatus  string              `json:"current_status"`
 	TotalFare      decimal.Decimal     `json:"total_fare"`
-	PaymentDetails *PostServicePayment `json:"payment_details,omitempty"`
+	PaymentDetails *PostServicePayment `json:"payment_details"`
 }
 
 type AmbulanceWSTicketRequest struct {
@@ -159,5 +159,4 @@ type TransitionResult struct {
 	PreviousStatus string
 	CurrentStatus  string
 	TotalFare      decimal.Decimal
-	contact        *CustomerContact
 }

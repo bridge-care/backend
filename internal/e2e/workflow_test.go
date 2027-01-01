@@ -28,11 +28,12 @@ import (
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/platform/storage"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
-	"github.com/bridge-care/backend/internal/testutil/identitytest"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 	"github.com/bridge-care/backend/internal/worker"
 )
 
@@ -55,11 +56,14 @@ func (s *stubE2ESnapGateway) CreateTransaction(_ context.Context, req *payment.C
 func setupE2ESuite(t *testing.T) *e2eSuite {
 	t.Helper()
 	s := setupE2EOrders(t)
-	identitytest.StartRelay(t, s.env)
+	sagatest.StartRelay(t, s.env)
 	return s
 }
 
-func setupE2EOrders(t *testing.T) *e2eSuite {
+func setupE2EOrders(t *testing.T, gateways ...payment.SnapGateway) *e2eSuite {
+	if len(gateways) == 0 {
+		gateways = []payment.SnapGateway{&stubE2ESnapGateway{}}
+	}
 	t.Helper()
 	t.Setenv("USER_DEFAULT_PASSWORD", "E2ETestPass123!")
 	env := testutil.SetupTestEnv(t)
@@ -74,7 +78,7 @@ func setupE2EOrders(t *testing.T) *e2eSuite {
 	}
 	signer, verifier := tokentest.New(t)
 	authSvc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, signer)
-	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubE2ESnapGateway{})
+	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, gateways...)
 	bkgSvc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, paySvc)
 
 	r := chi.NewRouter()
@@ -227,10 +231,11 @@ func TestE2EDuplicateWebhookIdempotency(t *testing.T) {
 		t.Fatalf("expected sequential duplicate webhook 200 OK, got %d", seqDup.Code)
 	}
 
+	sagatest.WaitStatus(t, s.env, "BOOKING", createEnv.Data.BookingID, "CONFIRMED")
 	var hookCount, ledgerCount int
 	_ = s.env.PGPool.QueryRow(context.Background(), "SELECT COUNT(*) FROM payment_webhook_events WHERE order_id = $1", hook.OrderID).Scan(&hookCount)
 	_ = s.env.PGPool.QueryRow(context.Background(), "SELECT COUNT(*) FROM financial_ledger_entries WHERE order_id = $1", hook.OrderID).Scan(&ledgerCount)
-	if hookCount != 1 || ledgerCount > 1 {
+	if hookCount != 1 || ledgerCount != 1 {
 		t.Fatalf("expected 1 webhook event and 0 duplicate ledger, hook=%d ledger=%d", hookCount, ledgerCount)
 	}
 }
@@ -258,6 +263,8 @@ func TestE2ELateWebhookCompensationRequiresRefund(t *testing.T) {
 		t.Fatalf("expected 200 handling late overlap webhook A, got %d body=%s", recA.Code, recA.Body.String())
 	}
 
+	sagatest.WaitStatus(t, s.env, "BOOKING", bookingB, "CONFIRMED")
+	sagatest.WaitStatus(t, s.env, "BOOKING", bookingA, "REQUIRES_REFUND")
 	var statusA, statusB, reason, entryType string
 	var balance decimal.Decimal
 	_ = s.env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", bookingA).Scan(&statusA)
@@ -267,9 +274,18 @@ func TestE2ELateWebhookCompensationRequiresRefund(t *testing.T) {
 	if statusB != "CONFIRMED" || statusA != "REQUIRES_REFUND" {
 		t.Fatalf("expected B=CONFIRMED and A=REQUIRES_REFUND, got B=%s A=%s", statusB, statusA)
 	}
-	if entryType != "CREDIT" || reason != "LATE_SETTLEMENT_OVERLAP_REFUND" || !balance.GreaterThanOrEqual(amount) {
-		t.Fatalf("expected chained CREDIT LATE_SETTLEMENT_OVERLAP_REFUND ledger entry, got type=%s reason=%s balance=%s", entryType, reason, balance)
+	if entryType != "CREDIT" || reason != "PAYMENT_SETTLEMENT" || !balance.GreaterThanOrEqual(amount) {
+		t.Fatalf("expected chained CREDIT PAYMENT_SETTLEMENT ledger entry, got type=%s reason=%s balance=%s", entryType, reason, balance)
 	}
+	if err := s.env.PGPool.QueryRow(ctx, `SELECT refund_reason FROM payment_orders WHERE order_type = 'BOOKING' AND order_ref = $1`, bookingA).Scan(&reason); err != nil || reason != "LATE_SETTLEMENT_OVERLAP_REFUND" {
+		t.Fatalf("expected overlap reason in order copy: %q %v", reason, err)
+	}
+	pay := payment.NewService(payment.NewRepository(s.env.PGPool), &config.Config{}, s.env.RedisClient)
+	if _, err := pay.Refund(ctx, orderA, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	sagatest.WaitStatus(t, s.env, "BOOKING", bookingA, "REFUNDED")
+	assertLedger(t, s.env, 3, amount)
 }
 
 func TestE2ELateExpiredWebhookCompensation(t *testing.T) {
@@ -291,6 +307,8 @@ func TestE2ELateExpiredWebhookCompensation(t *testing.T) {
 		t.Fatalf("expected 200 compensating expired booking A, got %d", recA.Code)
 	}
 
+	sagatest.WaitStatus(t, s.env, "BOOKING", bookingB, "CONFIRMED")
+	sagatest.WaitStatus(t, s.env, "BOOKING", bookingA, "REQUIRES_REFUND")
 	var statusA, statusB string
 	var balance decimal.Decimal
 	_ = s.env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", bookingA).Scan(&statusA)
@@ -322,6 +340,7 @@ func insertE2EBookingPayment(ctx context.Context, t *testing.T, env *testutil.Te
 	if err != nil {
 		t.Fatalf("insert e2e payment error: %v", err)
 	}
+	sagatest.PublishFixture(t, env, ordersaga.Booking, bID)
 	return bID, orderID
 }
 
@@ -340,7 +359,7 @@ func buildSignedHook(orderID string, amount decimal.Decimal, key string) payment
 func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 	t.Setenv("USER_DEFAULT_PASSWORD", "E2ETestPass123!")
 	env := testutil.SetupTestEnv(t)
-	identitytest.StartRelay(t, env)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
 		t.Fatalf("seed e2e db error: %v", err)
@@ -407,6 +426,8 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 	if hookRec := s.doRequest(http.MethodPost, "/api/v1/payments/webhooks/midtrans", hook, ""); hookRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 settling consultation payment, got %d body=%s", hookRec.Code, hookRec.Body.String())
 	}
+
+	sagatest.WaitStatus(t, env, "CONSULTATION", consID, "PAID_WAITING_DOCTOR")
 
 	pTicket := issueE2EWSTicket(t, s, consID, patientTok)
 	dTicket := issueE2EWSTicket(t, s, consID, doctorTok)

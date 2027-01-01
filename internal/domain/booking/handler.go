@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/middleware"
@@ -219,6 +220,8 @@ func parsePageLimit(rawPage string, rawLimit string) (int, int) {
 
 func handleCreateBookingError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, payment.ErrSnapUnavailable):
+		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Payment gateway is temporarily unavailable", nil)
 	case errors.Is(err, identitycopy.ErrNotReady):
 		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Patient contact is temporarily unavailable", nil)
 	case errors.Is(err, ErrSlotAlreadyLocked), errors.Is(err, ErrTooManyPendingBookings):

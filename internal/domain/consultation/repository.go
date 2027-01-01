@@ -13,6 +13,7 @@ import (
 
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
 
 var (
@@ -207,6 +208,9 @@ func (r *Repository) CreateConsultationWithQuotaTx(ctx context.Context, c *Consu
 	if err := insertConsultationTx(ctx, tx, c); err != nil {
 		return err
 	}
+	if err := ordersaga.Consultation.Append(ctx, tx, c.ID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -309,7 +313,12 @@ func (r *Repository) StartConsultationSession(ctx context.Context, id uuid.UUID)
 	`
 	var startedAt time.Time
 	var maxDuration int
-	err := r.pool.QueryRow(ctx, query, id).Scan(&startedAt, &maxDuration)
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, query, id).Scan(&startedAt, &maxDuration); err != nil {
+			return err
+		}
+		return ordersaga.Consultation.Append(ctx, tx, id)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, 0, nil
@@ -329,7 +338,12 @@ func (r *Repository) EndConsultationEarly(ctx context.Context, id uuid.UUID) (ti
 		RETURNING actual_ended_at
 	`
 	var endedAt time.Time
-	err := r.pool.QueryRow(ctx, query, id).Scan(&endedAt)
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, query, id).Scan(&endedAt); err != nil {
+			return err
+		}
+		return ordersaga.Consultation.Append(ctx, tx, id)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return time.Time{}, ErrInvalidSessionState
@@ -340,12 +354,13 @@ func (r *Repository) EndConsultationEarly(ctx context.Context, id uuid.UUID) (ti
 }
 
 func (r *Repository) CancelPendingConsultation(ctx context.Context, id uuid.UUID) error {
-	_, err := r.pool.Exec(ctx, `
-		UPDATE consultations
-		SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1 AND status = 'PENDING_PAYMENT'
-	`, id)
-	return err
+	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		_, err := ordersaga.Consultation.Exec(ctx, tx, id, `
+			UPDATE consultations SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP
+			WHERE id = $1 AND status = 'PENDING_PAYMENT'
+		`, id)
+		return err
+	})
 }
 
 func (r *Repository) ListConsultationsBySubject(ctx context.Context, sub authz.Subject) ([]Consultation, error) {
@@ -448,12 +463,14 @@ func (r *Repository) FileSummary(ctx context.Context, id uuid.UUID, summary stri
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $3 AND status IN ('CONSULTATION_ENDED', 'ACTIVE')
 	`
-	tag, err := r.pool.Exec(ctx, query, summary, prescriptionJSON, id)
-	if err != nil {
-		return fmt.Errorf("file summary error: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrInvalidSessionState
-	}
-	return nil
+	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		changed, err := ordersaga.Consultation.Exec(ctx, tx, id, query, summary, prescriptionJSON, id)
+		if err != nil {
+			return fmt.Errorf("file summary error: %w", err)
+		}
+		if !changed {
+			return ErrInvalidSessionState
+		}
+		return nil
+	})
 }

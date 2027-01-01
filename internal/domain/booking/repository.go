@@ -13,6 +13,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
 
 var (
@@ -232,6 +233,9 @@ func (r *Repository) CreateBookingTx(ctx context.Context, b *HomeCareBooking) er
 	); err != nil {
 		return fmt.Errorf("insert booking error: %w", err)
 	}
+	if err := ordersaga.Booking.Append(ctx, tx, b.ID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -366,17 +370,20 @@ func (r *Repository) ListBookings(ctx context.Context, f BookingListFilter) ([]H
 func (r *Repository) UpdateBookingStatusConditional(ctx context.Context, id uuid.UUID, expectedCurrent string, next string) error {
 	query := `
 		UPDATE home_care_bookings
-		SET status = $1::booking_status_enum, updated_at = CURRENT_TIMESTAMP
+		SET status = $1::booking_status_enum, updated_at = CURRENT_TIMESTAMP,
+		    refund_reason = CASE WHEN $1::booking_status_enum = 'REQUIRES_REFUND' THEN 'ORDER_CANCELLED' ELSE refund_reason END
 		WHERE id = $2 AND status = $3::booking_status_enum
 	`
-	tag, err := r.pool.Exec(ctx, query, next, id, expectedCurrent)
-	if err != nil {
-		return fmt.Errorf("update booking status error: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrInvalidTransition
-	}
-	return nil
+	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		changed, err := ordersaga.Booking.Exec(ctx, tx, id, query, next, id, expectedCurrent)
+		if err != nil {
+			return fmt.Errorf("change booking status: %w", err)
+		}
+		if !changed {
+			return ErrInvalidTransition
+		}
+		return nil
+	})
 }
 
 func (r *Repository) CreateActionSummary(ctx context.Context, s *ActionSummary) error {

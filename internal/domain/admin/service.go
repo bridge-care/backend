@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/shopspring/decimal"
 
+	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/audit"
 )
 
@@ -16,7 +16,12 @@ type TokenRevoker interface {
 	RevokeUserTokensBefore(ctx context.Context, userID string, ttl time.Duration) error
 }
 
+type Refunder interface {
+	Refund(context.Context, string, string) (*payment.RefundReceipt, error)
+}
+
 type Service struct {
+	refunder     Refunder
 	repo         *Repository
 	audit        audit.Logger
 	tokenRevoker TokenRevoker
@@ -25,6 +30,10 @@ type Service struct {
 
 func NewService(repo *Repository, auditLogger audit.Logger) *Service {
 	return &Service{repo: repo, audit: auditLogger, revokeTTL: 7 * 24 * time.Hour}
+}
+
+func (s *Service) SetRefunder(refunder Refunder) {
+	s.refunder = refunder
 }
 
 func (s *Service) SetTokenRevoker(revoker TokenRevoker, ttl time.Duration) {
@@ -198,8 +207,8 @@ func validateServicePayload(req *UpsertServiceRequest) error {
 	if strings.TrimSpace(req.ServiceName) == "" || strings.TrimSpace(req.Category) == "" {
 		return fmt.Errorf("%w: service_name and category are required", ErrValidation)
 	}
-	if req.BaseRate.LessThanOrEqual(decimal.Zero) {
-		return fmt.Errorf("%w: base_rate must be positive", ErrValidation)
+	if !req.BaseRate.IsPositive() || !req.BaseRate.Equal(req.BaseRate.Round(0)) {
+		return fmt.Errorf("%w: base_rate must be a positive whole number of rupiah", ErrValidation)
 	}
 	return nil
 }

@@ -15,7 +15,9 @@ import (
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 )
 
 func signMidtransTest(orderID, statusCode, grossAmount, serverKey string) string {
@@ -50,12 +52,13 @@ func seedPendingBookingPayment(ctx context.Context, t *testing.T, env *testutil.
 	}
 
 	_, err = env.PGPool.Exec(ctx, `
-		INSERT INTO payments (id, order_id, booking_id, gross_amount, currency, transaction_status, expiry_time)
-		VALUES ($1, $2, $3, $4, 'IDR', 'PENDING', $5)
-	`, uuid.New(), orderID, bID, amount, time.Now().UTC().Add(15*time.Minute))
+		INSERT INTO payments (id, order_id, booking_id, gross_amount, currency, transaction_status, expiry_time, patient_id)
+		VALUES ($1, $2, $3, $4, 'IDR', 'PENDING', $5, $6)
+	`, uuid.New(), orderID, bID, amount, time.Now().UTC().Add(15*time.Minute), patientID)
 	if err != nil {
 		t.Fatalf("insert test payment error: %v", err)
 	}
+	sagatest.PublishFixture(t, env, ordersaga.Booking, bID)
 	return bID, orderID
 }
 
@@ -110,6 +113,7 @@ func TestWebhookUnknownOrderAndAmountMismatch(t *testing.T) {
 
 func TestWebhookSettlementIdempotentAndMultiBucketRelease(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	const serverKey = "midtrans-test-key"
 	bID, orderID := seedPendingBookingPayment(ctx, t, env, 11, decimal.NewFromInt(200000), "PENDING_PAYMENT")
@@ -131,12 +135,14 @@ func TestWebhookSettlementIdempotentAndMultiBucketRelease(t *testing.T) {
 	}
 
 	res1, err := svc.ProcessWebhook(ctx, payload)
-	if err != nil || res1.Action != "MUTATION_APPLIED" || res1.Status != "CONFIRMED" {
+	if err != nil || res1.Action != "SETTLEMENT_RECORDED" || res1.Status != "SETTLEMENT" {
 		t.Fatalf("expected MUTATION_APPLIED, got %+v err=%v", res1, err)
 	}
-	if exists, _ := env.RedisClient.Exists(ctx, slotKey).Result(); exists != 0 {
-		t.Fatalf("expected booking slot Redis lock released on confirmation")
-	}
+	sagatest.WaitStatus(t, env, "BOOKING", bID, "CONFIRMED")
+	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
+		exists, err := env.RedisClient.Exists(ctx, slotKey).Result()
+		return exists == 0, err
+	})
 
 	res2, err := svc.ProcessWebhook(ctx, payload)
 	if err != nil || res2.Action != "NOOP_DUPLICATE_EVENT_IGNORED" {
@@ -146,6 +152,7 @@ func TestWebhookSettlementIdempotentAndMultiBucketRelease(t *testing.T) {
 
 func TestWebhookLateExpiredTriggersRequiresRefundCreditLedger(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	const serverKey = "midtrans-test-key"
 	bID, orderID := seedPendingBookingPayment(ctx, t, env, 13, decimal.NewFromInt(250000), "EXPIRED")
@@ -159,21 +166,23 @@ func TestWebhookLateExpiredTriggersRequiresRefundCreditLedger(t *testing.T) {
 		TransactionStatus: "settlement",
 		SignatureKey:      signMidtransTest(orderID, "200", "250000.00", serverKey),
 	})
-	if err != nil || res.Action != "MUTATION_REQUIRES_REFUND" || res.Status != "REQUIRES_REFUND" {
+	if err != nil || res.Action != "SETTLEMENT_RECORDED" || res.Status != "SETTLEMENT" {
 		t.Fatalf("expected MUTATION_REQUIRES_REFUND, got %+v err=%v", res, err)
 	}
 
+	sagatest.WaitStatus(t, env, "BOOKING", bID, "REQUIRES_REFUND")
 	var status, reason, entryType string
 	var balance decimal.Decimal
 	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", bID).Scan(&status)
 	_ = env.PGPool.QueryRow(ctx, "SELECT entry_type::text, reason_code, balance_after FROM financial_ledger_entries WHERE order_id = $1", orderID).Scan(&entryType, &reason, &balance)
-	if status != "REQUIRES_REFUND" || entryType != "CREDIT" || reason != "LATE_SETTLEMENT_OVERLAP_REFUND" || !balance.Equal(decimal.NewFromInt(250000)) {
+	if status != "REQUIRES_REFUND" || entryType != "CREDIT" || reason != "PAYMENT_SETTLEMENT" || !balance.Equal(decimal.NewFromInt(250000)) {
 		t.Fatalf("unexpected compensation state status=%s entry=%s reason=%s balance=%s", status, entryType, reason, balance)
 	}
 }
 
 func TestCreateSnapAndExpireCancelDenyWebhooks(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	const serverKey = "midtrans-test-key"
 	bID, orderID := seedPendingBookingPayment(ctx, t, env, 15, decimal.NewFromInt(200000), "PENDING_PAYMENT")
@@ -186,6 +195,7 @@ func TestCreateSnapAndExpireCancelDenyWebhooks(t *testing.T) {
 	if err != nil || expireRes.Status != "EXPIRE" {
 		t.Fatalf("expected EXPIRE status, got %+v err=%v", expireRes, err)
 	}
+	sagatest.WaitStatus(t, env, "BOOKING", bID, "EXPIRED")
 	var bookingStatus string
 	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", bID).Scan(&bookingStatus)
 	if bookingStatus != "EXPIRED" {
@@ -199,7 +209,7 @@ func TestCreateSnapAndExpireCancelDenyWebhooks(t *testing.T) {
 		t.Fatalf("expected ErrValidation for invalid snap request, got %v", err)
 	}
 	snapResp, err := devSvc.CreateSnapTransaction(ctx, &payment.CreateSnapTokenRequest{
-		OrderID: order2, BookingID: &b2ID, GrossAmount: decimal.NewFromInt(200000),
+		OrderID: order2, BookingID: &b2ID, PatientID: uuid.MustParse("60000000-0000-0000-0000-000000000006"), GrossAmount: decimal.NewFromInt(200000),
 	})
 	if err != nil || snapResp.Token == "" {
 		t.Fatalf("expected dev snap token, got %+v err=%v", snapResp, err)
@@ -216,6 +226,7 @@ func TestCreateSnapAndExpireCancelDenyWebhooks(t *testing.T) {
 
 func TestWebhookConsultationAndAmbulanceTargets(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
 		t.Fatalf("seed db error: %v", err)
@@ -240,7 +251,7 @@ func TestWebhookConsultationAndAmbulanceTargets(t *testing.T) {
 		OrderID: cOrder, StatusCode: "200", GrossAmount: "150000.00", TransactionStatus: "capture", FraudStatus: "accept",
 		SignatureKey: signMidtransTest(cOrder, "200", "150000.00", serverKey),
 	})
-	if err != nil || res.Action != "MUTATION_APPLIED" {
+	if err != nil || res.Action != "SETTLEMENT_RECORDED" {
 		t.Fatalf("expected consultation confirmed, got %+v err=%v", res, err)
 	}
 
@@ -251,6 +262,7 @@ func TestWebhookConsultationAndAmbulanceTargets(t *testing.T) {
 	if err != nil || dupSettle.Action != "NOOP_DUPLICATE_EVENT_IGNORED" {
 		t.Fatalf("expected capture->settlement ignored without REQUIRES_REFUND, got %+v err=%v", dupSettle, err)
 	}
+	sagatest.WaitStatus(t, env, "CONSULTATION", cID, "PAID_WAITING_DOCTOR")
 	var cStatus string
 	var cLedger int
 	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM consultations WHERE id = $1", cID).Scan(&cStatus)
@@ -334,6 +346,7 @@ func TestGatewayProductionErrorAndRemainingStatuses(t *testing.T) {
 
 func TestConsultationLateRefundAndAmbulanceSuccess(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
 		t.Fatalf("seed db error: %v", err)
@@ -351,7 +364,7 @@ func TestConsultationLateRefundAndAmbulanceSuccess(t *testing.T) {
 		OrderID: cOrder, StatusCode: "200", GrossAmount: "150000.00", TransactionStatus: "settlement",
 		SignatureKey: signMidtransTest(cOrder, "200", "150000.00", serverKey),
 	})
-	if err != nil || lateRes.Status != "REQUIRES_REFUND" {
+	if err != nil || lateRes.Status != "SETTLEMENT" {
 		t.Fatalf("expected REQUIRES_REFUND for expired consultation settlement, got %+v err=%v", lateRes, err)
 	}
 
@@ -361,9 +374,11 @@ func TestConsultationLateRefundAndAmbulanceSuccess(t *testing.T) {
 	if res, err := svc.ProcessWebhook(ctx, &payment.MidtransWebhookPayload{
 		OrderID: aOrder, StatusCode: "200", GrossAmount: "250000.00", TransactionStatus: "settlement",
 		SignatureKey: signMidtransTest(aOrder, "200", "250000.00", serverKey),
-	}); err != nil || res.Action != "MUTATION_APPLIED" {
+	}); err != nil || res.Action != "SETTLEMENT_RECORDED" {
 		t.Fatalf("expected ambulance completion, got %+v err=%v", res, err)
 	}
+	sagatest.WaitStatus(t, env, "AMBULANCE", aID, "COMPLETED")
+	sagatest.WaitStatus(t, env, "CONSULTATION", cID, "REQUIRES_REFUND")
 	var ambStatus string
 	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM ambulance_requests WHERE id = $1", aID).Scan(&ambStatus)
 	if ambStatus != "COMPLETED" {
@@ -383,6 +398,7 @@ func TestConsultationLateRefundAndAmbulanceSuccess(t *testing.T) {
 
 func TestWebhookFraudChallengeDenyCurrencyAndTargetMismatch(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	const serverKey = "midtrans-test-key"
 	bID, orderID := seedPendingBookingPayment(ctx, t, env, 11, decimal.NewFromInt(200000), "PENDING_PAYMENT")
@@ -409,7 +425,12 @@ func TestWebhookFraudChallengeDenyCurrencyAndTargetMismatch(t *testing.T) {
 		OrderID: orderID, StatusCode: "200", GrossAmount: "200000.00", TransactionStatus: "settlement",
 		SignatureKey: signMidtransTest(orderID, "200", "200000.00", serverKey),
 	})
-	if !errors.Is(mismatchErr, payment.ErrGrossAmountMismatch) {
-		t.Fatalf("expected authoritative target price mismatch, got %v", mismatchErr)
+	if mismatchErr != nil {
+		t.Fatalf("expected payment settlement before order detects mismatched amount, got %v", mismatchErr)
+	}
+	sagatest.WaitStatus(t, env, "BOOKING", bID, "REQUIRES_REFUND")
+	var reason string
+	if err := env.PGPool.QueryRow(ctx, `SELECT refund_reason FROM home_care_bookings WHERE id = $1`, bID).Scan(&reason); err != nil || reason != "AMOUNT_MISMATCH" {
+		t.Fatalf("expected amount mismatch refund, got %q: %v", reason, err)
 	}
 }
