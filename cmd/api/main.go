@@ -19,12 +19,13 @@ import (
 	"github.com/shopspring/decimal"
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 
-	"github.com/bridge-care/backend/internal/domain/admin"
 	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
+	notificationdomain "github.com/bridge-care/backend/internal/domain/notification"
 	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/domain/reporting"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -52,7 +53,8 @@ type domainHandlers struct {
 	ambulance     *ambulance.Handler
 	payment       *payment.Handler
 	storage       *storage.Handler
-	admin         *admin.Handler
+	reporting     *reporting.Handler
+	notifier      *notificationdomain.Worker
 	billing       *ambulance.Service
 	subscriptions []events.Subscription
 }
@@ -115,6 +117,8 @@ func run() error {
 	defer stopEvents()
 	billingCtx, cancelBilling := context.WithCancel(ctx)
 	billingDone := make(chan struct{})
+	notifyDone := make(chan struct{})
+	go func() { defer close(notifyDone); handlers.notifier.Run(billingCtx) }()
 	go func() {
 		defer close(billingDone)
 		handlers.billing.RunBilling(billingCtx)
@@ -122,6 +126,7 @@ func run() error {
 	defer func() {
 		cancelBilling()
 		<-billingDone
+		<-notifyDone
 	}()
 	router := buildRouter(cfg, pgPool, redisClient, handlers)
 	stopCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -155,8 +160,7 @@ func initDependencies(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, *
 }
 
 func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, signer *token.Signer) (*domainHandlers, func()) {
-	auditService := audit.NewAuditService(pgPool)
-	_ = notification.NewNotificationService(ctx, notification.Config{
+	sender := notification.NewNotificationService(ctx, notification.Config{
 		FirebaseCredentialsFile: cfg.FirebaseCredentialsFile,
 		SMTPHost:                cfg.SMTPHost,
 		SMTPPort:                cfg.SMTPPort,
@@ -169,27 +173,24 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/api/v1/uploads", 5*1024*1024)
 	storageRepo := storage.NewRepository(pgPool)
 	authService := auth.NewService(auth.NewRepository(pgPool), cfg, redisClient, signer)
-	authService.SetAuditLogger(auditService)
+	authAudit := audit.NewAuditService(pgPool, "identity")
+	authService.SetAuditLogger(authAudit)
 	authService.SetFileOwnershipChecker(storageRepo)
 	paymentService := payment.NewService(payment.NewRepository(pgPool), cfg, redisClient)
-	paymentService.SetAuditLogger(auditService)
 	bookingService := booking.NewService(booking.NewRepository(pgPool), redisClient, paymentService)
-	bookingService.SetAuditLogger(auditService)
+	bookingAudit := audit.NewAuditService(pgPool, "booking")
+	bookingService.SetAuditLogger(bookingAudit)
 	broker := realtime.NewBroker(redisClient)
 	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
-	consultationService.SetAuditLogger(auditService)
 	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
 	go wsHub.Run()
 	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
-	ambulanceService.SetAuditLogger(auditService)
 	ambHub := ambulance.NewHub(ambulanceService, broker, cfg.AllowedOrigins)
 	go ambHub.Run()
-	adminService := admin.NewService(admin.NewRepository(pgPool), auditService)
-	adminService.SetTokenRevoker(authService, time.Duration(cfg.RefreshTokenExpiryDays)*24*time.Hour)
-
-	adminService.SetRefunder(paymentService)
 	subs := append(identitycopy.Subscriptions(), payment.Subscriptions()...)
-	subs = append(subs, booking.PaymentSubscription(redisClient, auditService), consultation.PaymentSubscription(auditService), ambulance.PaymentSubscription(auditService))
+	subs = append(subs, booking.PaymentSubscription(redisClient), consultation.PaymentSubscription(), ambulance.PaymentSubscription())
+	subs = append(subs, reporting.Subscriptions()...)
+	subs = append(subs, notificationdomain.Subscriptions()...)
 
 	return &domainHandlers{
 			auth:          auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
@@ -200,7 +201,8 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 			ambulance:     ambulance.NewHandler(ambulanceService, ambHub),
 			payment:       payment.NewHandler(paymentService),
 			storage:       storage.NewHandler(fileStorage, storageRepo),
-			admin:         admin.NewHandler(adminService),
+			reporting:     reporting.NewHandler(reporting.NewService(reporting.NewRepository(pgPool))),
+			notifier:      notificationdomain.NewWorker(pgPool, sender),
 			billing:       ambulanceService,
 			subscriptions: subs,
 		}, func() {
@@ -251,25 +253,29 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	authMiddleware := withAuthAndIdempotency(baseAuthMW, middleware.Idempotency(redisClient, 24*time.Hour))
 	if h.auth != nil {
 		h.auth.RegisterRoutes(r, baseAuthMW)
+		h.auth.RegisterAdminRoutes(r, authMiddleware)
 	}
 	if h.booking != nil {
 		h.booking.RegisterRoutes(r, authMiddleware)
+		h.booking.RegisterAdminRoutes(r, authMiddleware)
 	}
 	if h.consultation != nil {
 		h.consultation.RegisterRoutes(r, authMiddleware)
 	}
 	if h.ambulance != nil {
 		h.ambulance.RegisterRoutes(r, authMiddleware)
+		h.ambulance.RegisterAdminRoutes(r, authMiddleware)
 	}
 	if h.payment != nil {
 		h.payment.RegisterRoutes(r, baseAuthMW)
+		h.payment.RegisterAdminRoutes(r, authMiddleware)
 	}
 	if h.storage != nil {
 		h.storage.RegisterRoutes(r, baseAuthMW)
 	}
 
-	if h.admin != nil {
-		h.admin.RegisterRoutes(r, authMiddleware)
+	if h.reporting != nil {
+		h.reporting.RegisterAdminRoutes(r, authMiddleware)
 	}
 	return r
 }

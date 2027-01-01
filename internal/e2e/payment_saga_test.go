@@ -37,7 +37,7 @@ func TestSagaResumesAfterWebhookCommitAndRestoresLostReply(t *testing.T) {
 	}
 	assertLedger(t, s.env, 1, amount)
 	dir := testutil.MigrationsDir()
-	if err := database.RollbackMigration(ctx, s.env.PGPool, dir, 1); err != nil {
+	if err := database.RollbackMigration(ctx, s.env.PGPool, dir, 2); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.RunMigrations(ctx, s.env.PGPool, dir); err != nil {
@@ -190,7 +190,7 @@ func assertOrderPayloadFields(t *testing.T, env *testutil.TestEnv, ref uuid.UUID
 	if err := json.Unmarshal(raw, &data); err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"order_ref", "order_type", "patient_id", "status", "amount", "refund_reason", "paid_at"} {
+	for _, field := range []string{"order_ref", "order_type", "patient_id", "status", "amount", "refund_reason", "paid_at", "order_code"} {
 		if _, ok := data[field]; !ok {
 			t.Errorf("missing snapshot field %s", field)
 		}

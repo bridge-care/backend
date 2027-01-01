@@ -40,6 +40,10 @@ Migrasi `000013_payment_saga` menambah salinan `payment_orders` milik payment. P
 
 `ledger_opening_balance` menyimpan saldo bersih dan waktu ledger terakhir pada saat migrasi, tanpa mengubah entri lama. Setelah migrasi, penulisan ledger memakai saldo entri terbaru lewat `idx_ledger_latest`.
 
+## Proyeksi pelaporan dan notifikasi
+
+Migrasi `000014` mengisi `reporting_orders`, `reporting_providers`, `reporting_fleets`, dan `reporting_ledger` dari tabel asal dengan batas versi outbox. Indeks `(order_type, status)` mendukung hitungan status pesanan. `ambulance_requests.billing_audited` mencegah audit penerbitan tagihan ganda saat percobaan ulang atau settlement. `notification_users` menyimpan email dan status aktif; `notification_orders` menyimpan kode dan pemilik pesanan. `notification_deliveries` unik per jenis, referensi pesanan, kejadian, dan kanal. Indeks parsial mendukung pengambilan antrean `PENDING`. `notification_push_receipts` menyimpan perangkat yang sudah menerima pengiriman. Data lama tidak dimasukkan ke antrean. `audit_logs.event_id` unik dan nullable agar baris lama tetap utuh.
+
 ## 2. Diagram Hubungan Entitas (ERD) per Proses Bisnis
 
 ### 2.1 Diagram Global Seluruh Domain Sistem

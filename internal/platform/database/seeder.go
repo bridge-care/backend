@@ -91,6 +91,15 @@ func SeedAll(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := CopyIdentityBaseline(ctx, tx); err != nil {
 		return err
 	}
+	for _, query := range []string{
+		`INSERT INTO reporting_providers (id,verification_status,version) SELECT id,verification_status,0 FROM healthcare_providers ON CONFLICT (id) DO NOTHING`,
+		`INSERT INTO notification_users (id,email,is_active,version) SELECT id,email,is_active,0 FROM users ON CONFLICT (id) DO NOTHING`,
+	} {
+		if _, err := tx.Exec(ctx, query); err != nil {
+			return err
+		}
+	}
+
 	return tx.Commit(ctx)
 }
 

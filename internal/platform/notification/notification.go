@@ -2,16 +2,22 @@ package notification
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/mail"
 	"net/smtp"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	firebase "firebase.google.com/go/v4"
 	"firebase.google.com/go/v4/messaging"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/api/option"
 )
@@ -99,121 +105,127 @@ func (s *NotificationService) UnregisterDeviceToken(ctx context.Context, userID 
 	return err
 }
 
+func (s *NotificationService) Configured(channel string) bool {
+	switch channel {
+	case "EMAIL":
+		return s.cfg.SMTPHost != "" && s.cfg.SMTPPort > 0
+	case "FCM":
+		return s.fcmClient != nil
+	default:
+		return false
+	}
+}
+
+var ErrSkipped = errors.New("notification channel unavailable or has no recipient")
+
 func (s *NotificationService) SendPush(ctx context.Context, userID uuid.UUID, title, body string, data map[string]string) error {
-	var tokens []string
-	if s.db != nil {
-		query := `
-			SELECT fcm_token
-			FROM device_tokens
-			WHERE user_id = $1 AND is_active = TRUE
-		`
-		rows, err := s.db.Query(ctx, query, userID)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var tok string
-				if err := rows.Scan(&tok); err == nil {
-					tokens = append(tokens, tok)
-				}
-			}
+	if s.fcmClient == nil || s.db == nil {
+		return ErrSkipped
+	}
+	rows, err := s.db.Query(ctx, `SELECT fcm_token FROM device_tokens WHERE user_id=$1 AND is_active`, userID)
+	if err != nil {
+		return err
+	}
+	tokens, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if len(tokens) == 0 {
+		return ErrSkipped
+	}
+	for _, token := range tokens {
+		if err := s.SendDevice(ctx, token, title, body, data); err != nil {
+			return err
 		}
 	}
-
-	status := "SENT"
-	var errReason string
-
-	if s.fcmClient != nil && len(tokens) > 0 {
-		for _, tok := range tokens {
-			msg := &messaging.Message{
-				Token: tok,
-				Notification: &messaging.Notification{
-					Title: title,
-					Body:  body,
-				},
-				Data: data,
-			}
-			if _, err := s.fcmClient.Send(ctx, msg); err != nil {
-				slog.Warn("fcm_send_token_failed", slog.String("error", err.Error()), slog.String("token_hint", redactToken(tok)))
-				status = "FAILED"
-				errReason = err.Error()
-			}
-		}
-	} else {
-		slog.Info("fcm_simulated_dispatch",
-			slog.String("user_id", userID.String()),
-			slog.String("title", title),
-			slog.Int("tokens_count", len(tokens)),
-		)
-	}
-
-	s.logNotification(ctx, &userID, "FCM", userID.String(), title, body, status, errReason)
 	return nil
 }
 
+func (s *NotificationService) SendDevice(ctx context.Context, token, title, body string, data map[string]string) error {
+	if s.fcmClient == nil {
+		return ErrSkipped
+	}
+	_, err := s.fcmClient.Send(ctx, &messaging.Message{Token: token, Notification: &messaging.Notification{Title: title, Body: body}, Data: data})
+	return err
+}
+
 func (s *NotificationService) SendEmail(ctx context.Context, toEmail, subject, htmlBody string) error {
-	cleanTo, err := validateEmailAddress(toEmail)
+	to, err := validateEmailAddress(toEmail)
 	if err != nil {
 		return err
 	}
 	if hasCRLF(subject) || hasCRLF(s.cfg.SMTPFromName) {
-		return fmt.Errorf("invalid email header characters")
+		return errors.New("invalid email header characters")
 	}
-
-	status := "SENT"
-	var errReason string
-
-	if s.cfg.SMTPHost != "" && s.cfg.SMTPPort > 0 {
-		addr := fmt.Sprintf("%s:%d", s.cfg.SMTPHost, s.cfg.SMTPPort)
-		from := s.cfg.SMTPFromEmail
-		if from == "" {
-			from = s.cfg.SMTPUser
-		}
-		cleanFrom, fromErr := validateEmailAddress(from)
-		if fromErr != nil {
-			return fromErr
-		}
-
-		headers := make(map[string]string)
-		headers["From"] = fmt.Sprintf("%s <%s>", s.cfg.SMTPFromName, cleanFrom)
-		headers["To"] = cleanTo
-		headers["Subject"] = subject
-		headers["MIME-Version"] = "1.0"
-		headers["Content-Type"] = "text/html; charset=UTF-8"
-
-		var msgBuilder strings.Builder
-		for k, v := range headers {
-			_, _ = fmt.Fprintf(&msgBuilder, "%s: %s\r\n", k, v)
-		}
-		msgBuilder.WriteString("\r\n")
-		msgBuilder.WriteString(htmlBody)
-
-		var auth smtp.Auth
-		if s.cfg.SMTPUser != "" && s.cfg.SMTPPassword != "" {
-			auth = smtp.PlainAuth("", s.cfg.SMTPUser, s.cfg.SMTPPassword, s.cfg.SMTPHost)
-		}
-
-		err := smtp.SendMail(addr, auth, cleanFrom, []string{cleanTo}, []byte(msgBuilder.String()))
-		if err != nil {
-			slog.Warn("smtp_send_email_failed", slog.String("error", err.Error()), slog.String("to", cleanTo))
-			status = "FAILED"
-			errReason = err.Error()
-		} else {
-			slog.Info("smtp_email_sent_successfully", slog.String("to", cleanTo), slog.String("subject", subject))
-		}
-	} else {
-		slog.Info("smtp_simulated_dispatch",
-			slog.String("to", cleanTo),
-			slog.String("subject", subject),
-		)
+	if s.cfg.SMTPHost == "" || s.cfg.SMTPPort <= 0 {
+		return ErrSkipped
 	}
+	from := s.cfg.SMTPFromEmail
+	if from == "" {
+		from = s.cfg.SMTPUser
+	}
+	from, err = validateEmailAddress(from)
+	if err != nil {
+		return err
+	}
+	addr := net.JoinHostPort(s.cfg.SMTPHost, strconv.Itoa(s.cfg.SMTPPort))
+	dialer := net.Dialer{Timeout: 15 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	deadline := time.Now().Add(15 * time.Second)
+	if t, ok := ctx.Deadline(); ok && t.Before(deadline) {
+		deadline = t
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	client, err := smtp.NewClient(conn, s.cfg.SMTPHost)
+	if err != nil {
+		return err
+	}
+	return s.deliverEmail(client, from, to, subject, htmlBody)
+}
 
-	s.logNotification(ctx, nil, "EMAIL", cleanTo, subject, htmlBody, status, errReason)
+func (s *NotificationService) deliverEmail(client *smtp.Client, from, to, subject, body string) error {
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		if err := client.StartTLS(&tls.Config{ServerName: s.cfg.SMTPHost, MinVersion: tls.VersionTLS12}); err != nil {
+			return err
+		}
+	}
+	if s.cfg.SMTPUser != "" && s.cfg.SMTPPassword != "" {
+		if err := client.Auth(smtp.PlainAuth("", s.cfg.SMTPUser, s.cfg.SMTPPassword, s.cfg.SMTPHost)); err != nil {
+			return err
+		}
+	}
+	if err := client.Mail(from); err != nil {
+		return err
+	}
+	if err := client.Rcpt(to); err != nil {
+		return err
+	}
+	data, err := client.Data()
+	if err != nil {
+		return err
+	}
+	sender := mail.Address{Name: s.cfg.SMTPFromName, Address: from}
+	if _, err := fmt.Fprintf(data, "From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n%s", sender.String(), to, subject, body); err != nil {
+		return err
+	}
+	if err := data.Close(); err != nil {
+		return err
+	}
+	_ = client.Quit()
 	return nil
 }
 
 func validateEmailAddress(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || hasCRLF(trimmed) {
+	if trimmed == "" || hasCRLF(raw) {
 		return "", fmt.Errorf("invalid email address")
 	}
 	parsed, err := mail.ParseAddress(trimmed)
@@ -232,15 +244,4 @@ func redactToken(tok string) string {
 		return "[redacted]"
 	}
 	return "..." + tok[len(tok)-6:]
-}
-
-func (s *NotificationService) logNotification(ctx context.Context, userID *uuid.UUID, channel, recipient, title, content, status, errReason string) {
-	if s.db == nil {
-		return
-	}
-	query := `
-		INSERT INTO notification_logs (user_id, channel, recipient, title, content, status, error_reason)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`
-	_, _ = s.db.Exec(ctx, query, userID, channel, recipient, title, content, status, errReason)
 }

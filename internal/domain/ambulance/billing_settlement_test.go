@@ -87,7 +87,7 @@ func TestSettlementStopsAmbulanceBillingInFlight(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := pgx.BeginFunc(ctx, env.PGPool, func(tx pgx.Tx) error {
-				return PaymentSubscription(nil).Handler(ctx, tx, events.Event{AggregateID: settlement.OrderID, Name: ordersaga.Settled, Data: data})
+				return PaymentSubscription().Handler(ctx, tx, events.Event{AggregateID: settlement.OrderID, Name: ordersaga.Settled, Data: data})
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -105,6 +105,43 @@ func TestSettlementStopsAmbulanceBillingInFlight(t *testing.T) {
 				t.Errorf("paid request emitted an invoice or billing error: %+v %v", r.pay, r.err)
 			}
 			assertIssued()
+			if err := pgx.BeginFunc(ctx, env.PGPool, func(tx pgx.Tx) error {
+				return PaymentSubscription().Handler(ctx, tx, events.Event{AggregateID: settlement.OrderID, Name: ordersaga.Settled, Data: data})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var billed int
+			if err := env.PGPool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE source='ambulance' AND name='audit_recorded' AND payload->>'action'='AMBULANCE_BILLED' AND payload->>'entity_id'=$1`, settlement.OrderID).Scan(&billed); err != nil || billed != 1 {
+				t.Errorf("settlement replay should leave one billing audit, got %d: %v", billed, err)
+			}
 		})
+	}
+}
+
+func TestSettlementDoesNotBackfillAuditForAlreadyIssuedLegacyBill(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	ctx := t.Context()
+	if err := database.SeedAll(ctx, env.PGPool); err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.New()
+	if _, err := env.PGPool.Exec(ctx, `INSERT INTO ambulance_requests (id,request_code,patient_id,pickup_address,pickup_latitude,pickup_longitude,status,total_fare,billing_status)
+ VALUES ($1,'AMB-LEGACY','60000000-0000-0000-0000-000000000006','Jakarta',-6,106,'ARRIVED_HOSPITAL',150000,'ISSUED')`, id); err != nil {
+		t.Fatal(err)
+	}
+	orderID := "ORDER-AMB-LEGACY"
+	data, err := json.Marshal(ordersaga.Settlement{Target: ordersaga.Target{Ref: id, Type: ordersaga.AmbulanceType, OrderID: orderID}, At: time.Now().UTC(), Amount: decimal.NewFromInt(150000)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := events.Event{AggregateID: orderID, Name: ordersaga.Settled, Data: data}
+	for range 2 {
+		if err := pgx.BeginFunc(ctx, env.PGPool, func(tx pgx.Tx) error { return PaymentSubscription().Handler(ctx, tx, event) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var settled, audited bool
+	if err := env.PGPool.QueryRow(ctx, `SELECT paid_at IS NOT NULL AND status='COMPLETED',EXISTS(SELECT 1 FROM outbox WHERE name='audit_recorded' AND payload->>'action'='AMBULANCE_BILLED' AND payload->>'entity_id'=$2) FROM ambulance_requests WHERE id=$1`, id, orderID).Scan(&settled, &audited); err != nil || !settled || audited {
+		t.Fatalf("legacy bill settled=%v audit backfilled=%v: %v", settled, audited, err)
 	}
 }

@@ -1,4 +1,4 @@
-package admin
+package booking
 
 import (
 	"context"
@@ -7,9 +7,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/bridge-care/backend/internal/platform/database"
 )
 
-func (r *Repository) ListServices(ctx context.Context) ([]ServiceCatalogItem, error) {
+func (r *Repository) ListAdminServices(ctx context.Context) ([]ServiceCatalog, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT id, service_name, category, COALESCE(description, ''), base_rate, is_active, created_at, updated_at
 		FROM service_catalogs
@@ -20,7 +22,7 @@ func (r *Repository) ListServices(ctx context.Context) ([]ServiceCatalogItem, er
 	}
 	defer rows.Close()
 
-	items := make([]ServiceCatalogItem, 0)
+	items := make([]ServiceCatalog, 0)
 	for rows.Next() {
 		item, scanErr := scanServiceRow(rows)
 		if scanErr != nil {
@@ -31,7 +33,7 @@ func (r *Repository) ListServices(ctx context.Context) ([]ServiceCatalogItem, er
 	return items, rows.Err()
 }
 
-func (r *Repository) CreateService(ctx context.Context, req *UpsertServiceRequest) (*ServiceCatalogItem, error) {
+func (r *Repository) CreateService(ctx context.Context, req *UpsertServiceRequest) (*ServiceCatalog, error) {
 	active := true
 	if req.IsActive != nil {
 		active = *req.IsActive
@@ -44,7 +46,7 @@ func (r *Repository) CreateService(ctx context.Context, req *UpsertServiceReques
 
 	item, err := scanServiceRow(row)
 	if err != nil {
-		if pgErrCode(err) == "23505" {
+		if database.ErrorCode(err) == "23505" {
 			return nil, ErrServiceConflict
 		}
 		return nil, fmt.Errorf("create service catalog error: %w", err)
@@ -52,7 +54,7 @@ func (r *Repository) CreateService(ctx context.Context, req *UpsertServiceReques
 	return &item, nil
 }
 
-func (r *Repository) UpdateService(ctx context.Context, id uuid.UUID, req *UpsertServiceRequest) (*ServiceCatalogItem, error) {
+func (r *Repository) UpdateService(ctx context.Context, id uuid.UUID, req *UpsertServiceRequest) (*ServiceCatalog, error) {
 	row := r.pool.QueryRow(ctx, `
 		UPDATE service_catalogs
 		SET service_name = $2,
@@ -68,9 +70,9 @@ func (r *Repository) UpdateService(ctx context.Context, id uuid.UUID, req *Upser
 	item, err := scanServiceRow(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrServiceNotFound
+			return nil, errAdminServiceNotFound
 		}
-		if pgErrCode(err) == "23505" {
+		if database.ErrorCode(err) == "23505" {
 			return nil, ErrServiceConflict
 		}
 		return nil, fmt.Errorf("update service catalog error: %w", err)
@@ -78,7 +80,7 @@ func (r *Repository) UpdateService(ctx context.Context, id uuid.UUID, req *Upser
 	return &item, nil
 }
 
-func (r *Repository) DeactivateService(ctx context.Context, id uuid.UUID) (*ServiceCatalogItem, error) {
+func (r *Repository) DeactivateService(ctx context.Context, id uuid.UUID) (*ServiceCatalog, error) {
 	row := r.pool.QueryRow(ctx, `
 		UPDATE service_catalogs
 		SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP
@@ -89,15 +91,15 @@ func (r *Repository) DeactivateService(ctx context.Context, id uuid.UUID) (*Serv
 	item, err := scanServiceRow(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrServiceNotFound
+			return nil, errAdminServiceNotFound
 		}
 		return nil, fmt.Errorf("deactivate service catalog error: %w", err)
 	}
 	return &item, nil
 }
 
-func scanServiceRow(row pgx.Row) (ServiceCatalogItem, error) {
-	var it ServiceCatalogItem
+func scanServiceRow(row pgx.Row) (ServiceCatalog, error) {
+	var it ServiceCatalog
 	err := row.Scan(
 		&it.ID, &it.ServiceName, &it.Category, &it.Description,
 		&it.BaseRate, &it.IsActive, &it.CreatedAt, &it.UpdatedAt,

@@ -12,6 +12,7 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/bridge-care/backend/internal/domain/consultation"
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 )
 
@@ -129,7 +130,7 @@ func (r *Runner) terminateConsultation(ctx context.Context, idStr string) {
 	if err != nil {
 		return
 	}
-	_, err = consultation.NewRepository(r.pool).EndConsultationEarly(ctx, parsedID)
+	_, err = consultation.NewRepository(r.pool).EndConsultationEarly(ctx, parsedID, audit.Actor{Role: "SYSTEM"})
 	if err != nil && !errors.Is(err, consultation.ErrInvalidSessionState) {
 		slog.Error("worker_terminate_consultation_failed", slog.String("consultation_id", idStr), slog.String("error", err.Error()))
 		return

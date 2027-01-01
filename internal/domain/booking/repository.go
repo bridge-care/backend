@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
@@ -58,8 +59,8 @@ func (r *Repository) ListServices(ctx context.Context) ([]ServiceCatalog, error)
 
 	services := make([]ServiceCatalog, 0)
 	for rows.Next() {
-		var s ServiceCatalog
-		if err := rows.Scan(&s.ID, &s.ServiceName, &s.Category, &s.Description, &s.BaseRate, &s.IsActive, &s.CreatedAt, &s.UpdatedAt); err != nil {
+		s, err := scanServiceRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		services = append(services, s)
@@ -233,7 +234,7 @@ func (r *Repository) CreateBookingTx(ctx context.Context, b *HomeCareBooking) er
 	); err != nil {
 		return fmt.Errorf("insert booking error: %w", err)
 	}
-	if err := ordersaga.Booking.Append(ctx, tx, b.ID); err != nil {
+	if err := ordersaga.Booking.AppendAudited(ctx, tx, b.ID, audit.Entry{UserID: &b.PatientID, UserRole: "PATIENT", Action: "BOOKING_CREATED", EntityType: "HOME_CARE_BOOKING", EntityID: b.ID.String(), Changes: map[string]any{"order_id": "ORDER-" + b.BookingCode, "total_price": b.TotalPrice}}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -367,7 +368,7 @@ func (r *Repository) ListBookings(ctx context.Context, f BookingListFilter) ([]H
 	return list, total, rows.Err()
 }
 
-func (r *Repository) UpdateBookingStatusConditional(ctx context.Context, id uuid.UUID, expectedCurrent string, next string) error {
+func (r *Repository) UpdateBookingStatusConditional(ctx context.Context, id uuid.UUID, expectedCurrent string, next string, actor audit.Actor) error {
 	query := `
 		UPDATE home_care_bookings
 		SET status = $1::booking_status_enum, updated_at = CURRENT_TIMESTAMP,
@@ -382,7 +383,7 @@ func (r *Repository) UpdateBookingStatusConditional(ctx context.Context, id uuid
 		if !changed {
 			return ErrInvalidTransition
 		}
-		return nil
+		return audit.Append(ctx, tx, "booking", actor.Entry("BOOKING_STATUS_MUTATED", "HOME_CARE_BOOKING", id.String(), map[string]any{"from": expectedCurrent, "to": next}))
 	})
 }
 

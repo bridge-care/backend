@@ -10,7 +10,9 @@ import (
 	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
+	"github.com/bridge-care/backend/internal/domain/notification"
 	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/domain/reporting"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
@@ -19,7 +21,9 @@ import (
 
 func Start(ctx context.Context, env *testutil.TestEnv) (func(), error) {
 	subs := append(identitycopy.Subscriptions(), payment.Subscriptions()...)
-	subs = append(subs, booking.PaymentSubscription(env.RedisClient, nil), consultation.PaymentSubscription(nil), ambulance.PaymentSubscription(nil))
+	subs = append(subs, booking.PaymentSubscription(env.RedisClient), consultation.PaymentSubscription(), ambulance.PaymentSubscription())
+	subs = append(subs, reporting.Subscriptions()...)
+	subs = append(subs, notification.Subscriptions()...)
 	return events.Start(ctx, env.PGPool, "", subs...)
 }
 

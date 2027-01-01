@@ -22,12 +22,13 @@ Setel `USER_DEFAULT_PASSWORD` (8-72 byte) sebelum menjalankan seeder; ditolak sa
 USER_DEFAULT_PASSWORD="<kata_sandi_uji>" go run cmd/seed/main.go
 ```
 
-### D. Mengisi Ulang Salinan Identity
+### D. Mengisi Ulang Salinan Identity dan Reporting
 
 Jalankan pada database sumber yang sudah dimigrasikan. Relay API akan memproses event baru, baik lewat broker di `NATS_URL` maupun di proses API yang sama jika nilainya kosong.
 
 ```bash
 go run ./cmd/republish -only=users,providers,files
+go run ./cmd/republish -only=orders,fleets,ledger
 ```
 
 Tanpa `-only`, semua jenis snapshot diterbitkan. Di image produksi, biner tersedia di `/bin/republish`.
@@ -59,7 +60,7 @@ GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/domain/booking/...
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/domain/consultation/...
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/domain/ambulance/...
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/domain/payment/...
-GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/domain/admin/...
+GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/e2e/... -run TestAdmin
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/worker/...
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/e2e/...
 ```

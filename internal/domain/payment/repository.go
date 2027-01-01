@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -86,20 +87,8 @@ func (r *Repository) AppendChainedLedgerTx(ctx context.Context, tx pgx.Tx, payme
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", ledgerLockID); err != nil {
 		return fmt.Errorf("acquire ledger lock error: %w", err)
 	}
-	var prevBalance decimal.Decimal
-	var createdAt time.Time
-	if err := tx.QueryRow(
-		ctx,
-		`SELECT COALESCE(e.balance_after, b.balance_after, 0),
-		        GREATEST(clock_timestamp(), COALESCE(e.created_at, b.created_at) + INTERVAL '1 microsecond')
-		 FROM (VALUES (TRUE)) AS base(singleton)
-		 LEFT JOIN ledger_opening_balance b USING (singleton)
-		 LEFT JOIN LATERAL (
-		     SELECT balance_after, created_at FROM financial_ledger_entries
-		     WHERE created_at > COALESCE(b.created_at, '-infinity'::timestamptz)
-		     ORDER BY created_at DESC, id DESC LIMIT 1
-		 ) e ON TRUE`,
-	).Scan(&prevBalance, &createdAt); err != nil {
+	prevBalance, createdAt, err := latestLedger(ctx, tx)
+	if err != nil {
 		return fmt.Errorf("query latest ledger balance error: %w", err)
 	}
 
@@ -114,7 +103,7 @@ func (r *Repository) AppendChainedLedgerTx(ctx context.Context, tx pgx.Tx, payme
 	if _, err := tx.Exec(ctx, insertSQL, uuid.New(), paymentID, orderID, entryType, amount, nextBalance, reasonCode, desc, createdAt); err != nil {
 		return fmt.Errorf("append ledger entry error: %w", err)
 	}
-	return nil
+	return appendLedgerPosted(ctx, tx, nextBalance)
 }
 
 func (r *Repository) GetPaymentWithOwnerByOrderID(ctx context.Context, orderID string) (*PaymentOwnerInfo, error) {
@@ -225,4 +214,38 @@ func scanPaymentOwnerInfo(row pgx.Row) (*PaymentOwnerInfo, error) {
 		return nil, err
 	}
 	return &item, nil
+}
+
+func latestLedger(ctx context.Context, tx pgx.Tx) (decimal.Decimal, time.Time, error) {
+	var balance decimal.Decimal
+	var at time.Time
+	err := tx.QueryRow(ctx, `SELECT COALESCE(e.balance_after, b.balance_after, 0),
+		        GREATEST(clock_timestamp(), COALESCE(e.created_at, b.created_at) + INTERVAL '1 microsecond')
+		 FROM (VALUES (TRUE)) AS base(singleton)
+		 LEFT JOIN ledger_opening_balance b USING (singleton)
+		 LEFT JOIN LATERAL (
+		     SELECT balance_after, created_at FROM financial_ledger_entries
+		     WHERE created_at > COALESCE(b.created_at, '-infinity'::timestamptz)
+		     ORDER BY created_at DESC, id DESC LIMIT 1
+		 ) e ON TRUE`).Scan(&balance, &at)
+	return balance, at, err
+}
+
+func appendLedgerPosted(ctx context.Context, tx pgx.Tx, balance decimal.Decimal) error {
+	return events.Append(ctx, tx, "payment", "ledger_posted", "ledger", struct {
+		Balance decimal.Decimal `json:"balance_after"`
+	}{balance})
+}
+
+func RepublishLedger(ctx context.Context, pool *pgxpool.Pool) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", ledgerLockID); err != nil {
+			return err
+		}
+		balance, _, err := latestLedger(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return appendLedgerPosted(ctx, tx, balance)
+	})
 }

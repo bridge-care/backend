@@ -12,7 +12,6 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/payment"
-	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
@@ -233,7 +232,6 @@ func TestWebhookConsultationAndAmbulanceTargets(t *testing.T) {
 	}
 	const serverKey = "midtrans-test-key"
 	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
-	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
 
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
 	docProvID := uuid.MustParse("21000000-0000-0000-0000-000000000002")
@@ -353,7 +351,6 @@ func TestConsultationLateRefundAndAmbulanceSuccess(t *testing.T) {
 	}
 	const serverKey = "midtrans-test-key"
 	svc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient)
-	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
 
 	cID, cOrder := uuid.New(), "ORDER-TC-LATE"
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")

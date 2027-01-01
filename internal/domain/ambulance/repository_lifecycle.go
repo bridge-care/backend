@@ -12,6 +12,7 @@ import (
 
 	"github.com/bridge-care/backend/internal/platform/authz"
 
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
 
@@ -101,7 +102,7 @@ func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub a
 		return nil, fmt.Errorf("update ambulance request status error: %w", err)
 	}
 
-	if err := ordersaga.Ambulance.Append(ctx, tx, id); err != nil {
+	if err := ordersaga.Ambulance.AppendAudited(ctx, tx, id, audit.Entry{UserID: &sub.UserID, UserRole: sub.Role, Action: "AMBULANCE_STATUS_MUTATED", EntityType: "AMBULANCE_REQUEST", EntityID: id.String(), Changes: map[string]any{"from": state.status, "to": nextStatus}}); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

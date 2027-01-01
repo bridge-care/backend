@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
@@ -62,13 +61,19 @@ func (s *Service) tryBilling(ctx context.Context, id *uuid.UUID) (*billingClaim,
 		}
 		return claim, nil, errors.Join(issueErr, err)
 	}
-	if err := s.repo.pool.QueryRow(finish, `
+	err = pgx.BeginFunc(finish, s.repo.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(finish, `
 		UPDATE ambulance_requests SET billing_status = 'ISSUED', billing_next_attempt_at = NULL
 		WHERE id = $1 AND billing_attempts = $2 AND billing_status = 'PENDING' AND paid_at IS NULL RETURNING status::text
 	`, claim.RequestID, claim.attempts).Scan(&claim.CurrentStatus); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return claim, nil, nil
+			return err
 		}
+		return ordersaga.AuditAmbulanceBilling(finish, tx, claim.RequestID, pay.OrderID)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return claim, nil, nil
+	}
+	if err != nil {
 		return claim, nil, fmt.Errorf("finish ambulance billing: %w", err)
 	}
 	return claim, pay, nil
@@ -94,6 +99,6 @@ func (s *Service) RunBilling(ctx context.Context) {
 	}
 }
 
-func PaymentSubscription(logger audit.Logger) events.Subscription {
-	return ordersaga.Ambulance.Subscription(ordersaga.AuditChange(logger))
+func PaymentSubscription() events.Subscription {
+	return ordersaga.Ambulance.Subscription(ordersaga.AuditChange("ambulance"))
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
@@ -78,6 +79,10 @@ type RefundReceipt struct {
 }
 
 func (s *Service) Refund(ctx context.Context, orderID, reason string) (*RefundReceipt, error) {
+	return s.refund(ctx, orderID, reason, audit.Actor{Role: "SYSTEM"})
+}
+
+func (s *Service) refund(ctx context.Context, orderID, reason string, actor audit.Actor) (*RefundReceipt, error) {
 	var receipt *RefundReceipt
 	err := pgx.BeginFunc(ctx, s.repo.pool, func(tx pgx.Tx) error {
 		p, err := s.repo.LockPaymentByOrderIDTx(ctx, tx, orderID)
@@ -104,6 +109,9 @@ func (s *Service) Refund(ctx context.Context, orderID, reason string) (*RefundRe
 		}
 		now := time.Now().UTC()
 		if err := ordersaga.AppendPayment(ctx, tx, orderID, ordersaga.Refunded, ordersaga.Refund{Target: target, Amount: p.GrossAmount, At: now}); err != nil {
+			return err
+		}
+		if err := audit.Append(ctx, tx, "payment", actor.Entry("REFUND_COMPLETED", "PAYMENT", orderID, map[string]any{"refunded_amount": p.GrossAmount})); err != nil {
 			return err
 		}
 		receipt = &RefundReceipt{OrderID: orderID, RefundStatus: "REFUNDED", RefundedAmount: p.GrossAmount, ProcessedAt: now}

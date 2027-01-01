@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
@@ -93,7 +94,7 @@ func (r *Repository) DispatchAndCreateRequestTx(ctx context.Context, req *Reques
 	if err := insertRequestTx(ctx, tx, req); err != nil {
 		return nil, err
 	}
-	if err := ordersaga.Ambulance.Append(ctx, tx, req.ID); err != nil {
+	if err := ordersaga.Ambulance.AppendAudited(ctx, tx, req.ID, audit.Entry{UserID: &req.PatientID, UserRole: "PATIENT", Action: "AMBULANCE_DISPATCHED", EntityType: "AMBULANCE_REQUEST", EntityID: req.ID.String(), Changes: map[string]any{"status": req.Status}}); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

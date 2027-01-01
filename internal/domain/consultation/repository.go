@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
@@ -125,7 +126,7 @@ func (r *Repository) ListDoctorSchedules(ctx context.Context, doctorID uuid.UUID
 	return list, nil
 }
 
-func (r *Repository) ReplaceDoctorSchedulesTx(ctx context.Context, doctorID uuid.UUID, items []UpsertScheduleItem) ([]DoctorSchedule, error) {
+func (r *Repository) ReplaceDoctorSchedulesTx(ctx context.Context, doctorID uuid.UUID, items []UpsertScheduleItem, actor audit.Actor) ([]DoctorSchedule, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin schedule tx error: %w", err)
@@ -152,6 +153,9 @@ func (r *Repository) ReplaceDoctorSchedulesTx(ctx context.Context, doctorID uuid
 		}
 		s.RemainingQuota = s.MaxQuota
 		out = append(out, s)
+	}
+	if err := audit.Append(ctx, tx, "consultation", actor.Entry("DOCTOR_SCHEDULE_SAVED", "DOCTOR_SCHEDULE", doctorID.String(), map[string]any{"windows": len(out)})); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit schedule tx error: %w", err)
@@ -208,7 +212,7 @@ func (r *Repository) CreateConsultationWithQuotaTx(ctx context.Context, c *Consu
 	if err := insertConsultationTx(ctx, tx, c); err != nil {
 		return err
 	}
-	if err := ordersaga.Consultation.Append(ctx, tx, c.ID); err != nil {
+	if err := ordersaga.Consultation.AppendAudited(ctx, tx, c.ID, audit.Entry{UserID: &c.PatientID, UserRole: "PATIENT", Action: "CONSULTATION_CREATED", EntityType: "CONSULTATION", EntityID: c.ID.String(), Changes: map[string]any{"order_id": "ORDER-" + c.ConsultationCode, "price": c.Price}}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -317,7 +321,7 @@ func (r *Repository) StartConsultationSession(ctx context.Context, id uuid.UUID)
 		if err := tx.QueryRow(ctx, query, id).Scan(&startedAt, &maxDuration); err != nil {
 			return err
 		}
-		return ordersaga.Consultation.Append(ctx, tx, id)
+		return ordersaga.Consultation.AppendAudited(ctx, tx, id, audit.Entry{UserRole: "SYSTEM", Action: "CONSULTATION_ENGAGED", EntityType: "CONSULTATION", EntityID: id.String(), Changes: map[string]any{"max_duration_seconds": maxDuration}})
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -328,7 +332,7 @@ func (r *Repository) StartConsultationSession(ctx context.Context, id uuid.UUID)
 	return &startedAt, maxDuration, nil
 }
 
-func (r *Repository) EndConsultationEarly(ctx context.Context, id uuid.UUID) (time.Time, error) {
+func (r *Repository) EndConsultationEarly(ctx context.Context, id uuid.UUID, actor audit.Actor) (time.Time, error) {
 	query := `
 		UPDATE consultations
 		SET status = 'CONSULTATION_ENDED',
@@ -342,7 +346,7 @@ func (r *Repository) EndConsultationEarly(ctx context.Context, id uuid.UUID) (ti
 		if err := tx.QueryRow(ctx, query, id).Scan(&endedAt); err != nil {
 			return err
 		}
-		return ordersaga.Consultation.Append(ctx, tx, id)
+		return ordersaga.Consultation.AppendAudited(ctx, tx, id, actor.Entry("CONSULTATION_ENDED", "CONSULTATION", id.String(), nil))
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -355,11 +359,14 @@ func (r *Repository) EndConsultationEarly(ctx context.Context, id uuid.UUID) (ti
 
 func (r *Repository) CancelPendingConsultation(ctx context.Context, id uuid.UUID) error {
 	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
-		_, err := ordersaga.Consultation.Exec(ctx, tx, id, `
+		changed, err := ordersaga.Consultation.Exec(ctx, tx, id, `
 			UPDATE consultations SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP
 			WHERE id = $1 AND status = 'PENDING_PAYMENT'
 		`, id)
-		return err
+		if err != nil || !changed {
+			return err
+		}
+		return audit.Append(ctx, tx, "consultation", audit.Entry{UserRole: "SYSTEM", Action: "CONSULTATION_CANCELLED", EntityType: "CONSULTATION", EntityID: id.String()})
 	})
 }
 
@@ -453,7 +460,7 @@ func (r *Repository) ListMessages(ctx context.Context, consultationID uuid.UUID,
 	return messages, rows.Err()
 }
 
-func (r *Repository) FileSummary(ctx context.Context, id uuid.UUID, summary string, prescriptionJSON []byte) error {
+func (r *Repository) FileSummary(ctx context.Context, id uuid.UUID, summary string, prescriptionJSON []byte, actor audit.Actor) error {
 	query := `
 		UPDATE consultations
 		SET medical_summary = $1,
@@ -471,6 +478,6 @@ func (r *Repository) FileSummary(ctx context.Context, id uuid.UUID, summary stri
 		if !changed {
 			return ErrInvalidSessionState
 		}
-		return nil
+		return audit.Append(ctx, tx, "consultation", actor.Entry("CONSULTATION_SUMMARY", "CONSULTATION", id.String(), nil))
 	})
 }

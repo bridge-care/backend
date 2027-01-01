@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 )
 
@@ -103,6 +104,9 @@ func (r *Repository) CreatePatientTx(ctx context.Context, u *User, p *profileIns
 	if err := identitycopy.AppendUser(ctx, tx, u.ID); err != nil {
 		return err
 	}
+	if err := audit.Append(ctx, tx, "identity", audit.Entry{UserID: &u.ID, UserRole: u.Role, Action: "USER_REGISTERED", EntityType: "USER", EntityID: u.ID.String(), Changes: map[string]any{"role": u.Role}}); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -143,6 +147,9 @@ func (r *Repository) CreateProviderTx(ctx context.Context, u *User, prov *provid
 		return err
 	}
 	if err := identitycopy.AppendProvider(ctx, tx, prov.ID); err != nil {
+		return err
+	}
+	if err := audit.Append(ctx, tx, "identity", audit.Entry{UserID: &u.ID, UserRole: u.Role, Action: "PROVIDER_REGISTERED", EntityType: "HEALTHCARE_PROVIDER", EntityID: prov.ID.String(), Changes: map[string]any{"role": u.Role}}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -263,7 +270,7 @@ func (r *Repository) fetchProviderProfile(ctx context.Context, userID uuid.UUID)
 	return hp, nil
 }
 
-func (r *Repository) UpdateProfileTx(ctx context.Context, userID uuid.UUID, providerID *uuid.UUID, dob *time.Time, gender *string, addr *string, req *UpdateProfileRequest) (bool, error) {
+func (r *Repository) UpdateProfileTx(ctx context.Context, userID uuid.UUID, role string, providerID *uuid.UUID, dob *time.Time, gender *string, addr *string, req *UpdateProfileRequest) (bool, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin profile update tx error: %w", err)
@@ -295,6 +302,9 @@ func (r *Repository) UpdateProfileTx(ctx context.Context, userID uuid.UUID, prov
 		if err := identitycopy.AppendProvider(ctx, tx, *providerID); err != nil {
 			return false, err
 		}
+	}
+	if err := audit.Append(ctx, tx, "identity", audit.Entry{UserID: &userID, UserRole: role, Action: "PROFILE_UPDATED", EntityType: "USER", EntityID: userID.String(), Changes: map[string]any{"provider_id": providerID, "verification_reset": credentialChanged}}); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err

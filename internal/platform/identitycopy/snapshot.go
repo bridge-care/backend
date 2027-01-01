@@ -35,15 +35,16 @@ type userSnapshot struct {
 }
 
 type providerSnapshot struct {
-	ID             uuid.UUID       `json:"id"`
-	UserID         uuid.UUID       `json:"user_id"`
-	Verified       bool            `json:"is_verified"`
-	Specialization string          `json:"specialization"`
-	STR            string          `json:"str_number"`
-	Rate           decimal.Decimal `json:"hourly_rate"`
-	Bio            *string         `json:"bio"`
-	Rating         decimal.Decimal `json:"rating"`
-	Reviews        int             `json:"total_reviews"`
+	VerificationStatus string          `json:"verification_status"`
+	ID                 uuid.UUID       `json:"id"`
+	UserID             uuid.UUID       `json:"user_id"`
+	Verified           bool            `json:"is_verified"`
+	Specialization     string          `json:"specialization"`
+	STR                string          `json:"str_number"`
+	Rate               decimal.Decimal `json:"hourly_rate"`
+	Bio                *string         `json:"bio"`
+	Rating             decimal.Decimal `json:"rating"`
+	Reviews            int             `json:"total_reviews"`
 }
 
 type fileSnapshot struct {
@@ -65,8 +66,8 @@ func AppendUser(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 
 func AppendProvider(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	var s providerSnapshot
-	err := tx.QueryRow(ctx, `SELECT `+providerColumns+` FROM healthcare_providers WHERE id = $1 FOR NO KEY UPDATE`, id).
-		Scan(&s.ID, &s.UserID, &s.Verified, &s.Specialization, &s.STR, &s.Rate, &s.Bio, &s.Rating, &s.Reviews)
+	err := tx.QueryRow(ctx, `SELECT `+providerColumns+`, verification_status FROM healthcare_providers WHERE id = $1 FOR NO KEY UPDATE`, id).
+		Scan(&s.ID, &s.UserID, &s.Verified, &s.Specialization, &s.STR, &s.Rate, &s.Bio, &s.Rating, &s.Reviews, &s.VerificationStatus)
 	return appendSnapshot(ctx, tx, providerChanged, id, s, err)
 }
 

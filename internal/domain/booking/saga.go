@@ -8,7 +8,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
@@ -25,7 +24,7 @@ func loadOwnedSlot(ctx context.Context, tx pgx.Tx, id uuid.UUID) (ownedSlot, err
 	return slot, err
 }
 
-func PaymentSubscription(redisClient *redis.Client, logger audit.Logger) events.Subscription {
+func PaymentSubscription(redisClient *redis.Client) events.Subscription {
 	return ordersaga.Booking.Subscription(func(ctx context.Context, tx pgx.Tx, o ordersaga.Order) error {
 		slot, err := loadOwnedSlot(ctx, tx, o.Ref)
 		if err != nil {
@@ -33,9 +32,8 @@ func PaymentSubscription(redisClient *redis.Client, logger audit.Logger) events.
 		}
 		events.AfterCommit(ctx, func(ctx context.Context) {
 			ReleaseSlotLocks(ctx, redisClient, slot.provider, slot.id, slot.start, slot.end)
-			ordersaga.RecordChange(logger, o)
 		})
-		return nil
+		return ordersaga.AuditChange("booking")(ctx, tx, o)
 	})
 }
 

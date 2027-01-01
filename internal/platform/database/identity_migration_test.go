@@ -29,6 +29,7 @@ func TestIdentityCopyMigrationRebuildsFromLegacyRows(t *testing.T) {
 		t.Fatalf("identity copies were not dropped: %v", err)
 	}
 	if _, err := env.PGPool.Exec(ctx, `
+        TRUNCATE outbox RESTART IDENTITY;
 		INSERT INTO uploaded_files (id, uploader_id, stored_filename, mime_type, size_bytes)
 		VALUES ('f0000000-0000-0000-0000-000000000001', '60000000-0000-0000-0000-000000000006', 'legacy.pdf', 'application/pdf', 12)
 	`); err != nil {
