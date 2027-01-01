@@ -66,14 +66,14 @@ func SetupTestEnv(t *testing.T) *TestEnv {
 	}
 
 	if !sharedLifecycle && dbURL == "" {
-		return setupContainerEnv(t)
+		return setupContainerEnv(t, true)
 	}
 
 	sharedOnce.Do(func() {
 		if dbURL != "" && redisURL != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			sharedEnv, sharedEnvErr = connectAndMigrate(ctx, dbURL, redisURL)
+			sharedEnv, sharedEnvErr = connectTestEnv(ctx, dbURL, redisURL, true)
 			return
 		}
 		sharedEnv, sharedEnvErr = setupSharedEnv()
@@ -87,7 +87,12 @@ func SetupTestEnv(t *testing.T) *TestEnv {
 
 func SetupIsolatedTestEnv(t *testing.T) *TestEnv {
 	t.Helper()
-	return setupContainerEnv(t)
+	return setupContainerEnv(t, true)
+}
+
+func SetupStandaloneTestEnv(t *testing.T) *TestEnv {
+	t.Helper()
+	return setupContainerEnv(t, false)
 }
 
 func (e *TestEnv) truncatePublicTables(ctx context.Context) error {

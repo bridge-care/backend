@@ -17,7 +17,7 @@ import (
 
 const HealthPath = "/api/v1/health"
 
-func Router(module Module, secure bool, checks map[string]func(context.Context) error) http.Handler {
+func Router(module Module, secure bool, checks map[string]func(context.Context) error, extra ...func(http.Handler) http.Handler) http.Handler {
 	if len(module.Checks) > 0 {
 		combined := make(map[string]func(context.Context) error, len(checks)+len(module.Checks))
 		maps.Copy(combined, checks)
@@ -26,6 +26,7 @@ func Router(module Module, secure bool, checks map[string]func(context.Context) 
 	}
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID, middleware.SecurityHeaders(secure), middleware.MaxJSONBody(1<<20), middleware.Logger, chimiddleware.Recoverer)
+	r.Use(extra...)
 	r.Get(HealthPath, func(w http.ResponseWriter, req *http.Request) {
 		ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
 		defer cancel()

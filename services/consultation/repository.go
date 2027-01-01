@@ -445,7 +445,12 @@ func (r *Repository) SaveMessage(ctx context.Context, msg *Message) error {
 		); err != nil {
 			return fmt.Errorf("save message error: %w", err)
 		}
-		return nil
+		payload, _ := msg.Payload.(map[string]any)
+		fileURL, _ := payload["file_url"].(string)
+		if fileURL == "" {
+			return nil
+		}
+		return appendAttachment(ctx, tx, msg.ConsultationID, fileURL)
 	})
 }
 

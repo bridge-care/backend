@@ -47,11 +47,11 @@ linters:
         linters:
           - staticcheck
         text: "Token is deprecated: Use Fid instead"
-      - path: internal/platform/storage/handler\.go$
+      - path: services/identity/storage/handler\.go$
         linters:
           - gosec
         text: "G120"
-      - path: internal/domain/auth/handler\.go$
+      - path: services/identity/auth/handler\.go$
         linters:
           - gosec
         text: "G124"

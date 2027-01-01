@@ -13,7 +13,7 @@ import (
 )
 
 var tableOwners = map[string]string{
-	"identity":     "users user_profiles healthcare_providers uploaded_files",
+	"identity":     "users user_profiles healthcare_providers uploaded_files identity_attachment_grants",
 	"booking":      "service_catalogs provider_services home_care_bookings home_care_action_summaries booking_users booking_providers",
 	"consultation": "consultations consultation_messages doctor_schedules consultation_users consultation_providers consultation_files",
 	"ambulance":    "ambulance_fleets ambulance_requests ambulance_telemetry_locations ambulance_coverage_areas ambulance_users",
@@ -89,7 +89,7 @@ func TestB5MigrationRoundTripPreservesLegacyAndOrphanRows(t *testing.T) {
 	env := testutil.SetupIsolatedTestEnv(t)
 	ctx := t.Context()
 	dir := testutil.MigrationsDir()
-	if err := database.RollbackMigration(ctx, env.PGPool, dir, 1); err != nil {
+	if err := database.RollbackMigration(ctx, env.PGPool, dir, 2); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
@@ -110,7 +110,7 @@ func TestB5MigrationRoundTripPreservesLegacyAndOrphanRows(t *testing.T) {
 	if err := insert(orphan, "orphan"); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RollbackMigration(ctx, env.PGPool, dir, 1); err != nil {
+	if err := database.RollbackMigration(ctx, env.PGPool, dir, 2); err != nil {
 		t.Fatal(err)
 	}
 	var restored int

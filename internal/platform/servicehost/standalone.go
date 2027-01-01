@@ -11,6 +11,7 @@ import (
 
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/logger"
+	"github.com/bridge-care/backend/internal/platform/middleware"
 )
 
 func RunStandalone(migrations fs.FS, name, port string, wire func(*pgxpool.Pool, *goredis.Client, *config.Config) Module) error {
@@ -28,6 +29,9 @@ func RunStandalone(migrations fs.FS, name, port string, wire func(*pgxpool.Pool,
 		checks := map[string]func(context.Context) error{"postgres": pool.Ping, "nats": natsCheck}
 		if cache != nil {
 			checks["redis"] = func(ctx context.Context) error { return cache.Ping(ctx).Err() }
+		}
+		if name == "identity" {
+			return Router(module, cfg.CookieSecure, checks, middleware.CORS(cfg.AllowedOrigins)), module
 		}
 		return Router(module, !cfg.IsDevOrTest(), checks), module
 	})

@@ -51,10 +51,10 @@ func setupSharedEnv() (*TestEnv, error) {
 	defer cancel()
 	return setupContainers(ctx, func(ctr testcontainers.Container) {
 		sharedContainers = append(sharedContainers, ctr)
-	})
+	}, true)
 }
 
-func connectAndMigrate(ctx context.Context, dbURL, redisURL string) (*TestEnv, error) {
+func connectTestEnv(ctx context.Context, dbURL, redisURL string, monolith bool) (*TestEnv, error) {
 	pgPool, err := database.NewPostgresPool(ctx, dbURL)
 	if err != nil {
 		return nil, err
@@ -64,10 +64,12 @@ func connectAndMigrate(ctx context.Context, dbURL, redisURL string) (*TestEnv, e
 		pgPool.Close()
 		return nil, err
 	}
-	if err := database.RunMigrations(ctx, pgPool, os.DirFS(MigrationsDir())); err != nil {
-		_ = redisClient.Close()
-		pgPool.Close()
-		return nil, err
+	if monolith {
+		if err := database.RunMigrations(ctx, pgPool, os.DirFS(MigrationsDir())); err != nil {
+			_ = redisClient.Close()
+			pgPool.Close()
+			return nil, err
+		}
 	}
 	return &TestEnv{
 		PGPool:      pgPool,
@@ -77,7 +79,7 @@ func connectAndMigrate(ctx context.Context, dbURL, redisURL string) (*TestEnv, e
 	}, nil
 }
 
-func setupContainers(ctx context.Context, cleanup func(testcontainers.Container)) (*TestEnv, error) {
+func setupContainers(ctx context.Context, cleanup func(testcontainers.Container), monolith bool) (*TestEnv, error) {
 	postgres, err := tcpostgres.Run(ctx, "postgis/postgis:16-3.5-alpine",
 		tcpostgres.WithDatabase("bridgecare_test"), tcpostgres.WithUsername("postgres"), tcpostgres.WithPassword("postgres"),
 		tcpostgres.BasicWaitStrategies(), loopbackPort("5432/tcp", "0"), testContainerLabels())
@@ -98,7 +100,7 @@ func setupContainers(ctx context.Context, cleanup func(testcontainers.Container)
 	if err != nil {
 		return nil, err
 	}
-	return connectAndMigrate(ctx, dbURL, redisURL)
+	return connectTestEnv(ctx, dbURL, redisURL, monolith)
 }
 
 func loopbackPort(port, hostPort string) testcontainers.CustomizeRequestOption {
@@ -107,11 +109,11 @@ func loopbackPort(port, hostPort string) testcontainers.CustomizeRequestOption {
 	})
 }
 
-func setupContainerEnv(t *testing.T) *TestEnv {
+func setupContainerEnv(t *testing.T, monolith bool) *TestEnv {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	env, err := setupContainers(ctx, func(ctr testcontainers.Container) { registerContainerCleanup(t, ctr) })
+	env, err := setupContainers(ctx, func(ctr testcontainers.Container) { registerContainerCleanup(t, ctr) }, monolith)
 	if err != nil {
 		t.Fatal(err)
 	}

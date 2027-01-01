@@ -53,11 +53,10 @@ jobs:
 
       - name: Build binaries
         run: |
-          go build ./cmd/api ./cmd/worker ./cmd/seed ./cmd/republish ./services/notification/cmd ./services/reporting/cmd
-          go build -o "$RUNNER_TEMP/payment" ./services/payment/cmd
-          go build -o "$RUNNER_TEMP/ambulance" ./services/ambulance/cmd
-          go build -o "$RUNNER_TEMP/consultation" ./services/consultation/cmd
-          go build -o "$RUNNER_TEMP/booking" ./services/booking/cmd
+          go build ./cmd/api ./cmd/worker ./cmd/seed ./cmd/republish
+          for service in identity booking consultation ambulance payment notification reporting; do
+            go build -o "$RUNNER_TEMP/$service" "./services/$service/cmd"
+          done
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
@@ -115,7 +114,7 @@ jobs:
           set -euo pipefail
           all=$(go list ./...)
           e2e='/internal/e2e(/|$)'
-          heavy='/(internal/(platform/database|domain/auth)|services/(payment|ambulance|consultation|booking))(/|$)'
+          heavy='/(internal/platform/database|services/(identity|payment|ambulance|consultation|booking))(/|$)'
           case "$GROUP" in
             e2e) packages=$(grep -E "$e2e" <<< "$all") ;;
             heavy) packages=$(grep -E "$heavy" <<< "$all") ;;

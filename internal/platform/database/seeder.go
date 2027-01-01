@@ -73,10 +73,10 @@ func SeedAll(ctx context.Context, pool *pgxpool.Pool) error {
 	ids := defaultSeedIDs()
 	now := time.Now().UTC()
 
-	if err := seedUsersAndProfile(ctx, tx, ids, now); err != nil {
+	if err := seedUsersAndProfile(ctx, tx, ids, now, nil); err != nil {
 		return err
 	}
-	if err := seedProviders(ctx, tx, ids, now); err != nil {
+	if err := seedProviders(ctx, tx, ids, now, nil); err != nil {
 		return err
 	}
 	if err := CopyIdentityBaseline(ctx, tx); err != nil {
@@ -144,7 +144,7 @@ func resolveSeedPassword() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func seedUsersAndProfile(ctx context.Context, tx pgx.Tx, ids seedIDs, now time.Time) error {
+func seedUsersAndProfile(ctx context.Context, tx pgx.Tx, ids seedIDs, now time.Time, publish SeedSnapshot) error {
 	defaultPwd, err := resolveSeedPassword()
 	if err != nil {
 		return err
@@ -177,8 +177,14 @@ func seedUsersAndProfile(ctx context.Context, tx pgx.Tx, ids seedIDs, now time.T
 		ON CONFLICT (email) DO NOTHING
 	`
 	for _, u := range users {
-		if _, err := tx.Exec(ctx, userSQL, u.id, u.email, hash, u.name, u.phone, u.role, now); err != nil {
+		result, err := tx.Exec(ctx, userSQL, u.id, u.email, hash, u.name, u.phone, u.role, now)
+		if err != nil {
 			return fmt.Errorf("seed user %s error: %w", u.email, err)
+		}
+		if publish != nil && result.RowsAffected() > 0 {
+			if err := publish(ctx, tx, u.id); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -198,7 +204,7 @@ func seedUsersAndProfile(ctx context.Context, tx pgx.Tx, ids seedIDs, now time.T
 	return nil
 }
 
-func seedProviders(ctx context.Context, tx pgx.Tx, ids seedIDs, now time.Time) error {
+func seedProviders(ctx context.Context, tx pgx.Tx, ids seedIDs, now time.Time, publish SeedSnapshot) error {
 	providers := []struct {
 		id       uuid.UUID
 		userID   uuid.UUID
@@ -234,12 +240,18 @@ func seedProviders(ctx context.Context, tx pgx.Tx, ids seedIDs, now time.Time) e
 			ts := now
 			verifiedAt = &ts
 		}
-		if _, err := tx.Exec(
+		result, err := tx.Exec(
 			ctx,
 			providerSQL,
 			p.id, p.userID, p.str, p.sip, p.spec, p.rate, p.bio, p.rating, p.totalRev, p.verified, p.status, verifiedAt, now,
-		); err != nil {
+		)
+		if err != nil {
 			return fmt.Errorf("seed provider %s error: %w", p.str, err)
+		}
+		if publish != nil && result.RowsAffected() > 0 {
+			if err := publish(ctx, tx, p.id); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

@@ -13,8 +13,8 @@ import (
 )
 
 func republishCommand(args []string) error {
-	if strings.Join(args, " ") != "republish orders" {
-		return errors.New("expected republish orders")
+	if len(args) != 2 || args[0] != "republish" || (args[1] != "orders" && args[1] != "attachments") {
+		return errors.New("expected republish orders or republish attachments")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -29,6 +29,9 @@ func republishCommand(args []string) error {
 	defer pool.Close()
 	if err := database.RunServiceMigrations(ctx, pool, os.DirFS("services/consultation/migrations")); err != nil {
 		return err
+	}
+	if args[1] == "attachments" {
+		return consultation.RepublishAttachments(ctx, pool)
 	}
 	return consultation.RepublishOrders(ctx, pool)
 }

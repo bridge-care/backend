@@ -58,7 +58,7 @@ func loadCoreAndNetwork(cfg *Config) {
 	envLower := strings.ToLower(strings.TrimSpace(cfg.AppEnv))
 	cfg.HTTPHost = envOrDefault("HTTP_HOST", "127.0.0.1")
 	cfg.HTTPPort = envOrDefault("HTTP_PORT", "28480")
-	cfg.SwaggerEnabled = envBoolOrDefault("SWAGGER_ENABLED", envLower == "development")
+	cfg.SwaggerEnabled = swaggerEnabled(cfg.AppEnv)
 	cfg.CookieSecure = envBoolOrDefault("COOKIE_SECURE", envLower != "development" && envLower != "test")
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	cfg.RedisURL = envOrDefault("REDIS_URL", "redis://127.0.0.1:28483/0")
@@ -66,6 +66,10 @@ func loadCoreAndNetwork(cfg *Config) {
 	cfg.OTLPTracesEndpoint = strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
 	cfg.UploadsDir = envOrDefault("UPLOADS_DIR", "./uploads")
 	loadAllowedOrigins(cfg)
+}
+
+func swaggerEnabled(appEnv string) bool {
+	return envBoolOrDefault("SWAGGER_ENABLED", strings.ToLower(strings.TrimSpace(appEnv)) == "development")
 }
 
 func loadAllowedOrigins(cfg *Config) {

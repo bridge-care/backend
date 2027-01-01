@@ -7,13 +7,13 @@ Layanan backend modular monolith berbasis Go untuk platform layanan kesehatan te
 - `cmd/api`: Server HTTP API dan gateway WebSocket dengan middleware log terstruktur JSON, korelasi `X-Request-ID`, pembatasan asal CORS, serta penyajian kontrak OpenAPI berbasis saklar konfigurasi.
 - `cmd/worker`: Proses latar belakang terpisah untuk penjadwal Redis Sorted Set berinterval 1 detik dan rekonsiliasi pesanan kedaluwarsa serta batas ruang tunggu berinterval 60 detik.
 - `cmd/seed`: Utilitas inisialisasi akun demo, katalog layanan, jadwal dokter, area cakupan poligon ambulans, dan armada awal.
-- `internal/domain/auth`: Registrasi pasien maupun tenaga kesehatan, autentikasi JWT ganda dengan rotasi dan daftar hitam token Redis, serta pemeliharaan profil akun.
+- `services/identity`: Registrasi pasien dan nakes, profil akun, verifikasi nakes, penerbitan JWT dan JWKS, sesi Redis, serta penyimpanan berkas dan izin unduh lampiran konsultasi.
 - `services/booking`: Katalog layanan klinis, penjadwalan slot `home_care_bookings` anti-irisan berbasis PostgreSQL `btree_gist` dan kunci distribusi Redis, alur status layanan, serta ringkasan tindakan medis.
 - `services/payment`: Inisiasi Midtrans Snap, verifikasi webhook SHA-512 dengan mutex Redis, pencatatan ledger di PostgreSQL, dan pengiriman event pembayaran ke pemilik pesanan.
 - `services/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket Lua sekali pakai 30 detik, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
 - `services/ambulance`: Validasi titik jemput dengan poligon PostGIS, pemilihan armada terdekat dengan `FOR UPDATE SKIP LOCKED`, pelacakan dan radar dispatcher lewat Redis, serta tagihan pasca-layanan.
-- Rute `/api/v1/admin` tetap sama. Verifikasi nakes dimiliki auth, katalog dimiliki booking, armada dimiliki ambulance, dan buku besar serta refund dimiliki payment. Domain reporting menyajikan metrik dan audit dari event. Domain notification mengirim email dan push dari antrean pengiriman.
-- `internal/platform/`: Fondasi lintas domain untuk konfigurasi, PostgreSQL, migrasi, Redis, event, audit, otorisasi, penyimpanan berkas, dan respons HTTP.
+- Rute `/api/v1/admin` tetap sama. Verifikasi nakes dimiliki identity, katalog dimiliki booking, armada dimiliki ambulance, dan buku besar serta refund dimiliki payment. Domain reporting menyajikan metrik dan audit dari event. Domain notification mengirim email dan push dari antrean pengiriman.
+- `internal/platform/`: Fondasi lintas domain untuk konfigurasi, PostgreSQL, migrasi, Redis, event, audit, otorisasi, dan respons HTTP.
 - `services/notification/` dan `services/reporting/`: Perakit modul yang dipakai `cmd/api` dan binary layanan. Kode layanan berada di `internal/`, binary di `cmd/`, dan migrasi per layanan di `migrations/`.
 
 ## Prasyarat Runtime
@@ -38,9 +38,9 @@ Lengkapi variabel sensitif pada berkas `.env` sesuai lingkungan lokal Anda:
 - `REDIS_URL`: String koneksi Redis sasaran (bawaan `redis://127.0.0.1:28483/0`).
 - `NATS_URL`: Alamat broker NATS JetStream. Jika kosong, relay API meneruskan event ke konsumen di proses yang sama. Worker tidak menjalankan relay.
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`: URL tujuan ekspor trace API. Kosong berarti trace tidak diekspor.
-- `JWT_SIGNING_KEY`: Seed Ed25519 dalam base64 standar untuk menandatangani token akses dan refresh. Buat dengan `openssl rand -base64 32`. API mewajibkannya di luar `development` dan `test`. Pada kedua lingkungan itu, nilai kosong menghasilkan kunci sementara dan token lama tidak berlaku setelah API dimulai ulang. Worker dan seeder tidak membutuhkannya.
+- `JWT_SIGNING_KEY`: Seed Ed25519 dalam base64 standar untuk menandatangani token akses dan refresh. Buat dengan `openssl rand -base64 32`. Setel hanya pada pemilik identity, termasuk `cmd/api` dalam mode monolith. Di luar `development` dan `test` nilainya wajib. Pada kedua lingkungan itu, nilai kosong menghasilkan kunci sementara dan token lama tidak berlaku setelah proses dimulai ulang. Worker dan seeder tidak membutuhkannya.
 - `MIDTRANS_SERVER_KEY` dan `MIDTRANS_CLIENT_KEY`: Kredensial sandbox atau produksi Midtrans (kosong memicu respons sandbox simulasi atau penolakan fail-closed pada webhook).
-- `SWAGGER_ENABLED`: Atur `true` untuk menyajikan `/swagger/openapi.yaml` saat pengembangan lokal atau `false` saat `APP_ENV=production` agar mengembalikan HTTP `404`.
+- `SWAGGER_ENABLED`: Berlaku sama untuk monolith dan identity mandiri. `true` menyajikan Swagger UI dan `/swagger/openapi.yaml` dari kontrak yang sama; `false` menonaktifkan keduanya. Jika tidak disetel, Swagger hanya aktif pada `APP_ENV=development`.
 - `TURN_URLS`, `TURN_SECRET`, dan `TURN_TTL_SECONDS`: Konfigurasi server TURN untuk menerbitkan kredensial HMAC-SHA1 sementara pada `GET /api/v1/consultations/ice-servers`.
 
 Kunci publik tersedia di `GET /.well-known/jwks.json`. Setelah perpindahan dari HS256 ke EdDSA, pengguna dengan token lama perlu login ulang.
@@ -133,7 +133,7 @@ go run ./services/consultation/cmd
 docker build --target service --build-arg SERVICE=consultation --build-arg SERVICE_HTTP_PORT=28494 -t bridgecare-consultation .
 ```
 
-HTTP memakai `127.0.0.1:28494` secara bawaan di host. Gateway pada origin publik yang sama dapat meneruskan `/api/v1/consultations`, `/api/v1/consultations/*`, rute jadwal dokter, dan `/ws/consultations` tanpa mengubah URL publik. Lampiran tetap di storage identity. Konsultasi memeriksa kepemilikan dari `consultation_files`; unduhan oleh lawan bicara masih memerlukan pemeriksaan storage terhadap database konsultasi yang berwenang. Jangan alihkan trafik produksi sebelum jalur ini tersedia.
+HTTP memakai `127.0.0.1:28494` secara bawaan di host. Gateway pada origin publik yang sama dapat meneruskan `/api/v1/consultations`, `/api/v1/consultations/*`, rute jadwal dokter, dan `/ws/consultations` tanpa mengubah URL publik. Berkas tetap di identity. Konsultasi memeriksa kepemilikan dari `consultation_files` dan menerbitkan `consultation.attachment_shared` ketika pesan berlampiran disimpan. Identity memakai event itu untuk memberi izin unduh kepada peserta tanpa membaca database konsultasi.
 
 Jangan menjalankan `cmd/api` dan konsultasi mandiri dengan database berbeda pada broker yang sama: keduanya memasang konsumen konsultasi yang sama. Saat beralih, hentikan pemilik lama, tunggu pengiriman outbox, salin tabel konsultasi beserta ID dan waktu aslinya, lalu lanjutkan `outbox_seq_seq` dari batas sebelumnya. Proyeksi identity dapat dibangun lewat republish `users,providers,files` dari sumber identity. Jalankan `go run ./services/consultation/cmd republish orders` dengan `DATABASE_URL` konsultasi untuk membangun ulang snapshot pesanan, lalu nyalakan relay layanan. Jalankan republish `orders` monolith hanya selama monolith masih menjadi pemilik data konsultasi.
 
@@ -149,6 +149,36 @@ docker build --target service --build-arg SERVICE=booking --build-arg SERVICE_HT
 HTTP host memakai `127.0.0.1:28495`. Gateway pada origin publik yang sama meneruskan rute `/api/v1/bookings`, `/api/v1/bookings/*`, `/api/v1/providers`, `/api/v1/providers/*`, `/api/v1/services`, dan `/api/v1/admin/services` beserta rute turunannya tanpa mengubah URL publik.
 
 Jangan jalankan dua pemilik booking dengan database berbeda pada broker yang sama. Saat peralihan, hentikan pemilik lama, tunggu outbox terkirim, salin tabel booking termasuk katalog dan relasi penyedia, pertahankan ID dan waktu, lalu lanjutkan `outbox_seq_seq` dari batas sebelumnya. Bangun salinan identity dengan republish `users,providers`. Jalankan `go run ./services/booking/cmd republish orders` pada database booking untuk menerbitkan snapshot dari pemilik baru. `cmd/api` belum memiliki sakelar untuk melepas booking, sehingga peralihan produksi memerlukan pemisahan pemilik lama sebelum trafik dialihkan.
+
+### Menjalankan identity mandiri
+
+Siapkan database PostgreSQL kosong khusus identity. Ekspor `DATABASE_URL`, `NATS_URL` untuk JetStream, dan `REDIS_URL` untuk sesi. Gunakan broker dan database logis Redis yang sama pada layanan pemverifikasi agar logout berlaku lintas layanan. Setel `IDENTITY_JWKS_URL` pada proses pemverifikasi ke `http://127.0.0.1:28496/.well-known/jwks.json` untuk proses lokal, atau gunakan alamat identity yang dapat dijangkau dari jaringan layanan. Identity memverifikasi token memakai kunci publik lokal dan tidak membaca `IDENTITY_JWKS_URL`, alamat payment, atau token payment.
+
+Setel `JWT_SIGNING_KEY`, `JWT_EXPIRY_MINUTES`, `REFRESH_TOKEN_EXPIRY_DAYS`, `COOKIE_SECURE`, `CORS_ALLOWED_ORIGINS`, dan `SWAGGER_ENABLED` sesuai lingkungan. `UPLOADS_DIR` harus dapat ditulisi proses identity; nilai bawaan `./uploads`. Jika variabel dari monolith sudah diekspor, hapus atau timpa `HTTP_PORT` agar identity memakai `127.0.0.1:28496`. Dari `backend/`:
+
+```bash
+go run ./services/identity/cmd
+docker build --target service --build-arg SERVICE=identity --build-arg SERVICE_HTTP_PORT=28496 -t bridgecare-identity .
+```
+
+Image berjalan sebagai pengguna `app`. Siapkan `identity.env` dengan alamat PostgreSQL, Redis, dan NATS yang dapat dijangkau dari kontainer. Jangan ikut menyalin `HTTP_HOST` dan `HTTP_PORT` monolith ke berkas tersebut. Pasang volume bernama di `/app/uploads` untuk menyimpan berkas antar kontainer. Jika memilih bind mount, siapkan izin tulis direktori host untuk pengguna `app` di dalam kontainer.
+
+```bash
+docker run --env-file identity.env -e UPLOADS_DIR=/app/uploads -p 127.0.0.1:28496:28496 --mount type=volume,source=bridgecare-identity-uploads,target=/app/uploads bridgecare-identity
+```
+
+Pada origin publik yang sama, arahkan `/api/v1/auth/*`, `/api/v1/uploads/*`, `/api/v1/admin/providers/*` beserta rute induknya, dan `/.well-known/jwks.json` ke identity. Teruskan `/swagger` dan `/swagger/*` ke identity jika Swagger diaktifkan. Saklar `SWAGGER_ENABLED` berlaku sama seperti pada monolith: jika tidak disetel, Swagger hanya aktif pada `APP_ENV=development`.
+
+Untuk data demo, ekspor `APP_ENV=development` atau `test`, `USER_DEFAULT_PASSWORD` (8-72 byte), dan `DATABASE_URL` milik identity. Seed hanya mengisi data identity dengan ID yang sama seperti seed monolith, dapat dijalankan berulang, dan tidak mencetak kata sandi. Untuk memulihkan salinan identity, jalankan `republish` dengan `DATABASE_URL` pemilik data; tanpa argumen tambahan, perintah menerbitkan snapshot pengguna, nakes, dan metadata berkas. Nyalakan relay identity untuk mengirim outbox.
+
+```bash
+go run ./services/identity/cmd seed
+go run ./services/identity/cmd republish users,providers,files
+```
+
+Identity menyimpan izin pasien dan dokter yang menangani konsultasi di `identity_attachment_grants`. Selain pengunggah dan admin, pengguna di luar konsultasi tidak mendapat akses. Unduhan dapat menunggu hingga 700 ms jika izin belum tiba. Dokumen STR/SIP hanya dapat diunduh pengunggah atau admin, meski pernah dirujuk dalam pesan. Monolith memakai pemeriksaan yang sama dan migrasi `000016` mengisi izin lampiran lama. Pada database terpisah, bangun ulang izin dengan `go run ./services/consultation/cmd republish attachments` dari database konsultasi dan biarkan relay konsultasi mengirim event ke identity.
+
+Saat beralih dari monolith, hentikan pemilik lama, tunggu outbox terkirim, lalu pindahkan data identity dan direktori unggahan dengan ID dan nama berkas yang sama. Terapkan migrasi `000016` pada sumber sebelum menyalin metadata agar berkas STR/SIP lama sudah ditandai. Lanjutkan `outbox_seq_seq` dari batas sumber sebelum menerbitkan snapshot baru. Jangan jalankan pemilik lama dan baru pada broker yang sama dengan database berbeda.
 
 ### Membuat ulang kode gRPC
 
