@@ -640,7 +640,7 @@ func waitForNormalWSClosure(t *testing.T, conn *websocket.Conn) {
 	t.Fatalf("timed out waiting for close frame 1000")
 }
 
-func TestB5CheckoutWithoutRelay(t *testing.T) {
+func TestCheckoutWithoutRelay(t *testing.T) {
 	s := setupE2EOrders(t)
 	patientToken := s.loginSeededPatient(t)
 	start := tomorrowJakartaHour(10)

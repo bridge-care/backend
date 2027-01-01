@@ -15,7 +15,7 @@ func TestStandaloneBookingSeed(t *testing.T) {
 	env := testutil.SetupIsolatedTestEnv(t)
 	pool, dsn := testutil.CreateDatabase(t, env, "booking")
 	dir := t.TempDir()
-	binary := buildB7(t, dir, "booking", "./services/booking/cmd")
+	binary := buildServiceBinary(t, dir, "booking", "./services/booking/cmd")
 	for _, environment := range []string{"production", "staging"} {
 		out, err := invokeSeed(t.Context(), binary, testutil.BackendRoot(), []string{"APP_ENV=" + environment, "DATABASE_URL=" + dsn})
 		if err == nil || !strings.Contains(string(out), "development and test") {

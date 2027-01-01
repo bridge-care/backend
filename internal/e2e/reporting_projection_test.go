@@ -50,7 +50,7 @@ func TestReportingMatchesSourcesAndRebuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	cons := uuid.New()
-	if _, err := env.PGPool.Exec(ctx, `INSERT INTO consultations (id,consultation_code,patient_id,doctor_id,price,status) VALUES ($1,'B4-C',$2,'21000000-0000-0000-0000-000000000002',150000,'PAID_WAITING_DOCTOR')`, cons, sagaPatient); err != nil {
+	if _, err := env.PGPool.Exec(ctx, `INSERT INTO consultations (id,consultation_code,patient_id,doctor_id,price,status) VALUES ($1,'REPORT-C',$2,'21000000-0000-0000-0000-000000000002',150000,'PAID_WAITING_DOCTOR')`, cons, sagaPatient); err != nil {
 		t.Fatal(err)
 	}
 	consult := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, nil, nil, cfg)
@@ -88,7 +88,7 @@ func TestReportingMatchesSourcesAndRebuilds(t *testing.T) {
 	repo := payment.NewRepository(env.PGPool)
 	retainedBalance := decimal.NewFromInt(150000)
 	if err := pgx.BeginFunc(ctx, env.PGPool, func(tx pgx.Tx) error {
-		return repo.AppendChainedLedgerTx(ctx, tx, nil, "B4-RETAINED", "CREDIT", retainedBalance, "PAYMENT_SETTLEMENT", "")
+		return repo.AppendChainedLedgerTx(ctx, tx, nil, "REPORT-RETAINED", "CREDIT", retainedBalance, "PAYMENT_SETTLEMENT", "")
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestAuditSurvivesRelayRestartAndDeduplicatesEvent(t *testing.T) {
 	ctx := t.Context()
 	recorder := audit.NewAuditService(env.PGPool, "ambulance")
 	id := uuid.NewString()
-	if err := recorder.Record(ctx, audit.Entry{UserRole: "ANONYMOUS", Action: "AUDIT_B4_TEST", EntityType: "AMBULANCE_REQUEST", EntityID: id, Changes: map[string]any{"status": "COMPLETED", "full_name": "Nama Rahasia", "address": "Jl. Privat", "diagnosis": "data medis", "latitude": -6.1, "email": "secret@example.test", "phone_number": "0812345678"}}); err != nil {
+	if err := recorder.Record(ctx, audit.Entry{UserRole: "ANONYMOUS", Action: "AUDIT_RELAY_TEST", EntityType: "AMBULANCE_REQUEST", EntityID: id, Changes: map[string]any{"status": "COMPLETED", "full_name": "Nama Rahasia", "address": "Jl. Privat", "diagnosis": "data medis", "latitude": -6.1, "email": "secret@example.test", "phone_number": "0812345678"}}); err != nil {
 		t.Fatal(err)
 	}
 	var e events.Event

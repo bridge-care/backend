@@ -40,7 +40,7 @@ func TestRepublishToStandaloneServices(t *testing.T) {
 	patient := uuid.MustParse("60000000-0000-0000-0000-000000000006")
 	order := uuid.New()
 	if _, err := mono.PGPool.Exec(ctx, `INSERT INTO home_care_bookings (id,booking_code,patient_id,healthcare_provider_id,booking_period,service_address,service_latitude,service_longitude,base_price,total_price,status)
- VALUES ($1,'B6-REPLAY',$2,'31000000-0000-0000-0000-000000000003',tstzrange(now(),now()+interval '1 hour','[)'),'Jakarta',-6.2,106.8,100000,100000,'CONFIRMED')`, order, patient); err != nil {
+ VALUES ($1,'REPLAY-ORDER',$2,'31000000-0000-0000-0000-000000000003',tstzrange(now(),now()+interval '1 hour','[)'),'Jakarta',-6.2,106.8,100000,100000,'CONFIRMED')`, order, patient); err != nil {
 		t.Fatal(err)
 	}
 	if err := republish.Run(ctx, mono.PGPool, ""); err != nil {
@@ -86,7 +86,7 @@ func TestRepublishToStandaloneServices(t *testing.T) {
 	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
 		var ready bool
 		err := notificationDB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM notification_orders o JOIN notification_users u ON u.id=o.patient_id
-   WHERE o.order_ref=$1 AND o.order_code='B6-REPLAY' AND o.patient_id=$2 AND u.email='sarah.santoso@bridgecare.id' AND u.is_active)`, order, patient).Scan(&ready)
+   WHERE o.order_ref=$1 AND o.order_code='REPLAY-ORDER' AND o.patient_id=$2 AND u.email='sarah.santoso@bridgecare.id' AND u.is_active)`, order, patient).Scan(&ready)
 		return ready, err
 	})
 	var deliveriesQueued int

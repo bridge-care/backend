@@ -50,7 +50,7 @@ func setupStandaloneServices(t *testing.T) standaloneFixture {
 		f.urls[name] = "http://127.0.0.1:" + ports[idx]
 		pool, dsn := testutil.CreateDatabase(t, base, name)
 		f.dbs[name] = pool
-		binary := buildB7(t, dir, name, "./services/"+name+"/cmd")
+		binary := buildServiceBinary(t, dir, name, "./services/"+name+"/cmd")
 		env := standaloneEnvironment(name, dsn, nats.URL, base.RedisURL, ports[idx], f.urls["identity"], paymentAddr, ports[len(standaloneNames)], dir)
 		if seed, ok := standaloneSeedCounts[name]; ok {
 			path := filepath.Join("services", name, "migrations")
@@ -64,7 +64,7 @@ func setupStandaloneServices(t *testing.T) standaloneFixture {
 				t.Fatal(err)
 			}
 		}
-		startB7Process(t, binary, dir, f.urls[name], env)
+		startServiceProcess(t, binary, dir, f.urls[name], env)
 	}
 	f.admin = f.login(t, "admin@bridgecare.id")
 	f.doctor = f.login(t, "doctor.handoko@bridgecare.id")
@@ -81,7 +81,7 @@ func standaloneEnvironment(name, dsn, nats, redis, httpPort, identityURL, paymen
 	env = append(env, "IDENTITY_JWKS_URL="+identityURL+token.JWKSPath)
 	switch name {
 	case "payment":
-		return append(env, "PAYMENT_GRPC_PORT="+paymentPort, "PAYMENT_BOOKING_TOKEN=booking-test", "PAYMENT_CONSULTATION_TOKEN=consultation-test", "PAYMENT_AMBULANCE_TOKEN=ambulance-test", "MIDTRANS_SERVER_KEY="+b7WebhookKey)
+		return append(env, "PAYMENT_GRPC_PORT="+paymentPort, "PAYMENT_BOOKING_TOKEN=booking-test", "PAYMENT_CONSULTATION_TOKEN=consultation-test", "PAYMENT_AMBULANCE_TOKEN=ambulance-test", "MIDTRANS_SERVER_KEY="+fixtureWebhookKey)
 	case "booking", "consultation", "ambulance":
 		return append(env, "PAYMENT_GRPC_ADDR="+paymentAddr, fmt.Sprintf("PAYMENT_%s_TOKEN=%s-test", map[string]string{"booking": "BOOKING", "consultation": "CONSULTATION", "ambulance": "AMBULANCE"}[name], name))
 	default:
@@ -109,13 +109,13 @@ func standalonePorts(t *testing.T, count int) []string {
 
 func (f standaloneFixture) login(t *testing.T, email string) auth.LoginResponse {
 	t.Helper()
-	return dataB7[auth.LoginResponse](t, expectB7(t, http.MethodPost, f.urls["identity"]+"/api/v1/auth/login", "", "", auth.LoginRequest{Email: email, Password: standalonePassword}, http.StatusOK))
+	return decodeResponseData[auth.LoginResponse](t, expectResponse(t, http.MethodPost, f.urls["identity"]+"/api/v1/auth/login", "", "", auth.LoginRequest{Email: email, Password: standalonePassword}, http.StatusOK))
 }
 
 func (f standaloneFixture) registerPatient(t *testing.T) auth.LoginResponse {
 	t.Helper()
 	body := auth.RegisterPatientRequest{Email: "standalone-patient@example.net", Password: standalonePassword, FullName: "Standalone Patient", PhoneNumber: "+6281100980001"}
-	registered := dataB7[auth.RegisterResponse](t, expectB7(t, http.MethodPost, f.urls["identity"]+"/api/v1/auth/register/patient", "", "", body, http.StatusCreated))
+	registered := decodeResponseData[auth.RegisterResponse](t, expectResponse(t, http.MethodPost, f.urls["identity"]+"/api/v1/auth/register/patient", "", "", body, http.StatusCreated))
 	logged := f.login(t, body.Email)
 	if registered.UserID != logged.User.ID {
 		t.Fatalf("registered user %s differs from login user %s", registered.UserID, logged.User.ID)
@@ -142,10 +142,10 @@ func (f standaloneFixture) verifyLogout(t *testing.T) {
 		{"reporting", "/api/v1/admin/metrics"},
 	}
 	for _, route := range routes {
-		expectB7(t, http.MethodGet, f.urls[route.service]+route.path, f.admin.AccessToken, "", nil, http.StatusOK)
+		expectResponse(t, http.MethodGet, f.urls[route.service]+route.path, f.admin.AccessToken, "", nil, http.StatusOK)
 	}
-	expectB7(t, http.MethodPost, f.urls["identity"]+"/api/v1/auth/logout", f.admin.AccessToken, "", nil, http.StatusOK)
+	expectResponse(t, http.MethodPost, f.urls["identity"]+"/api/v1/auth/logout", f.admin.AccessToken, "", nil, http.StatusOK)
 	for _, route := range routes {
-		expectB7(t, http.MethodGet, f.urls[route.service]+route.path, f.admin.AccessToken, "", nil, http.StatusUnauthorized)
+		expectResponse(t, http.MethodGet, f.urls[route.service]+route.path, f.admin.AccessToken, "", nil, http.StatusUnauthorized)
 	}
 }

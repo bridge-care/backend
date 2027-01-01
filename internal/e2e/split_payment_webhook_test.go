@@ -16,18 +16,18 @@ import (
 	"github.com/bridge-care/backend/services/payment"
 )
 
-func (f b7Fixture) webhook(order string, amount decimal.Decimal, status string) payment.MidtransWebhookPayload {
+func (f splitPaymentFixture) webhook(order string, amount decimal.Decimal, status string) payment.MidtransWebhookPayload {
 	gross := amount.StringFixed(2)
 	return payment.MidtransWebhookPayload{OrderID: order, StatusCode: "200", GrossAmount: gross, TransactionStatus: status,
-		SignatureKey: signE2EWebhook(order, "200", gross, b7WebhookKey)}
+		SignatureKey: signE2EWebhook(order, "200", gross, fixtureWebhookKey)}
 }
 
-func (f b7Fixture) settle(t *testing.T, order string, amount decimal.Decimal) {
+func (f splitPaymentFixture) settle(t *testing.T, order string, amount decimal.Decimal) {
 	t.Helper()
-	expectB7(t, http.MethodPost, f.paymentURL+"/api/v1/payments/webhooks/midtrans", "", "", f.webhook(order, amount, "settlement"), http.StatusOK)
+	expectResponse(t, http.MethodPost, f.paymentURL+"/api/v1/payments/webhooks/midtrans", "", "", f.webhook(order, amount, "settlement"), http.StatusOK)
 }
 
-func (f b7Fixture) waitOrder(t *testing.T, store ordersaga.Store, ref uuid.UUID, want string) {
+func (f splitPaymentFixture) waitOrder(t *testing.T, store ordersaga.Store, ref uuid.UUID, want string) {
 	t.Helper()
 	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
 		var order ordersaga.Order
@@ -40,7 +40,7 @@ func (f b7Fixture) waitOrder(t *testing.T, store ordersaga.Store, ref uuid.UUID,
 	})
 }
 
-func (f b7Fixture) waitProjection(t *testing.T, kind string, ref uuid.UUID, want string) {
+func (f splitPaymentFixture) waitProjection(t *testing.T, kind string, ref uuid.UUID, want string) {
 	t.Helper()
 	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
 		var ready bool
@@ -49,14 +49,14 @@ func (f b7Fixture) waitProjection(t *testing.T, kind string, ref uuid.UUID, want
 	})
 }
 
-func (f b7Fixture) refund(t *testing.T, order, kind string, store ordersaga.Store, ref uuid.UUID) {
+func (f splitPaymentFixture) refund(t *testing.T, order, kind string, store ordersaga.Store, ref uuid.UUID) {
 	t.Helper()
 	f.waitProjection(t, kind, ref, "REQUIRES_REFUND")
-	admin := f.login(t, b7AdminEmail)
+	admin := f.login(t, fixtureAdminEmail)
 	payload := payment.ProcessRefundRequest{OrderID: order, Reason: "Refund after order changes"}
 	key := uuid.NewString()
 	for range 2 {
-		expectB7(t, http.MethodPost, f.paymentURL+"/api/v1/admin/refunds", admin, key, payload, http.StatusOK)
+		expectResponse(t, http.MethodPost, f.paymentURL+"/api/v1/admin/refunds", admin, key, payload, http.StatusOK)
 	}
 	f.waitOrder(t, store, ref, "REFUNDED")
 	f.waitProjection(t, kind, ref, "REFUNDED")
@@ -66,20 +66,20 @@ func (f b7Fixture) refund(t *testing.T, order, kind string, store ordersaga.Stor
 	 FROM financial_ledger_entries WHERE order_id=$1`, order).Scan(&balanced); err != nil || !balanced {
 		t.Fatalf("credit and debit for %s do not match: %v", order, err)
 	}
-	expectB7(t, http.MethodGet, f.paymentURL+"/api/v1/admin/ledger-entries", admin, "", nil, http.StatusOK)
+	expectResponse(t, http.MethodGet, f.paymentURL+"/api/v1/admin/ledger-entries", admin, "", nil, http.StatusOK)
 }
 
-func TestB7SplitPaymentWebhookOrderingAndConcurrency(t *testing.T) {
-	f := setupB7(t)
+func TestSplitPaymentWebhookOrderingAndConcurrency(t *testing.T) {
+	f := setupSplitPayment(t)
 	f.startPayment()
-	bearer := f.login(t, b7PatientEmail)
-	order := createB7Booking(t, f, bearer, b7BookingRequest())
+	bearer := f.login(t, fixturePatientEmail)
+	order := createServiceBooking(t, f, bearer, newBookingRequest())
 	uri := f.paymentURL + "/api/v1/payments/webhooks/midtrans"
 	payload := f.webhook(order.PaymentDetails.OrderID, order.TotalPrice, "settlement")
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			status, body, err := requestB7(t.Context(), http.MethodPost, uri, "", "", payload)
+			status, body, err := sendServiceRequest(t.Context(), http.MethodPost, uri, "", "", payload)
 			if err != nil || status != http.StatusOK {
 				t.Errorf("concurrent webhook: %d %s: %v", status, body, err)
 			}
@@ -87,7 +87,7 @@ func TestB7SplitPaymentWebhookOrderingAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 	for _, status := range []string{"pending", "expire", "settlement"} {
-		expectB7(t, http.MethodPost, uri, "", "", f.webhook(order.PaymentDetails.OrderID, order.TotalPrice, status), http.StatusOK)
+		expectResponse(t, http.MethodPost, uri, "", "", f.webhook(order.PaymentDetails.OrderID, order.TotalPrice, status), http.StatusOK)
 	}
 	f.waitOrder(t, ordersaga.Booking, order.BookingID, "CONFIRMED")
 	var settlementOnly bool
@@ -97,16 +97,16 @@ func TestB7SplitPaymentWebhookOrderingAndConcurrency(t *testing.T) {
 	}
 }
 
-func TestB7RepublishRebuildsPaymentOrdersWithoutFinancialWrites(t *testing.T) {
-	f := setupB7(t)
+func TestRepublishRebuildsPaymentOrdersWithoutFinancialWrites(t *testing.T) {
+	f := setupSplitPayment(t)
 	f.startPayment()
 	if _, err := f.mono.PGPool.Exec(t.Context(), `
 	 INSERT INTO home_care_bookings (id,booking_code,patient_id,healthcare_provider_id,booking_period,service_address,service_latitude,service_longitude,base_price,total_price,status)
-	 VALUES ('b7000000-0000-0000-0000-000000000001','B7-REPLAY','60000000-0000-0000-0000-000000000006','31000000-0000-0000-0000-000000000003',tstzrange(now(),now()+interval '1 hour','[)'),'Jakarta',-6.2,106.8,100000,100000,'CONFIRMED');
+	 VALUES ('b7000000-0000-0000-0000-000000000001','REPLAY-ORDER','60000000-0000-0000-0000-000000000006','31000000-0000-0000-0000-000000000003',tstzrange(now(),now()+interval '1 hour','[)'),'Jakarta',-6.2,106.8,100000,100000,'CONFIRMED');
 	 INSERT INTO consultations (id,consultation_code,patient_id,doctor_id,price,max_duration_seconds,status)
-	 VALUES ('c7000000-0000-0000-0000-000000000001','B7-REPLAY','60000000-0000-0000-0000-000000000006','21000000-0000-0000-0000-000000000002',150000,1800,'REQUIRES_REFUND');
+	 VALUES ('c7000000-0000-0000-0000-000000000001','REPLAY-ORDER','60000000-0000-0000-0000-000000000006','21000000-0000-0000-0000-000000000002',150000,1800,'REQUIRES_REFUND');
 	 INSERT INTO ambulance_requests (id,request_code,patient_id,pickup_address,pickup_latitude,pickup_longitude,status,total_fare)
-	 VALUES ('a7000000-0000-0000-0000-000000000001','B7-REPLAY','60000000-0000-0000-0000-000000000006','Jakarta',-6.2,106.8,'COMPLETED',180000);
+	 VALUES ('a7000000-0000-0000-0000-000000000001','REPLAY-ORDER','60000000-0000-0000-0000-000000000006','Jakarta',-6.2,106.8,'COMPLETED',180000);
 	`); err != nil {
 		t.Fatal(err)
 	}

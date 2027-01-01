@@ -23,9 +23,9 @@ func (f standaloneFixture) verifyConsultation(t *testing.T) {
 	doctor := *f.doctor.User.ProviderID
 	day := int(time.Now().In(time.FixedZone("Asia/Jakarta", 7*3600)).Weekday())
 	schedule := consultation.UpsertDoctorSchedulesRequest{Schedules: []consultation.UpsertScheduleItem{{DayOfWeek: day, StartTime: "00:00", EndTime: "23:59", MaxQuota: 5, IsActive: true}}}
-	expectB7(t, http.MethodPut, url+"/api/v1/doctors/me/schedules", f.doctor.AccessToken, "", schedule, http.StatusOK)
+	expectResponse(t, http.MethodPut, url+"/api/v1/doctors/me/schedules", f.doctor.AccessToken, "", schedule, http.StatusOK)
 	payload := consultation.CreateConsultationRequest{DoctorID: doctor}
-	order := dataB7[consultation.CreateConsultationResponse](t, expectB7(t, http.MethodPost, url+"/api/v1/consultations", f.patient.AccessToken, uuid.NewString(), payload, http.StatusCreated))
+	order := decodeResponseData[consultation.CreateConsultationResponse](t, expectResponse(t, http.MethodPost, url+"/api/v1/consultations", f.patient.AccessToken, uuid.NewString(), payload, http.StatusCreated))
 	id := order.ConsultationID
 	path := "/api/v1/consultations/" + id.String()
 	f.settleOrder(t, order.PaymentDetails.OrderID, order.Price)
@@ -36,9 +36,9 @@ func (f standaloneFixture) verifyConsultation(t *testing.T) {
 	f.shareConsultationFile(t, patient, peer, f.patient.AccessToken, f.doctor.AccessToken, "CONSULTATION_ATTACHMENT", http.StatusOK)
 	f.shareConsultationFile(t, peer, patient, f.doctor.AccessToken, f.patient.AccessToken, "STR", http.StatusForbidden)
 	f.shareConsultationFile(t, peer, patient, f.doctor.AccessToken, f.patient.AccessToken, "SIP", http.StatusForbidden)
-	expectB7(t, http.MethodPost, url+path+"/end", f.patient.AccessToken, "", nil, http.StatusForbidden)
-	expectB7(t, http.MethodPost, url+path+"/end", f.doctor.AccessToken, "", nil, http.StatusOK)
-	expectB7(t, http.MethodPost, url+path+"/summary", f.doctor.AccessToken, "", consultation.FileSummaryRequest{MedicalSummary: "Synthetic consultation summary."}, http.StatusOK)
+	expectResponse(t, http.MethodPost, url+path+"/end", f.patient.AccessToken, "", nil, http.StatusForbidden)
+	expectResponse(t, http.MethodPost, url+path+"/end", f.doctor.AccessToken, "", nil, http.StatusOK)
+	expectResponse(t, http.MethodPost, url+path+"/summary", f.doctor.AccessToken, "", consultation.FileSummaryRequest{MedicalSummary: "Synthetic consultation summary."}, http.StatusOK)
 	f.waitProjection(t, "reporting", `SELECT EXISTS (SELECT 1 FROM reporting_orders WHERE order_ref=$1 AND order_type='CONSULTATION' AND status='SUMMARY_FILED')`, id)
 	f.checkNotifications(t, id, "SUMMARY_FILED")
 }
@@ -46,7 +46,7 @@ func (f standaloneFixture) verifyConsultation(t *testing.T) {
 func (f standaloneFixture) connectConsultation(t *testing.T, path, bearer string) *websocket.Conn {
 	t.Helper()
 	url := f.urls["consultation"]
-	ticket := dataB7[consultation.WSTicketResponse](t, expectB7(t, http.MethodPost, url+path+"/ws-ticket", bearer, "", nil, http.StatusOK))
+	ticket := decodeResponseData[consultation.WSTicketResponse](t, expectResponse(t, http.MethodPost, url+path+"/ws-ticket", bearer, "", nil, http.StatusOK))
 	header := http.Header{"Origin": []string{"http://127.0.0.1:28481"}}
 	conn, res, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(url, "http")+"/ws/consultations?ticket="+ticket.Ticket, header)
 	if err != nil {
@@ -70,11 +70,11 @@ func (f standaloneFixture) shareConsultationFile(t *testing.T, sender, peer *web
 		t.Fatalf("wrong uploaded file in chat: %s", frame.Data)
 	}
 	download := f.urls["identity"] + url
-	body := expectB7(t, http.MethodGet, download, peerToken, "", nil, want)
+	body := expectResponse(t, http.MethodGet, download, peerToken, "", nil, want)
 	if want == http.StatusOK && string(body) != standalonePDF {
 		t.Fatal("download changed the uploaded bytes")
 	}
-	expectB7(t, http.MethodGet, download, f.other.AccessToken, "", nil, http.StatusForbidden)
+	expectResponse(t, http.MethodGet, download, f.other.AccessToken, "", nil, http.StatusForbidden)
 }
 
 func (f standaloneFixture) uploadConsultationFile(t *testing.T, bearer, purpose string) string {
@@ -100,7 +100,7 @@ func (f standaloneFixture) uploadConsultationFile(t *testing.T, bearer, purpose 
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	res, err := b7HTTP.Do(req)
+	res, err := fixtureHTTPClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,5 +109,5 @@ func (f standaloneFixture) uploadConsultationFile(t *testing.T, bearer, purpose 
 	if err != nil || res.StatusCode != http.StatusCreated {
 		t.Fatalf("upload returned %d: %s: %v", res.StatusCode, data, err)
 	}
-	return dataB7[storage.UploadedFile](t, data).URL
+	return decodeResponseData[storage.UploadedFile](t, data).URL
 }

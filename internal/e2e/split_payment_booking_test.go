@@ -11,26 +11,26 @@ import (
 	"github.com/bridge-care/backend/services/booking"
 )
 
-func b7BookingRequest() booking.CreateBookingRequest {
+func newBookingRequest() booking.CreateBookingRequest {
 	start := tomorrowJakartaHour(10)
 	return booking.CreateBookingRequest{HealthcareProviderID: sagaProvider, StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta", ServiceLatitude: -6.2, ServiceLongitude: 106.8}
 }
 
-func createB7Booking(t *testing.T, f b7Fixture, bearer string, req booking.CreateBookingRequest) booking.CreateBookingResponse {
+func createServiceBooking(t *testing.T, f splitPaymentFixture, bearer string, req booking.CreateBookingRequest) booking.CreateBookingResponse {
 	t.Helper()
-	data := expectB7(t, http.MethodPost, f.apiURL+"/api/v1/bookings", bearer, "", req, http.StatusCreated)
-	order := dataB7[booking.CreateBookingResponse](t, data)
+	data := expectResponse(t, http.MethodPost, f.apiURL+"/api/v1/bookings", bearer, "", req, http.StatusCreated)
+	order := decodeResponseData[booking.CreateBookingResponse](t, data)
 	if order.PaymentDetails.SnapToken == "" {
 		t.Fatal("booking has no Snap token")
 	}
 	return order
 }
 
-func TestB7SplitBookingCancelsWhenPaymentDownThenSettlesAndRefunds(t *testing.T) {
-	f := setupB7(t)
-	bearer := f.login(t, b7PatientEmail)
-	req := b7BookingRequest()
-	data := expectB7(t, http.MethodPost, f.apiURL+"/api/v1/bookings", bearer, "", req, http.StatusServiceUnavailable)
+func TestSplitPaymentBookingCancelsDuringOutageThenSettlesAndRefunds(t *testing.T) {
+	f := setupSplitPayment(t)
+	bearer := f.login(t, fixturePatientEmail)
+	req := newBookingRequest()
+	data := expectResponse(t, http.MethodPost, f.apiURL+"/api/v1/bookings", bearer, "", req, http.StatusServiceUnavailable)
 	if !bytes.Contains(data, []byte("Payment gateway is temporarily unavailable")) {
 		t.Fatalf("checkout response changed: %s", data)
 	}
@@ -43,10 +43,10 @@ func TestB7SplitBookingCancelsWhenPaymentDownThenSettlesAndRefunds(t *testing.T)
 		t.Fatalf("cancelled booking still owns the slot: %d: %v", count, err)
 	}
 	f.startPayment()
-	order := createB7Booking(t, f, bearer, req)
+	order := createServiceBooking(t, f, bearer, req)
 	f.settle(t, order.PaymentDetails.OrderID, order.TotalPrice)
 	f.waitOrder(t, ordersaga.Booking, order.BookingID, "CONFIRMED")
-	expectB7(t, http.MethodPatch, f.apiURL+"/api/v1/bookings/"+order.BookingID.String()+"/status", bearer, "", booking.UpdateBookingStatusRequest{Status: "CANCELLED"}, http.StatusOK)
+	expectResponse(t, http.MethodPatch, f.apiURL+"/api/v1/bookings/"+order.BookingID.String()+"/status", bearer, "", booking.UpdateBookingStatusRequest{Status: "CANCELLED"}, http.StatusOK)
 	f.refund(t, order.PaymentDetails.OrderID, "BOOKING", ordersaga.Booking, order.BookingID)
 	var empty bool
 	if err := f.mono.PGPool.QueryRow(t.Context(), `SELECT NOT EXISTS(SELECT 1 FROM payments) AND NOT EXISTS(SELECT 1 FROM financial_ledger_entries)`).Scan(&empty); err != nil || !empty {

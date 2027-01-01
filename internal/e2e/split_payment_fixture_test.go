@@ -24,14 +24,14 @@ import (
 	"github.com/bridge-care/backend/services/identity/auth"
 )
 
-const b7Password = "E2ETestPass123!"
-const b7WebhookKey = "b7-test-webhook-key"
-const b7PatientEmail = "sarah.santoso@bridgecare.id"
-const b7AdminEmail = "admin@bridgecare.id"
+const fixturePassword = "E2ETestPass123!"
+const fixtureWebhookKey = "test-webhook-key"
+const fixturePatientEmail = "sarah.santoso@bridgecare.id"
+const fixtureAdminEmail = "admin@bridgecare.id"
 
-var b7HTTP = &http.Client{Timeout: 25 * time.Second}
+var fixtureHTTPClient = &http.Client{Timeout: 25 * time.Second}
 
-type b7Fixture struct {
+type splitPaymentFixture struct {
 	mono         *testutil.TestEnv
 	payment      *pgxpool.Pool
 	apiURL       string
@@ -39,9 +39,9 @@ type b7Fixture struct {
 	startPayment func() func()
 }
 
-func setupB7(t *testing.T) b7Fixture {
+func setupSplitPayment(t *testing.T) splitPaymentFixture {
 	t.Helper()
-	t.Setenv("USER_DEFAULT_PASSWORD", b7Password)
+	t.Setenv("USER_DEFAULT_PASSWORD", fixturePassword)
 	mono := testutil.SetupTestEnv(t)
 	if err := database.SeedAll(t.Context(), mono.PGPool); err != nil {
 		t.Fatal(err)
@@ -56,23 +56,23 @@ func setupB7(t *testing.T) b7Fixture {
 			t.Fatal(err)
 		}
 	}
-	apiBinary := buildB7(t, dir, "api", "./cmd/api")
-	paymentBinary := buildB7(t, dir, "payment", "./services/payment/cmd")
-	ports := b7Ports(t)
+	apiBinary := buildServiceBinary(t, dir, "api", "./cmd/api")
+	paymentBinary := buildServiceBinary(t, dir, "payment", "./services/payment/cmd")
+	ports := reserveServicePorts(t)
 	apiURL, paymentURL := "http://127.0.0.1:"+ports[0], "http://127.0.0.1:"+ports[1]
 	common := []string{"APP_ENV=test", "HTTP_HOST=127.0.0.1", "NATS_URL=" + nats.URL, "REDIS_URL=" + mono.RedisURL,
-		"PAYMENT_BOOKING_TOKEN=b7-booking", "PAYMENT_CONSULTATION_TOKEN=b7-consultation", "PAYMENT_AMBULANCE_TOKEN=b7-ambulance"}
+		"PAYMENT_BOOKING_TOKEN=booking-token", "PAYMENT_CONSULTATION_TOKEN=consultation-token", "PAYMENT_AMBULANCE_TOKEN=ambulance-token"}
 	apiEnv := append(append([]string{}, common...), "DATABASE_URL="+mono.DatabaseURL, "HTTP_PORT="+ports[0], "PAYMENT_GRPC_ADDR=127.0.0.1:"+ports[2])
 	paymentEnv := append(append([]string{}, common...), "DATABASE_URL="+dsn, "HTTP_PORT="+ports[1], "PAYMENT_GRPC_PORT="+ports[2],
-		"IDENTITY_JWKS_URL="+apiURL+"/.well-known/jwks.json", "MIDTRANS_SERVER_KEY="+b7WebhookKey)
-	startB7Process(t, apiBinary, dir, apiURL, apiEnv)
-	return b7Fixture{mono: mono, payment: paymentDB, apiURL: apiURL, paymentURL: paymentURL, startPayment: func() func() {
+		"IDENTITY_JWKS_URL="+apiURL+"/.well-known/jwks.json", "MIDTRANS_SERVER_KEY="+fixtureWebhookKey)
+	startServiceProcess(t, apiBinary, dir, apiURL, apiEnv)
+	return splitPaymentFixture{mono: mono, payment: paymentDB, apiURL: apiURL, paymentURL: paymentURL, startPayment: func() func() {
 		t.Helper()
-		return startB7Process(t, paymentBinary, dir, paymentURL, paymentEnv)
+		return startServiceProcess(t, paymentBinary, dir, paymentURL, paymentEnv)
 	}}
 }
 
-func buildB7(t *testing.T, dir, name, pkg string) string {
+func buildServiceBinary(t *testing.T, dir, name, pkg string) string {
 	t.Helper()
 	binary := filepath.Join(dir, name)
 	build := exec.CommandContext(t.Context(), "go", "build", "-p", "1", "-o", binary, pkg)
@@ -83,7 +83,7 @@ func buildB7(t *testing.T, dir, name, pkg string) string {
 	return binary
 }
 
-func b7Ports(t *testing.T) [3]string {
+func reserveServicePorts(t *testing.T) [3]string {
 	t.Helper()
 	var ports [3]string
 	for i := range ports {
@@ -100,7 +100,7 @@ func b7Ports(t *testing.T) [3]string {
 	return ports
 }
 
-func startB7Process(t *testing.T, binary, dir, baseURL string, env []string) func() {
+func startServiceProcess(t *testing.T, binary, dir, baseURL string, env []string) func() {
 	t.Helper()
 	logFile, err := os.CreateTemp(dir, "process-*.log")
 	if err != nil {
@@ -144,13 +144,13 @@ func startB7Process(t *testing.T, binary, dir, baseURL string, env []string) fun
 			return false, fmt.Errorf("%s exited before health: %v", filepath.Base(binary), exitErr)
 		default:
 		}
-		status, _, err := requestB7(ctx, http.MethodGet, baseURL+"/api/v1/health", "", "", nil)
+		status, _, err := sendServiceRequest(ctx, http.MethodGet, baseURL+"/api/v1/health", "", "", nil)
 		return err == nil && status == http.StatusOK, nil
 	})
 	return stop
 }
 
-func requestB7(ctx context.Context, method, uri, bearer, key string, body any) (int, []byte, error) {
+func sendServiceRequest(ctx context.Context, method, uri, bearer, key string, body any) (int, []byte, error) {
 	var buf bytes.Buffer
 	if body != nil {
 		if err := json.NewEncoder(&buf).Encode(body); err != nil {
@@ -168,7 +168,7 @@ func requestB7(ctx context.Context, method, uri, bearer, key string, body any) (
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
-	res, err := b7HTTP.Do(req)
+	res, err := fixtureHTTPClient.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -177,16 +177,16 @@ func requestB7(ctx context.Context, method, uri, bearer, key string, body any) (
 	return res.StatusCode, data, err
 }
 
-func expectB7(t *testing.T, method, uri, bearer, key string, body any, status int) []byte {
+func expectResponse(t *testing.T, method, uri, bearer, key string, body any, status int) []byte {
 	t.Helper()
-	got, data, err := requestB7(t.Context(), method, uri, bearer, key, body)
+	got, data, err := sendServiceRequest(t.Context(), method, uri, bearer, key, body)
 	if err != nil || got != status {
 		t.Fatalf("%s %s: status %d want %d: %s (%v)", method, uri, got, status, data, err)
 	}
 	return data
 }
 
-func dataB7[T any](t *testing.T, data []byte) T {
+func decodeResponseData[T any](t *testing.T, data []byte) T {
 	t.Helper()
 	var response struct {
 		Data T `json:"data"`
@@ -197,10 +197,10 @@ func dataB7[T any](t *testing.T, data []byte) T {
 	return response.Data
 }
 
-func (f b7Fixture) login(t *testing.T, email string) string {
+func (f splitPaymentFixture) login(t *testing.T, email string) string {
 	t.Helper()
-	data := expectB7(t, http.MethodPost, f.apiURL+"/api/v1/auth/login", "", "", auth.LoginRequest{Email: email, Password: b7Password}, http.StatusOK)
-	access := dataB7[auth.LoginResponse](t, data).AccessToken
+	data := expectResponse(t, http.MethodPost, f.apiURL+"/api/v1/auth/login", "", "", auth.LoginRequest{Email: email, Password: fixturePassword}, http.StatusOK)
+	access := decodeResponseData[auth.LoginResponse](t, data).AccessToken
 	if access == "" {
 		t.Fatal("login did not return an access token")
 	}

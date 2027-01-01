@@ -13,9 +13,9 @@ import (
 	"github.com/bridge-care/backend/services/ambulance"
 )
 
-func TestB8AmbulanceTelemetryCrossesReplicas(t *testing.T) {
-	f := setupB8(t)
-	order := createB8Ambulance(t, f)
+func TestAmbulanceServiceTelemetryCrossesReplicas(t *testing.T) {
+	f := setupAmbulanceService(t)
+	order := createServiceAmbulance(t, f)
 	if order.AssignedFleet == nil || order.AssignedFleet.VehiclePlateNumber != "B 1122 EM" {
 		t.Fatalf("closest PostGIS fleet not assigned: %+v", order.AssignedFleet)
 	}
@@ -25,7 +25,7 @@ func TestB8AmbulanceTelemetryCrossesReplicas(t *testing.T) {
 	}
 	replicaURL := f.startReplica()
 	ticket := func() string {
-		return dataB7[ambulance.AmbulanceWSTicketResponse](t, expectB7(t, http.MethodPost, f.apiURL+"/api/v1/ambulance/ws-ticket", f.patient, "",
+		return decodeResponseData[ambulance.AmbulanceWSTicketResponse](t, expectResponse(t, http.MethodPost, f.apiURL+"/api/v1/ambulance/ws-ticket", f.patient, "",
 			ambulance.AmbulanceWSTicketRequest{RequestID: &order.RequestID}, http.StatusOK)).Ticket
 	}
 	wsURL := "ws" + strings.TrimPrefix(replicaURL, "http") + "/ws/ambulance?ticket="
@@ -39,7 +39,7 @@ func TestB8AmbulanceTelemetryCrossesReplicas(t *testing.T) {
 	if err == nil || res == nil || res.StatusCode != http.StatusForbidden {
 		t.Fatalf("unexpected origin response: %v (%v)", res, err)
 	}
-	conn, _, err = websocket.DefaultDialer.DialContext(t.Context(), wsURL+ticket(), http.Header{"Origin": {b8Origin}})
+	conn, _, err = websocket.DefaultDialer.DialContext(t.Context(), wsURL+ticket(), http.Header{"Origin": {fixtureOrigin}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestB8AmbulanceTelemetryCrossesReplicas(t *testing.T) {
 		return count[channel] == 1, err
 	})
 	location := ambulance.DriverLocationRequest{Latitude: -6.192, Longitude: 106.842}
-	expectB7(t, http.MethodPost, f.apiURL+"/api/v1/ambulance/driver/location", f.driver, "", location, http.StatusOK)
+	expectResponse(t, http.MethodPost, f.apiURL+"/api/v1/ambulance/driver/location", f.driver, "", location, http.StatusOK)
 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}

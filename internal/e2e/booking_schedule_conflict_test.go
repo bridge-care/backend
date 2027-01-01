@@ -11,7 +11,7 @@ import (
 	"github.com/bridge-care/backend/internal/testutil"
 )
 
-func verifyB10Exclusion(t *testing.T, f b10Fixture) {
+func verifyBookingScheduleConflict(t *testing.T, f bookingServiceFixture) {
 	t.Helper()
 	pool := f.mono.PGPool
 	ctx, cancel := context.WithCancel(t.Context())

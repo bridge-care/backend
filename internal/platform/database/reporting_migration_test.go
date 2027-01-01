@@ -22,10 +22,10 @@ func TestReportingMigrationPreservesLegacyRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := env.PGPool.Exec(ctx, `INSERT INTO audit_logs (actor_name,user_role,action,description,entity_type,entity_id) VALUES ('legacy','SYSTEM','LEGACY','legacy audit','SYSTEM','old');
- INSERT INTO ambulance_requests (request_code,patient_id,pickup_address,pickup_latitude,pickup_longitude,status,total_fare,billing_status) VALUES ('B4-AUDITED','60000000-0000-0000-0000-000000000006','Jakarta',-6.2,106.8,'ARRIVED_HOSPITAL',50,'ISSUED');
- INSERT INTO audit_logs (actor_name,user_role,action,description,entity_type,entity_id) VALUES ('legacy','SYSTEM','AMBULANCE_BILLED','legacy billing','PAYMENT','ORDER-B4-AUDITED');
+ INSERT INTO ambulance_requests (request_code,patient_id,pickup_address,pickup_latitude,pickup_longitude,status,total_fare,billing_status) VALUES ('LEGACY-AUDITED','60000000-0000-0000-0000-000000000006','Jakarta',-6.2,106.8,'ARRIVED_HOSPITAL',50,'ISSUED');
+ INSERT INTO audit_logs (actor_name,user_role,action,description,entity_type,entity_id) VALUES ('legacy','SYSTEM','AMBULANCE_BILLED','legacy billing','PAYMENT','ORDER-LEGACY-AUDITED');
  INSERT INTO financial_ledger_entries (order_id,entry_type,amount,balance_after,reason_code) VALUES ('legacy','CREDIT',50,50,'LEGACY');
- INSERT INTO consultations (consultation_code,patient_id,doctor_id,price,status) VALUES ('TC-B4-LEGACY','60000000-0000-0000-0000-000000000006','21000000-0000-0000-0000-000000000002',50,'ACTIVE')`); err != nil {
+ INSERT INTO consultations (consultation_code,patient_id,doctor_id,price,status) VALUES ('TC-LEGACY','60000000-0000-0000-0000-000000000006','21000000-0000-0000-0000-000000000002',50,'ACTIVE')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(dir)); err != nil {
@@ -35,9 +35,9 @@ func TestReportingMigrationPreservesLegacyRows(t *testing.T) {
 	if err := env.PGPool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM audit_logs WHERE action='LEGACY' AND event_id IS NULL AND description='legacy audit')
  AND EXISTS(SELECT 1 FROM reporting_ledger WHERE singleton AND balance_after=50)
  AND EXISTS(SELECT 1 FROM reporting_orders WHERE order_type='CONSULTATION' AND status='ACTIVE')
- AND EXISTS(SELECT 1 FROM notification_orders WHERE order_code='TC-B4-LEGACY')
+ AND EXISTS(SELECT 1 FROM notification_orders WHERE order_code='TC-LEGACY')
  AND NOT EXISTS(SELECT 1 FROM notification_deliveries)
- AND EXISTS(SELECT 1 FROM ambulance_requests WHERE request_code='B4-AUDITED' AND billing_audited)
+ AND EXISTS(SELECT 1 FROM ambulance_requests WHERE request_code='LEGACY-AUDITED' AND billing_audited)
  AND to_regclass('idx_reporting_orders_type_status') IS NOT NULL
  AND (SELECT count(*) FROM reporting_fleets)=(SELECT count(*) FROM ambulance_fleets)
  AND (SELECT count(*) FROM reporting_providers)=(SELECT count(*) FROM healthcare_providers)

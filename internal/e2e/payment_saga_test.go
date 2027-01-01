@@ -89,11 +89,11 @@ func TestSagaResumesAfterWebhookCommitAndRestoresLostReply(t *testing.T) {
 func TestSagaRefundBeforeReplyAndConcurrentAmbulanceRefunds(t *testing.T) {
 	s := setupE2EOrders(t)
 	ctx := t.Context()
-	id, orderID := uuid.New(), "ORDER-B3-AMB-REFUND"
+	id, orderID := uuid.New(), "ORDER-AMB-REFUND"
 	amount := decimal.NewFromInt(180000)
 	if _, err := s.env.PGPool.Exec(ctx, `
 		INSERT INTO ambulance_requests (id, request_code, patient_id, pickup_address, pickup_latitude, pickup_longitude, status, total_fare)
-		VALUES ($1, 'AMB-B3-REFUND', $2, 'Jakarta', -6.2, 106.8, 'CANCELLED', $3)
+		VALUES ($1, 'AMB-REFUND', $2, 'Jakarta', -6.2, 106.8, 'CANCELLED', $3)
 	`, id, sagaPatient, amount); err != nil {
 		t.Fatal(err)
 	}
