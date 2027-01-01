@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"net"
 	"strings"
 )
 
@@ -16,6 +17,18 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return errors.New("DATABASE_URL must be configured")
+	}
+	if c.PaymentGRPCAddr != "" {
+		host, port, err := net.SplitHostPort(c.PaymentGRPCAddr)
+		if err != nil || host == "" || !validPaymentPort(port) || strings.ContainsAny(host, "@/?# \t\r\n") {
+			return errors.New("PAYMENT_GRPC_ADDR must be a host and port")
+		}
+		if c.NATSURL == "" {
+			return errors.New("NATS_URL must be configured with PAYMENT_GRPC_ADDR")
+		}
+		if err := c.PaymentTokens.validate(false); err != nil {
+			return err
+		}
 	}
 	if c.IsDevOrTest() {
 		return nil

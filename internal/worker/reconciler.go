@@ -6,7 +6,6 @@ import (
 
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/domain/payment"
 )
 
 func (r *Runner) RunReconciliation(ctx context.Context) {
@@ -14,7 +13,7 @@ func (r *Runner) RunReconciliation(ctx context.Context) {
 		return
 	}
 	r.SyncActiveConsultationsToZSet(ctx)
-	r.ReconcileExpiredPayments(ctx)
+	r.ReconcileExpiredOrders(ctx)
 	r.ReconcileWaitingRoomSLA(ctx)
 }
 
@@ -27,16 +26,13 @@ func (r *Runner) SyncActiveConsultationsToZSet(ctx context.Context) {
 	}
 }
 
-func (r *Runner) ReconcileExpiredPayments(ctx context.Context) {
-	pay := payment.NewRepository(r.pool)
+func (r *Runner) ReconcileExpiredOrders(ctx context.Context) {
 	for _, job := range []struct {
 		name string
 		run  func(context.Context) error
 	}{
-		{"expire_payments", pay.ExpirePending},
 		{"expire_bookings", func(ctx context.Context) error { return booking.NewRepository(r.pool).ExpirePending(ctx, r.redis) }},
 		{"expire_consultations", consultation.NewRepository(r.pool).ExpirePending},
-		{"reannounce_settlements", pay.ReannounceSettlements},
 	} {
 		if err := job.run(ctx); err != nil {
 			slog.Error("worker_reconciliation_failed", "job", job.name, "error", err.Error())

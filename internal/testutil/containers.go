@@ -2,10 +2,14 @@ package testutil
 
 import (
 	"context"
+	"fmt"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
@@ -14,19 +18,40 @@ import (
 	platformredis "github.com/bridge-care/backend/internal/platform/redis"
 )
 
+var (
+	sharedContainers []testcontainers.Container
+	sharedLifecycle  bool
+)
+
+func Run(m *testing.M) int {
+	if _, ok := os.LookupEnv("TESTCONTAINERS_RYUK_DISABLED"); !ok {
+		if err := os.Setenv("TESTCONTAINERS_RYUK_DISABLED", "true"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+	cleanStaleTestContainers()
+	sharedLifecycle = true
+	code := m.Run()
+	if sharedEnv != nil {
+		sharedEnv.PGPool.Close()
+		_ = sharedEnv.RedisClient.Close()
+	}
+	for _, ctr := range sharedContainers {
+		if err := testcontainers.TerminateContainer(ctr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	return code
+}
+
 func setupSharedEnv() (*TestEnv, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-
-	dbURL, err := startSharedPostgresContainer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	redisURL, err := startSharedRedisContainer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return connectAndMigrate(ctx, dbURL, redisURL)
+	return setupContainers(ctx, func(ctr testcontainers.Container) {
+		sharedContainers = append(sharedContainers, ctr)
+	})
 }
 
 func connectAndMigrate(ctx context.Context, dbURL, redisURL string) (*TestEnv, error) {
@@ -52,100 +77,56 @@ func connectAndMigrate(ctx context.Context, dbURL, redisURL string) (*TestEnv, e
 	}, nil
 }
 
-func startSharedPostgresContainer(ctx context.Context) (string, error) {
-	ctr, err := tcpostgres.Run(
-		ctx,
-		"postgis/postgis:16-3.5-alpine",
-		tcpostgres.WithDatabase("bridgecare_test"),
-		tcpostgres.WithUsername("postgres"),
-		tcpostgres.WithPassword("postgres"),
-		tcpostgres.BasicWaitStrategies(),
-	)
+func setupContainers(ctx context.Context, cleanup func(testcontainers.Container)) (*TestEnv, error) {
+	postgres, err := tcpostgres.Run(ctx, "postgis/postgis:16-3.5-alpine",
+		tcpostgres.WithDatabase("bridgecare_test"), tcpostgres.WithUsername("postgres"), tcpostgres.WithPassword("postgres"),
+		tcpostgres.BasicWaitStrategies(), loopbackPort("5432/tcp", "0"), testContainerLabels())
+	cleanup(postgres)
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("start postgres testcontainer: %w", err)
 	}
-	return ctr.ConnectionString(ctx, "sslmode=disable")
+	dbURL, err := postgres.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	redis, err := tcredis.Run(ctx, "redis:8.10-alpine", loopbackPort("6379/tcp", "0"), testContainerLabels())
+	cleanup(redis)
+	if err != nil {
+		return nil, fmt.Errorf("start redis testcontainer: %w", err)
+	}
+	redisURL, err := redis.ConnectionString(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return connectAndMigrate(ctx, dbURL, redisURL)
 }
 
-func startSharedRedisContainer(ctx context.Context) (string, error) {
-	ctr, err := tcredis.Run(ctx, "redis:8.10-alpine")
-	if err != nil {
-		return "", err
-	}
-	return ctr.ConnectionString(ctx)
+func loopbackPort(port, hostPort string) testcontainers.CustomizeRequestOption {
+	return testcontainers.WithHostConfigModifier(func(cfg *container.HostConfig) {
+		cfg.PortBindings = network.PortMap{network.MustParsePort(port): {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: hostPort}}}
+	})
 }
 
 func setupContainerEnv(t *testing.T) *TestEnv {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-
-	dbURL := startPostgresContainer(ctx, t)
-	redisURL := startRedisContainer(ctx, t)
-
-	pgPool, err := database.NewPostgresPool(ctx, dbURL)
+	env, err := setupContainers(ctx, func(ctr testcontainers.Container) { registerContainerCleanup(t, ctr) })
 	if err != nil {
-		t.Fatalf("connect container postgres error: %v", err)
-	}
-	t.Cleanup(pgPool.Close)
-
-	redisClient, err := platformredis.NewRedisClient(ctx, redisURL)
-	if err != nil {
-		t.Fatalf("connect container redis error: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = redisClient.Close()
+		env.PGPool.Close()
+		_ = env.RedisClient.Close()
 	})
-
-	if err := database.RunMigrations(ctx, pgPool, os.DirFS(MigrationsDir())); err != nil {
-		t.Fatalf("run migrations on container postgres error: %v", err)
-	}
-
-	return &TestEnv{
-		PGPool:      pgPool,
-		RedisClient: redisClient,
-		DatabaseURL: dbURL,
-		RedisURL:    redisURL,
-	}
+	return env
 }
 
-func startPostgresContainer(ctx context.Context, t *testing.T) string {
+func registerContainerCleanup(t *testing.T, ctr testcontainers.Container) {
 	t.Helper()
-	ctr, err := tcpostgres.Run(
-		ctx,
-		"postgis/postgis:16-3.5-alpine",
-		tcpostgres.WithDatabase("bridgecare_test"),
-		tcpostgres.WithUsername("postgres"),
-		tcpostgres.WithPassword("postgres"),
-		tcpostgres.BasicWaitStrategies(),
-	)
-	if err != nil {
-		t.Fatalf("start postgres testcontainer error: %v", err)
-	}
 	t.Cleanup(func() {
-		_ = testcontainers.TerminateContainer(ctr)
+		if err := testcontainers.TerminateContainer(ctr); err != nil {
+			t.Error(err)
+		}
 	})
-
-	dbURL, err := ctr.ConnectionString(ctx, "sslmode=disable")
-	if err != nil {
-		t.Fatalf("read postgres container connection string error: %v", err)
-	}
-	return dbURL
-}
-
-func startRedisContainer(ctx context.Context, t *testing.T) string {
-	t.Helper()
-	ctr, err := tcredis.Run(ctx, "redis:8.10-alpine")
-	if err != nil {
-		t.Fatalf("start redis testcontainer error: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = testcontainers.TerminateContainer(ctr)
-	})
-
-	redisURL, err := ctr.ConnectionString(ctx)
-	if err != nil {
-		t.Fatalf("read redis container connection string error: %v", err)
-	}
-	return redisURL
 }

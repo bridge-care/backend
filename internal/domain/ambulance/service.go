@@ -15,7 +15,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 
-	"github.com/bridge-care/backend/internal/domain/payment"
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/logger"
@@ -32,7 +32,7 @@ var (
 )
 
 type PaymentInitiator interface {
-	CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error)
+	CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error)
 }
 
 type Service struct {
@@ -259,7 +259,7 @@ func (s *Service) issuePostServicePayment(ctx context.Context, res *TransitionRe
 	if err != nil {
 		return nil, err
 	}
-	snapReq := &payment.CreateSnapTokenRequest{
+	snapReq := &paymentcontract.CreateSnapTokenRequest{
 		PatientID:          res.PatientID,
 		OrderID:            orderID,
 		AmbulanceRequestID: &res.RequestID,

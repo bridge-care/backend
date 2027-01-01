@@ -14,12 +14,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/booking"
-	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
+	"github.com/bridge-care/backend/services/payment"
 )
 
 var sagaPatient = uuid.MustParse("60000000-0000-0000-0000-000000000006")
@@ -133,7 +134,7 @@ func TestSagaRefundBeforeReplyAndConcurrentAmbulanceRefunds(t *testing.T) {
 
 type unavailableSnap struct{}
 
-func (unavailableSnap) CreateTransaction(context.Context, *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+func (unavailableSnap) CreateTransaction(context.Context, *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	return nil, errors.New("gateway offline")
 }
 

@@ -3,6 +3,7 @@ package servicehost
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"time"
@@ -17,6 +18,12 @@ import (
 const HealthPath = "/api/v1/health"
 
 func Router(module Module, secure bool, checks map[string]func(context.Context) error) http.Handler {
+	if len(module.Checks) > 0 {
+		combined := make(map[string]func(context.Context) error, len(checks)+len(module.Checks))
+		maps.Copy(combined, checks)
+		maps.Copy(combined, module.Checks)
+		checks = combined
+	}
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID, middleware.SecurityHeaders(secure), middleware.MaxJSONBody(1<<20), middleware.Logger, chimiddleware.Recoverer)
 	r.Get(HealthPath, func(w http.ResponseWriter, req *http.Request) {

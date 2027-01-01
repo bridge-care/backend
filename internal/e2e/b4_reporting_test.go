@@ -18,16 +18,16 @@ import (
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
-	"github.com/bridge-care/backend/internal/platform/republish"
+	"github.com/bridge-care/backend/internal/republish"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
 	"github.com/bridge-care/backend/services/notification"
+	"github.com/bridge-care/backend/services/payment"
 	"github.com/bridge-care/backend/services/reporting"
 )
 

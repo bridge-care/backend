@@ -15,7 +15,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 
-	"github.com/bridge-care/backend/internal/domain/payment"
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
@@ -38,7 +38,7 @@ var (
 )
 
 type PaymentInitiator interface {
-	CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error)
+	CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error)
 }
 
 type Service struct {
@@ -118,7 +118,7 @@ func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, r
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stop()
 		cancelErr := s.repo.CancelPendingConsultation(cleanup, consultationID)
-		return nil, errors.Join(payment.ErrSnapUnavailable, err, cancelErr)
+		return nil, errors.Join(paymentcontract.ErrSnapUnavailable, err, cancelErr)
 	}
 
 	return &CreateConsultationResponse{
@@ -138,7 +138,7 @@ func (s *Service) initiateSnap(ctx context.Context, patientID uuid.UUID, contact
 	if s.paymentInitiator == nil {
 		return "snap-token-" + consultationID.String()[:8], "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + consultationID.String()[:8], nil
 	}
-	snapReq := &payment.CreateSnapTokenRequest{
+	snapReq := &paymentcontract.CreateSnapTokenRequest{
 		PatientID:      patientID,
 		OrderID:        orderID,
 		ConsultationID: &consultationID,

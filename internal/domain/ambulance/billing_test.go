@@ -10,8 +10,8 @@ import (
 
 	"github.com/google/uuid"
 
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/ambulance"
-	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/testutil"
@@ -20,11 +20,11 @@ import (
 
 type recoveringGateway struct{ calls atomic.Int32 }
 
-func (g *recoveringGateway) CreateTransaction(_ context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+func (g *recoveringGateway) CreateTransaction(_ context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	if g.calls.Add(1) == 1 {
 		return nil, errors.New("gateway unavailable")
 	}
-	return &payment.CreateSnapTokenResponse{OrderID: req.OrderID, Token: "amb-retry", RedirectURL: "https://example.test/snap"}, nil
+	return &paymentcontract.CreateSnapTokenResponse{OrderID: req.OrderID, Token: "amb-retry", RedirectURL: "https://example.test/snap"}, nil
 }
 
 func TestBillingRetryRecoversSingleAmbulancePayment(t *testing.T) {
@@ -35,7 +35,7 @@ func TestBillingRetryRecoversSingleAmbulancePayment(t *testing.T) {
 	testutil.CopyIdentityFixtures(t, env)
 	gateway := &recoveringGateway{}
 	cfg := &config.Config{}
-	pay := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, gateway)
+	pay := sagatest.NewTestPayment(env, cfg, gateway)
 	svc := ambulance.NewService(ambulance.NewRepository(env.PGPool), env.RedisClient, pay, nil, cfg)
 	res, err := svc.UpdateStatus(ctx, authz.Subject{UserID: uuid.New(), Role: "DISPATCHER"}, id, "ARRIVED_HOSPITAL")
 	if err != nil || res.CurrentStatus != "ARRIVED_HOSPITAL" || res.PaymentDetails != nil {
@@ -44,7 +44,7 @@ func TestBillingRetryRecoversSingleAmbulancePayment(t *testing.T) {
 	if _, err := env.PGPool.Exec(ctx, `UPDATE payments SET expiry_time = now() - interval '1 hour' WHERE ambulance_request_id = $1`, id); err != nil {
 		t.Fatal(err)
 	}
-	if err := payment.NewRepository(env.PGPool).ExpirePending(ctx); err != nil {
+	if err := sagatest.ExpireTestPayments(ctx, env); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := env.PGPool.Exec(ctx, `UPDATE ambulance_requests SET billing_next_attempt_at = now() WHERE id = $1`, id); err != nil {

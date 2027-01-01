@@ -11,8 +11,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/ambulance"
-	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -23,15 +23,15 @@ import (
 
 type stubAmbulanceSnap struct{}
 
-func (s *stubAmbulanceSnap) CreateTransaction(_ context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
-	return &payment.CreateSnapTokenResponse{
+func (s *stubAmbulanceSnap) CreateTransaction(_ context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
+	return &paymentcontract.CreateSnapTokenResponse{
 		OrderID:     req.OrderID,
 		Token:       "snap-" + req.OrderID,
 		RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + req.OrderID,
 	}, nil
 }
 
-func (s *stubAmbulanceSnap) CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+func (s *stubAmbulanceSnap) CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	return s.CreateTransaction(ctx, req)
 }
 
@@ -79,7 +79,7 @@ func TestPostGISCoverageValidationAndConcurrentSkipLockedDispatch(t *testing.T) 
 	}
 
 	cfg := &config.Config{MidtransServerKey: "test-server-key"}
-	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubAmbulanceSnap{})
+	paySvc := sagatest.NewTestPayment(env, cfg, &stubAmbulanceSnap{})
 	svc := ambulance.NewService(ambulance.NewRepository(env.PGPool), env.RedisClient, paySvc, realtime.NewBroker(env.RedisClient), cfg)
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
 
@@ -163,7 +163,7 @@ func TestTelemetryIsolationAndPostServicePaymentLifecycle(t *testing.T) {
 	}
 
 	cfg := &config.Config{MidtransServerKey: "test-amb-key"}
-	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubAmbulanceSnap{})
+	paySvc := sagatest.NewTestPayment(env, cfg, &stubAmbulanceSnap{})
 	svc := ambulance.NewService(ambulance.NewRepository(env.PGPool), env.RedisClient, paySvc, realtime.NewBroker(env.RedisClient), cfg)
 
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")

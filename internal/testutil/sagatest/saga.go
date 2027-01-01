@@ -10,12 +10,13 @@ import (
 	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/services/notification"
+	"github.com/bridge-care/backend/services/payment"
 	"github.com/bridge-care/backend/services/reporting"
 )
 
@@ -51,4 +52,12 @@ func WaitStatus(t *testing.T, env *testutil.TestEnv, kind string, id uuid.UUID, 
 		err := env.PGPool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM payment_orders WHERE order_type = $1 AND order_ref = $2 AND status = $3)`, kind, id, status).Scan(&ready)
 		return ready, err
 	})
+}
+
+func NewTestPayment(env *testutil.TestEnv, cfg *config.Config, gateway payment.SnapGateway) *payment.Service {
+	return payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, gateway)
+}
+
+func ExpireTestPayments(ctx context.Context, env *testutil.TestEnv) error {
+	return payment.NewRepository(env.PGPool).ExpirePending(ctx)
 }

@@ -16,23 +16,25 @@ import (
 	"github.com/shopspring/decimal"
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/paymentclient"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/platform/response"
 	"github.com/bridge-care/backend/internal/platform/servicehost"
 	"github.com/bridge-care/backend/internal/platform/storage"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/services/notification"
+	"github.com/bridge-care/backend/services/payment"
 	"github.com/bridge-care/backend/services/reporting"
 )
 
@@ -73,8 +75,19 @@ func run() error {
 		return err
 	}
 
+	var initiator paymentcontract.Initiator
+	if cfg.PaymentGRPCAddr != "" {
+		client, err := paymentclient.New(cfg.PaymentGRPCAddr, cfg.PaymentTokens)
+		if err != nil {
+			logger.Error("payment gRPC client initialization failed")
+			return err
+		}
+		defer func() { _ = client.Close() }()
+		initiator = client
+	}
+
 	err = servicehost.Run("api", os.DirFS("migrations"), cfg, func(pool *pgxpool.Pool, cache *goredis.Client, _ func(context.Context) error) (http.Handler, servicehost.Module) {
-		handlers := wireDomains(cfg, pool, cache, signer)
+		handlers := wireDomains(cfg, pool, cache, signer, initiator)
 		return buildRouter(cfg, pool, cache, handlers), servicehost.Module{Subscriptions: handlers.subscriptions, Jobs: handlers.jobs}
 	})
 	if err != nil {
@@ -83,7 +96,7 @@ func run() error {
 	return err
 }
 
-func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, signer *token.Signer) *domainHandlers {
+func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, signer *token.Signer, initiator paymentcontract.Initiator) *domainHandlers {
 
 	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/api/v1/uploads", 5*1024*1024)
 	consultationRepo := consultation.NewRepository(pgPool)
@@ -92,16 +105,26 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	authAudit := audit.NewAuditService(pgPool, "identity")
 	authService.SetAuditLogger(authAudit)
 	authService.SetFileOwnershipChecker(storageRepo)
-	paymentService := payment.NewService(payment.NewRepository(pgPool), cfg, redisClient)
-	bookingService := booking.NewService(booking.NewRepository(pgPool), redisClient, paymentService)
+
+	subs := identitycopy.Subscriptions()
+	var paymentHandler *payment.Handler
+	var paymentJobs []func(context.Context)
+	if initiator == nil {
+		repo := payment.NewRepository(pgPool)
+		local := payment.NewService(repo, cfg, redisClient)
+		initiator = local
+		paymentHandler = payment.NewHandler(local)
+		subs = append(subs, payment.Subscriptions()...)
+		paymentJobs = append(paymentJobs, repo.RunReconciliation)
+	}
+	bookingService := booking.NewService(booking.NewRepository(pgPool), redisClient, initiator)
 	bookingAudit := audit.NewAuditService(pgPool, "booking")
 	bookingService.SetAuditLogger(bookingAudit)
 	broker := realtime.NewBroker(redisClient)
-	consultationService := consultation.NewService(consultationRepo, redisClient, paymentService, broker, cfg)
+	consultationService := consultation.NewService(consultationRepo, redisClient, initiator, broker, cfg)
 	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
-	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
+	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, initiator, broker, cfg)
 	ambHub := ambulance.NewHub(ambulanceService, broker, cfg.AllowedOrigins)
-	subs := append(identitycopy.Subscriptions(), payment.Subscriptions()...)
 	subs = append(subs, booking.PaymentSubscription(redisClient), consultation.PaymentSubscription(), ambulance.PaymentSubscription())
 	baseAuth := middleware.Authenticate(token.NewLocalVerifier(signer.PublicKey()), authService)
 	reports := reporting.New(pgPool, baseAuth)
@@ -116,6 +139,8 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		ambHub.Stop()
 	})
 
+	jobs = append(jobs, paymentJobs...)
+
 	return &domainHandlers{
 		auth:          auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
 		authChecker:   authService,
@@ -123,7 +148,7 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		booking:       booking.NewHandler(bookingService),
 		consultation:  consultation.NewHandler(consultationService, wsHub),
 		ambulance:     ambulance.NewHandler(ambulanceService, ambHub),
-		payment:       payment.NewHandler(paymentService),
+		payment:       paymentHandler,
 		storage:       storage.NewHandler(fileStorage, storageRepo),
 		reporting:     reports.Routes,
 		jobs:          jobs,

@@ -13,8 +13,8 @@ import (
 	"github.com/shopspring/decimal"
 	"golang.org/x/crypto/bcrypt"
 
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/booking"
-	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -23,8 +23,8 @@ import (
 
 type stubPaymentInitiator struct{}
 
-func (s *stubPaymentInitiator) CreateSnapTransaction(_ context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
-	return &payment.CreateSnapTokenResponse{
+func (s *stubPaymentInitiator) CreateSnapTransaction(_ context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
+	return &paymentcontract.CreateSnapTokenResponse{
 		OrderID:     req.OrderID,
 		Token:       "snap-" + req.OrderID,
 		RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + req.OrderID,
@@ -232,7 +232,7 @@ func TestBookingStatusLifecycleAndSummary(t *testing.T) {
 
 type failingPaymentInitiator struct{}
 
-func (f *failingPaymentInitiator) CreateSnapTransaction(_ context.Context, _ *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+func (f *failingPaymentInitiator) CreateSnapTransaction(_ context.Context, _ *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	return nil, errors.New("gateway down")
 }
 

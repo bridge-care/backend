@@ -8,12 +8,13 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/events"
-	"github.com/bridge-care/backend/internal/platform/republish"
+	"github.com/bridge-care/backend/internal/republish"
 )
 
 func main() {
@@ -33,6 +34,16 @@ func run(ctx context.Context, cfg *config.Config, only string, relay bool) error
 	}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid republish configuration: %w", err)
+	}
+	if cfg.PaymentGRPCAddr != "" {
+		if only == "" {
+			only = "users,providers,files,orders,fleets"
+		}
+		for _, name := range strings.Split(only, ",") {
+			if strings.TrimSpace(name) == "ledger" {
+				return errors.New("republish ledger from the payment binary in split mode")
+			}
+		}
 	}
 	pool, err := database.NewPostgresPool(ctx, cfg.DatabaseURL)
 	if err != nil {

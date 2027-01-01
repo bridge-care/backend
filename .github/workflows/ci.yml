@@ -42,11 +42,19 @@ jobs:
       - name: Verify formatting
         run: test -z "$(gofmt -s -l .)"
 
+      - name: Verify generated payment protobuf
+        run: |
+          sh proto/generate.sh
+          git diff --exit-code -- proto/payment/v1
+          test -z "$(git status --porcelain --untracked-files=all -- proto/payment/v1)"
+
       - name: Run go vet
         run: go vet ./...
 
       - name: Build binaries
-        run: go build ./cmd/api ./cmd/worker ./cmd/seed ./cmd/republish ./services/notification/cmd ./services/reporting/cmd
+        run: |
+          go build ./cmd/api ./cmd/worker ./cmd/seed ./cmd/republish ./services/notification/cmd ./services/reporting/cmd
+          go build -o "$RUNNER_TEMP/payment" ./services/payment/cmd
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
@@ -104,7 +112,7 @@ jobs:
           set -euo pipefail
           all=$(go list ./internal/... ./cmd/... ./services/...)
           e2e='/internal/e2e(/|$)'
-          heavy='/internal/(platform/database|domain/auth|domain/payment|domain/ambulance)(/|$)'
+          heavy='/(internal/(platform/database|domain/auth|domain/ambulance)|services/payment)(/|$)'
           case "$GROUP" in
             e2e) packages=$(grep -E "$e2e" <<< "$all") ;;
             heavy) packages=$(grep -E "$heavy" <<< "$all") ;;

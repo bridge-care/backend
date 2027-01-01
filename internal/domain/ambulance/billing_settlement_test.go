@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 
-	"github.com/bridge-care/backend/internal/domain/payment"
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/events"
@@ -25,13 +25,13 @@ type suspendedBill struct {
 	err     error
 }
 
-func (b suspendedBill) CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+func (b suspendedBill) CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	close(b.started)
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-b.release:
-		return &payment.CreateSnapTokenResponse{OrderID: req.OrderID, Token: "test-token"}, b.err
+		return &paymentcontract.CreateSnapTokenResponse{OrderID: req.OrderID, Token: "test-token"}, b.err
 	}
 }
 

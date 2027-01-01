@@ -5,11 +5,11 @@ Layanan backend modular monolith berbasis Go untuk platform layanan kesehatan te
 ## Arsitektur Modular
 
 - `cmd/api`: Server HTTP API dan gateway WebSocket dengan middleware log terstruktur JSON, korelasi `X-Request-ID`, pembatasan asal CORS, serta penyajian kontrak OpenAPI berbasis saklar konfigurasi.
-- `cmd/worker`: Proses latar belakang terpisah untuk penjadwal Redis Sorted Set berinterval 1 detik dan rekonsiliasi transaksi kedaluwarsa serta batas ruang tunggu berinterval 60 detik.
+- `cmd/worker`: Proses latar belakang terpisah untuk penjadwal Redis Sorted Set berinterval 1 detik dan rekonsiliasi pesanan kedaluwarsa serta batas ruang tunggu berinterval 60 detik.
 - `cmd/seed`: Utilitas inisialisasi akun demo, katalog layanan, jadwal dokter, area cakupan poligon ambulans, dan armada awal.
 - `internal/domain/auth`: Registrasi pasien maupun tenaga kesehatan, autentikasi JWT ganda dengan rotasi dan daftar hitam token Redis, serta pemeliharaan profil akun.
 - `internal/domain/booking`: Katalog layanan klinis, penjadwalan slot `home_care_bookings` anti-irisan berbasis PostgreSQL `btree_gist` dan kunci distribusi Redis, alur status layanan, serta ringkasan tindakan medis.
-- `internal/domain/payment`: Inisiasi Midtrans Snap, verifikasi callback SHA-512 idempoten berproteksi kunci mutex Redis, mutasi atomik status target, serta buku besar berantai berbasis penguncian penasihat PostgreSQL.
+- `services/payment`: Inisiasi Midtrans Snap, verifikasi webhook SHA-512 dengan mutex Redis, pencatatan ledger di PostgreSQL, dan pengiriman event pembayaran ke pemilik pesanan.
 - `internal/domain/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket Lua sekali pakai 30 detik, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
 - `internal/domain/ambulance`: Validasi titik jemput poligon PostGIS dengan cadangan ray-casting, pemilihan armada terdekat ber-kunci non-blocking `FOR UPDATE SKIP LOCKED`, isolasi telemetri GPS pada `ambulance_telemetry_locations`, gateway pelacakan pasien dan radar dispatcher, serta tagihan pasca-layanan Midtrans.
 - Rute `/api/v1/admin` tetap sama. Verifikasi nakes dimiliki auth, katalog dimiliki booking, armada dimiliki ambulance, dan buku besar serta refund dimiliki payment. Domain reporting menyajikan metrik dan audit dari event. Domain notification mengirim email dan push dari antrean pengiriman.
@@ -64,7 +64,7 @@ go run ./cmd/republish -only=orders,fleets,ledger
 
 Tanpa `-only`, perintah menerbitkan seluruh jenis snapshot. Ini tidak menghapus data sumber atau memutar ulang event lama.
 
-Hentikan API dan worker versi lama sebelum menerapkan migrasi `000014`. Setelah dinyalakan kembali, API menjalankan relay untuk saga, audit, dan proyeksi; menjalankan pengirim notifikasi; serta mencoba ulang tagihan ambulans yang tertunda. Worker tetap menangani kedaluwarsa, SLA ruang tunggu, dan rekonsiliasi settlement tanpa menjalankan relay.
+Hentikan API dan worker versi lama sebelum menerapkan migrasi `000014`. Setelah dinyalakan kembali, API menjalankan relay untuk saga, audit, dan proyeksi; menjalankan pengirim notifikasi; serta mencoba ulang tagihan ambulans yang tertunda. Worker menangani kedaluwarsa pesanan dan SLA ruang tunggu tanpa menjalankan relay. Payment menangani kedaluwarsa tagihan dan pengumuman ulang settlement di proses pemiliknya.
 
 Periksa kesehatan server API pada `127.0.0.1:28480`:
 
@@ -74,20 +74,41 @@ curl -i http://127.0.0.1:28480/api/v1/health
 
 ### Menjalankan satu layanan terpisah
 
-Siapkan database PostgreSQL kosong khusus layanan dan NATS dengan JetStream. Di shell, ekspor `DATABASE_URL` untuk database layanan dan `NATS_URL` untuk broker. Untuk reporting, ekspor `IDENTITY_JWKS_URL` (URL lengkap `/.well-known/jwks.json`) dan `REDIS_URL` yang menunjuk ke database logis Redis milik identity. Binary layanan hanya membaca variabel yang diekspor, bukan berkas `.env`.
+Siapkan database PostgreSQL kosong khusus layanan dan NATS dengan JetStream. Di shell, ekspor `DATABASE_URL` untuk database layanan dan `NATS_URL` untuk broker. Untuk reporting dan payment, ekspor `IDENTITY_JWKS_URL` (URL lengkap `/.well-known/jwks.json`) dan `REDIS_URL` yang menunjuk ke database logis Redis milik identity. Binary layanan hanya membaca variabel yang diekspor, bukan berkas `.env`.
 
-Dari `backend/`, pilih salah satu perintah. Migrasi tertanam di binary. Layanan menolak database yang riwayat migrasinya tidak dikenali:
+Dari `backend/`, pilih salah satu perintah. Migrasi notification dan reporting tertanam di binary; payment membaca `services/payment/migrations`. Layanan menolak database yang riwayat migrasinya tidak dikenali:
 
 ```bash
 go run ./services/notification/cmd
 go run ./services/reporting/cmd
+go run ./services/payment/cmd
 ```
 
 Notification hanya membuka `/api/v1/health` di `127.0.0.1:28489`; reporting memakai `127.0.0.1:28490` dan juga menyajikan rute admin metrik dan audit. Port reporting berada di luar blok awal ADR-010 karena seluruh port lain sudah dialokasikan. Timpakan `HTTP_HOST` dan `HTTP_PORT` bila perlu. SMTP dan Firebase opsional; jika mengisi `SMTP_HOST`, isi juga `SMTP_PORT` (1-65535) dan `SMTP_FROM_EMAIL`. Isi `SMTP_USER` dan `SMTP_PASSWORD` berpasangan.
 
-Jangan menjalankan `cmd/api` dengan NATS yang sama dengan layanan terpisah: nama durable sama sehingga keduanya berebut dan mengakui pesan untuk database berbeda. Untuk membangun ulang proyeksi, gunakan salinan database sumber dengan outbox lama yang sudah terkirim dan broker terpisah. Dari `backend/`, jalankan `go run ./cmd/republish -relay` dengan `DATABASE_URL` sumber dan `NATS_URL` broker tujuan. Perintah menerbitkan seluruh outbox yang belum terkirim tanpa menjalankan konsumen monolith; hentikan setelah proyeksi terisi. Snapshot tidak memicu notifikasi. Salin `device_tokens`, `notification_logs`, dan `audit_logs` secara terpisah bila perlu mempertahankan data tersebut; republish tidak mengisinya.
+Jangan menjalankan dua pemilik konsumen dengan NATS yang sama, termasuk notification atau reporting mandiri bersama `cmd/api`: nama durable sama sehingga keduanya berebut dan mengakui pesan untuk database berbeda. Untuk membangun ulang proyeksi, gunakan salinan database sumber dengan outbox lama yang sudah terkirim dan broker terpisah. Dari `backend/`, jalankan `go run ./cmd/republish -relay` dengan `DATABASE_URL` sumber dan `NATS_URL` broker tujuan. Perintah menerbitkan seluruh outbox yang belum terkirim tanpa menjalankan konsumen monolith; hentikan setelah proyeksi terisi. Snapshot tidak memicu notifikasi. Salin `device_tokens`, `notification_logs`, dan `audit_logs` secara terpisah bila perlu mempertahankan data tersebut; republish tidak mengisinya.
 
-Gunakan `docker build --target service --build-arg SERVICE=notification -t bridgecare-notification .` atau ganti `notification` dengan `reporting`. Image memakai pengguna `app` dan tidak perlu menyalin berkas migrasi. Port HTTP di dalam kontainer bawaan `28489`; jika memublikasikannya, ikat port host ke `127.0.0.1`.
+Bangun image dengan `docker build --target service --build-arg SERVICE=payment --build-arg SERVICE_HTTP_PORT=28491 -t bridgecare-payment .`. Untuk notification dan reporting, cukup isi `SERVICE` dengan nama layanan; port HTTP image tetap `28489` secara bawaan. Image berjalan sebagai pengguna `app`. Jika memublikasikan port HTTP ke host, ikat ke `127.0.0.1`.
+
+### Menjalankan payment bersama API
+
+- Jika `PAYMENT_GRPC_ADDR` kosong, API melayani payment dalam proses yang sama. Jika diisi, misalnya `127.0.0.1:28492`, API memanggil payment lewat gRPC dan tidak menjalankan rute, konsumen, atau pekerjaan latar payment lokal. Kedua proses harus memakai `NATS_URL` yang sama.
+- Pada proses API dan payment, isi `PAYMENT_BOOKING_TOKEN`, `PAYMENT_CONSULTATION_TOKEN`, dan `PAYMENT_AMBULANCE_TOKEN` dengan tiga nilai rahasia berbeda. Jangan gunakan contoh atau menyimpan nilai ke Git. Konfigurasikan `MIDTRANS_SERVER_KEY` dan `MIDTRANS_IS_PRODUCTION` pada payment untuk penggunaan nyata.
+- Payment memakai HTTP `127.0.0.1:28491` dan gRPC `127.0.0.1:28492` secara bawaan. Jika memakai ulang variabel API, timpa `HTTP_PORT` dan `DATABASE_URL` untuk proses payment. Dalam Compose atau kind, ikat `HTTP_HOST` dan `PAYMENT_GRPC_HOST` ke `0.0.0.0` di dalam kontainer, pakai nama layanan dalam `PAYMENT_GRPC_ADDR`, dan jangan publikasikan gRPC ke jaringan luar. Jika host perlu menjangkaunya untuk pengembangan, publikasikan hanya pada `127.0.0.1`.
+- Pertahankan URL publik. Arahkan `/api/v1/payments`, `/api/v1/payments/*`, `/api/v1/admin/ledger-entries`, dan `/api/v1/admin/refunds` ke HTTP payment. URL tersebut mencakup kedua rute webhook Midtrans; refund tetap menerima `Idempotency-Key`. Gateway mengalihkan rute pada origin publik yang sama karena HTTP payment tidak memasang middleware CORS sendiri.
+
+Untuk memindahkan data lama, hentikan penulisan payment dan tunggu outbox lama terkirim. Terapkan migrasi payment pada database kosong, lalu salin `payments`, `payment_webhook_events`, dan seluruh riwayat `financial_ledger_entries` dengan ID dan waktu aslinya. Lanjutkan sequence `outbox_seq_seq` dari batas sebelumnya sebelum mengirim event baru ke proyeksi yang sudah ada. Jangan salin status proyeksi lama sebagai sumber kebenaran. Setelah salin ledger dan sebelum membuka trafik, jalankan perintah berikut dari `backend/` dengan `DATABASE_URL` milik payment:
+
+```bash
+go run ./services/payment/cmd ledger-opening-balance
+go run ./services/payment/cmd republish ledger
+```
+
+Nyalakan payment agar relay mengirim snapshot ledger. Dari database API, jalankan `go run ./cmd/republish -only=orders` untuk mengisi `payment_orders` lewat event. Ini tidak membuat tagihan, refund, atau entri ledger. Tunggu proyeksi pesanan siap sebelum mengalihkan trafik.
+
+### Membuat ulang kode gRPC
+
+Dari `backend/`, jalankan `sh proto/generate.sh`. Skrip memakai Docker `golang:1.26.12-bookworm`, `protoc` 3.21.12 (`3.21.12-3+deb12u1`), `protoc-gen-go` v1.36.12, dan `protoc-gen-go-grpc` v1.6.2. Simpan kedua berkas Go di `proto/payment/v1/` bersama perubahan `.proto`; job lint memeriksa bahwa hasilnya sama.
 
 ## Pengujian, Pemeriksaan Statis, dan Kontrak API
 
@@ -99,7 +120,7 @@ go vet ./...
 GOMAXPROCS=4 golangci-lint run --concurrency=2
 govulncheck ./...
 npx --yes @redocly/cli lint docs/openapi/openapi.yaml
-GOMAXPROCS=4 go test -p 2 -parallel 2 -v -race -coverprofile=coverage.out ./internal/...
+GOMAXPROCS=4 go test -p 2 -parallel 2 -v -race -coverprofile=coverage.out ./internal/... ./cmd/... ./services/...
 go tool cover -func=coverage.out
 ```
 
