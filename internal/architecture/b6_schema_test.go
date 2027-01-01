@@ -21,7 +21,7 @@ import (
 
 func TestServiceSchemasMatchOwnedTables(t *testing.T) {
 	mono := testutil.SetupIsolatedTestEnv(t)
-	for _, name := range []string{"notification", "reporting", "payment", "ambulance"} {
+	for _, name := range []string{"notification", "reporting", "payment", "ambulance", "consultation"} {
 		t.Run(name, func(t *testing.T) {
 			pool := openServiceDatabase(t, mono, name)
 			tables := strings.Fields(tableOwners[name] + " " + tableOwners["shared"])
@@ -69,6 +69,7 @@ var serviceMigrations = map[string]fs.FS{
 	"reporting":    reporting.Migrations(),
 	"payment":      os.DirFS(filepath.Join(testutil.BackendRoot(), "services/payment/migrations")),
 	"ambulance":    os.DirFS(filepath.Join(testutil.BackendRoot(), "services/ambulance/migrations")),
+	"consultation": os.DirFS(filepath.Join(testutil.BackendRoot(), "services/consultation/migrations")),
 }
 
 var schemaQueries = map[string]string{

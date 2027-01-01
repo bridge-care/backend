@@ -10,7 +10,7 @@ Layanan backend modular monolith berbasis Go untuk platform layanan kesehatan te
 - `internal/domain/auth`: Registrasi pasien maupun tenaga kesehatan, autentikasi JWT ganda dengan rotasi dan daftar hitam token Redis, serta pemeliharaan profil akun.
 - `internal/domain/booking`: Katalog layanan klinis, penjadwalan slot `home_care_bookings` anti-irisan berbasis PostgreSQL `btree_gist` dan kunci distribusi Redis, alur status layanan, serta ringkasan tindakan medis.
 - `services/payment`: Inisiasi Midtrans Snap, verifikasi webhook SHA-512 dengan mutex Redis, pencatatan ledger di PostgreSQL, dan pengiriman event pembayaran ke pemilik pesanan.
-- `internal/domain/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket Lua sekali pakai 30 detik, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
+- `services/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket Lua sekali pakai 30 detik, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
 - `services/ambulance`: Validasi titik jemput dengan poligon PostGIS, pemilihan armada terdekat dengan `FOR UPDATE SKIP LOCKED`, pelacakan dan radar dispatcher lewat Redis, serta tagihan pasca-layanan.
 - Rute `/api/v1/admin` tetap sama. Verifikasi nakes dimiliki auth, katalog dimiliki booking, armada dimiliki ambulance, dan buku besar serta refund dimiliki payment. Domain reporting menyajikan metrik dan audit dari event. Domain notification mengirim email dan push dari antrean pengiriman.
 - `internal/platform/`: Fondasi lintas domain untuk konfigurasi, PostgreSQL, migrasi, Redis, event, audit, otorisasi, penyimpanan berkas, dan respons HTTP.
@@ -64,7 +64,7 @@ go run ./cmd/republish -only=orders,fleets,ledger
 
 Tanpa `-only`, perintah menerbitkan seluruh jenis snapshot. Ini tidak menghapus data sumber atau memutar ulang event lama.
 
-Hentikan API dan worker versi lama sebelum menerapkan migrasi `000014`. Setelah dinyalakan kembali, API menjalankan relay untuk saga, audit, dan proyeksi; menjalankan pengirim notifikasi; serta mencoba ulang tagihan ambulans yang tertunda. Worker menangani kedaluwarsa pesanan dan SLA ruang tunggu tanpa menjalankan relay. Payment menangani kedaluwarsa tagihan dan pengumuman ulang settlement di proses pemiliknya.
+Hentikan API dan worker versi lama sebelum menerapkan migrasi `000014`. Setelah dinyalakan kembali, API menjalankan relay untuk saga, audit, dan proyeksi; menjalankan pengirim notifikasi; serta mencoba ulang tagihan ambulans yang tertunda. API juga menangani penjadwal sesi, kedaluwarsa pesanan konsultasi, dan SLA ruang tunggu. Worker hanya menangani kedaluwarsa booking tanpa menjalankan relay. Payment menangani kedaluwarsa tagihan dan pengumuman ulang settlement di proses pemiliknya.
 
 Periksa kesehatan server API pada `127.0.0.1:28480`:
 
@@ -123,6 +123,19 @@ Hentikan pemilik ambulans lama dan tunggu outbox terkirim sebelum memindahkan tr
 go run ./services/ambulance/cmd republish orders
 go run ./services/ambulance/cmd republish fleets
 ```
+
+### Menjalankan konsultasi mandiri
+
+Siapkan database kosong khusus konsultasi. Ekspor `DATABASE_URL`, `NATS_URL`, `REDIS_URL`, `IDENTITY_JWKS_URL`, `PAYMENT_GRPC_ADDR`, dan `PAYMENT_CONSULTATION_TOKEN` untuk proses konsultasi. Gunakan broker yang sama dengan payment dan Redis yang sama dengan identity serta semua replika konsultasi. Di luar development dan test token konsultasi wajib diisi. Proses ini tidak memakai token booking, token ambulans, atau kredensial Midtrans. `CORS_ALLOWED_ORIGINS` dan pengaturan `TURN_*` berlaku seperti di API. Dari `backend/`:
+
+```sh
+go run ./services/consultation/cmd
+docker build --target service --build-arg SERVICE=consultation --build-arg SERVICE_HTTP_PORT=28494 -t bridgecare-consultation .
+```
+
+HTTP memakai `127.0.0.1:28494` secara bawaan di host. Gateway pada origin publik yang sama dapat meneruskan `/api/v1/consultations`, `/api/v1/consultations/*`, rute jadwal dokter, dan `/ws/consultations` tanpa mengubah URL publik. Lampiran tetap di storage identity. Konsultasi memeriksa kepemilikan dari `consultation_files`; unduhan oleh lawan bicara masih memerlukan pemeriksaan storage terhadap database konsultasi yang berwenang. Jangan alihkan trafik produksi sebelum jalur ini tersedia.
+
+Jangan menjalankan `cmd/api` dan konsultasi mandiri dengan database berbeda pada broker yang sama: keduanya memasang konsumen konsultasi yang sama. Saat beralih, hentikan pemilik lama, tunggu pengiriman outbox, salin tabel konsultasi beserta ID dan waktu aslinya, lalu lanjutkan `outbox_seq_seq` dari batas sebelumnya. Proyeksi identity dapat dibangun lewat republish `users,providers,files` dari sumber identity. Jalankan `go run ./services/consultation/cmd republish orders` dengan `DATABASE_URL` konsultasi untuk membangun ulang snapshot pesanan, lalu nyalakan relay layanan. Jalankan republish `orders` monolith hanya selama monolith masih menjadi pemilik data konsultasi.
 
 ### Membuat ulang kode gRPC
 

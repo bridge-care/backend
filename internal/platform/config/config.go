@@ -93,13 +93,17 @@ func loadExternalConfig(cfg *Config) {
 	cfg.MidtransServerKey = os.Getenv("MIDTRANS_SERVER_KEY")
 	cfg.MidtransClientKey = os.Getenv("MIDTRANS_CLIENT_KEY")
 	cfg.MidtransIsProduction = os.Getenv("MIDTRANS_IS_PRODUCTION") == "true"
+	loadTURNConfig(cfg)
+	loadNotificationConfig(cfg)
+}
+
+func loadTURNConfig(cfg *Config) {
 	cfg.TURNURLs = splitCommaTrimmed(os.Getenv("TURN_URLS"))
 	cfg.TURNSecret = strings.TrimSpace(os.Getenv("TURN_SECRET"))
 	cfg.TURNTTLSeconds = envIntOrDefault("TURN_TTL_SECONDS", 3600)
 	if cfg.TURNTTLSeconds <= 0 {
 		cfg.TURNTTLSeconds = 3600
 	}
-	loadNotificationConfig(cfg)
 }
 
 func loadNotificationConfig(cfg *Config) {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/bridge-care/backend/internal/platform/events"
@@ -54,4 +55,8 @@ func (r *Repository) RestoreSessionTimers(ctx context.Context, redisClient *redi
 		ScheduleSessionTimers(ctx, redisClient, session.id, session.started, session.duration)
 	}
 	return nil
+}
+
+func RepublishOrders(ctx context.Context, pool *pgxpool.Pool) error {
+	return ordersaga.Consultation.Republish(ctx, pool)
 }

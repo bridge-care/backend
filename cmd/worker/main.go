@@ -9,7 +9,6 @@ import (
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/logger"
-	"github.com/bridge-care/backend/internal/platform/realtime"
 	goredis "github.com/bridge-care/backend/internal/platform/redis"
 	"github.com/bridge-care/backend/internal/worker"
 )
@@ -45,7 +44,7 @@ func main() {
 	}()
 
 	logger.Info("bridge care background worker started")
-	runner := worker.NewRunner(pgPool, redisClient, realtime.NewBroker(redisClient))
+	runner := worker.NewRunner(pgPool, redisClient)
 	runner.Run(ctx)
 	logger.Info("bridge care background worker exited gracefully")
 }

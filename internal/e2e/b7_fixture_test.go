@@ -75,7 +75,7 @@ func setupB7(t *testing.T) b7Fixture {
 func buildB7(t *testing.T, dir, name, pkg string) string {
 	t.Helper()
 	binary := filepath.Join(dir, name)
-	build := exec.CommandContext(t.Context(), "go", "build", "-p", "2", "-o", binary, pkg)
+	build := exec.CommandContext(t.Context(), "go", "build", "-p", "1", "-o", binary, pkg)
 	build.Dir = testutil.BackendRoot()
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build %s: %v\n%s", name, err, out)

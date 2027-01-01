@@ -3,45 +3,45 @@ package worker
 import (
 	"context"
 	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/bridge-care/backend/internal/domain/booking"
-	"github.com/bridge-care/backend/internal/domain/consultation"
 )
 
-func (r *Runner) RunReconciliation(ctx context.Context) {
-	if r.pool == nil {
-		return
-	}
-	r.SyncActiveConsultationsToZSet(ctx)
-	r.ReconcileExpiredOrders(ctx)
-	r.ReconcileWaitingRoomSLA(ctx)
+type Runner struct {
+	pool  *pgxpool.Pool
+	redis *redis.Client
 }
 
-func (r *Runner) SyncActiveConsultationsToZSet(ctx context.Context) {
-	if r.redis == nil || r.pool == nil {
-		return
-	}
-	if err := consultation.NewRepository(r.pool).RestoreSessionTimers(ctx, r.redis); err != nil {
-		slog.Error("worker_sync_active_consultations_failed", "error", err.Error())
-	}
+func NewRunner(pool *pgxpool.Pool, cache *redis.Client) *Runner {
+	return &Runner{pool: pool, redis: cache}
 }
 
-func (r *Runner) ReconcileExpiredOrders(ctx context.Context) {
-	for _, job := range []struct {
-		name string
-		run  func(context.Context) error
-	}{
-		{"expire_bookings", func(ctx context.Context) error { return booking.NewRepository(r.pool).ExpirePending(ctx, r.redis) }},
-		{"expire_consultations", consultation.NewRepository(r.pool).ExpirePending},
-	} {
-		if err := job.run(ctx); err != nil {
-			slog.Error("worker_reconciliation_failed", "job", job.name, "error", err.Error())
+func (r *Runner) Run(ctx context.Context) {
+	r.RunReconciliation(ctx)
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.RunReconciliation(ctx)
 		}
 	}
 }
 
-func (r *Runner) ReconcileWaitingRoomSLA(ctx context.Context) {
-	if err := consultation.NewRepository(r.pool).ReconcileWaitingRoom(ctx); err != nil {
-		slog.Error("worker_reconcile_waiting_room_sla_failed", "error", err.Error())
+func (r *Runner) RunReconciliation(ctx context.Context) {
+	if r.pool != nil {
+		r.ReconcileExpiredOrders(ctx)
+	}
+}
+
+func (r *Runner) ReconcileExpiredOrders(ctx context.Context) {
+	if err := booking.NewRepository(r.pool).ExpirePending(ctx, r.redis); err != nil {
+		slog.Error("worker_reconciliation_failed", "job", "expire_bookings", "error", err.Error())
 	}
 }

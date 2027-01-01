@@ -7,6 +7,10 @@ import (
 )
 
 func loadAmbulanceServiceConfig(cfg *Config) error {
+	return loadOrderServiceConfig(cfg, "PAYMENT_AMBULANCE_TOKEN", &cfg.PaymentTokens.Ambulance)
+}
+
+func loadOrderServiceConfig(cfg *Config, tokenEnv string, callerToken *string) error {
 	if err := loadReportingConfig(cfg); err != nil {
 		return err
 	}
@@ -14,9 +18,9 @@ func loadAmbulanceServiceConfig(cfg *Config) error {
 	if err := validatePaymentAddress(cfg.PaymentGRPCAddr); err != nil {
 		return err
 	}
-	cfg.PaymentTokens.Ambulance = os.Getenv("PAYMENT_AMBULANCE_TOKEN")
-	if err := validatePaymentCallerToken(cfg.PaymentTokens.Ambulance, cfg.IsDevOrTest()); err != nil {
-		return fmt.Errorf("PAYMENT_AMBULANCE_TOKEN: %w", err)
+	*callerToken = os.Getenv(tokenEnv)
+	if err := validatePaymentCallerToken(*callerToken, cfg.IsDevOrTest()); err != nil {
+		return fmt.Errorf("%s: %w", tokenEnv, err)
 	}
 	loadAllowedOrigins(cfg)
 	return cfg.validateAllowedOrigins()

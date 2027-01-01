@@ -32,14 +32,6 @@ func (c *Config) Validate() error {
 	return c.validateAllowedOrigins()
 }
 
-func validatePaymentAddress(address string) error {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil || host == "" || !validPaymentPort(port) || strings.ContainsAny(host, "@/?# \t\r\n") {
-		return errors.New("PAYMENT_GRPC_ADDR must be a host and port")
-	}
-	return nil
-}
-
 func (c *Config) validateAllowedOrigins() error {
 	if c.IsDevOrTest() {
 		return nil
@@ -48,6 +40,14 @@ func (c *Config) validateAllowedOrigins() error {
 		if strings.Contains(strings.TrimSpace(origin), "*") {
 			return errors.New("CORS_ALLOWED_ORIGINS cannot contain wildcard '*' in non-development environments")
 		}
+	}
+	return nil
+}
+
+func validatePaymentAddress(address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" || !validPaymentPort(port) || strings.ContainsAny(host, "@/?# \t\r\n") {
+		return errors.New("PAYMENT_GRPC_ADDR must be a host and port")
 	}
 	return nil
 }
