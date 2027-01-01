@@ -4,6 +4,7 @@ import (
 	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
+	"os"
 	"testing"
 
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -39,7 +40,7 @@ func TestPaymentSagaMigrationWithLegacyOrders(t *testing.T) {
 	`); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RunMigrations(ctx, env.PGPool, dir); err != nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
 	}
 	var ok bool
@@ -73,7 +74,7 @@ func TestPaymentSagaLedgerLegacyTimestampTie(t *testing.T) {
 	`); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RunMigrations(ctx, env.PGPool, dir); err != nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
 	}
 	repo := payment.NewRepository(env.PGPool)

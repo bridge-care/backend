@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -9,32 +10,96 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const migrationAdvisoryLockID int64 = 728391045
 
-func RunMigrations(ctx context.Context, pool *pgxpool.Pool, migrationsDir string) error {
+var ErrMigrationHistory = errors.New("unrecognized migration history")
+
+func RunMigrations(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
+	return runMigrations(ctx, pool, source, false)
+}
+
+func RunServiceMigrations(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
+	return runMigrations(ctx, pool, source, true)
+}
+
+func runMigrations(ctx context.Context, pool *pgxpool.Pool, source fs.FS, requireKnownHistory bool) error {
+	upFiles, err := listUpMigrations(source)
+	if err != nil {
+		return err
+	}
 	conn, release, err := acquireMigrationConn(ctx, pool)
 	if err != nil {
 		return err
 	}
 	defer release()
-
+	if requireKnownHistory {
+		if err := checkMigrationHistory(ctx, conn, upFiles); err != nil {
+			return err
+		}
+	}
 	if err := ensureMigrationsTable(ctx, conn); err != nil {
 		return err
 	}
+	for _, fileName := range upFiles {
+		if err := applyUpMigration(ctx, conn, source, fileName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	dirFS := os.DirFS(migrationsDir)
-	upFiles, err := listUpMigrations(dirFS)
+func checkMigrationHistory(ctx context.Context, conn *pgxpool.Conn, upFiles []string) error {
+	var exists bool
+	if err := conn.QueryRow(ctx, `SELECT to_regclass('schema_migrations') IS NOT NULL`).Scan(&exists); err != nil {
+		return err
+	}
+	var versions []string
+	if exists {
+		rows, err := conn.Query(ctx, `SELECT version FROM schema_migrations`)
+		if err != nil {
+			return err
+		}
+		versions, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+	}
+	if len(versions) == 0 {
+		return requireEmptyServiceDatabase(ctx, conn)
+	}
+	known := make(map[string]bool, len(upFiles))
+	for _, file := range upFiles {
+		known[strings.TrimSuffix(file, ".up.sql")] = true
+	}
+	for _, version := range versions {
+		if !known[version] {
+			return ErrMigrationHistory
+		}
+	}
+	return nil
+}
+
+func requireEmptyServiceDatabase(ctx context.Context, conn *pgxpool.Conn) error {
+	var hasTables bool
+	err := conn.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'f')
+		  AND c.oid IS DISTINCT FROM to_regclass('schema_migrations')
+		  AND NOT EXISTS (
+			SELECT 1 FROM pg_depend d
+			WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.objsubid = 0
+			  AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+		  )
+	)`).Scan(&hasTables)
 	if err != nil {
 		return err
 	}
-
-	for _, fileName := range upFiles {
-		if err := applyUpMigration(ctx, conn, dirFS, fileName); err != nil {
-			return err
-		}
+	if hasTables {
+		return ErrMigrationHistory
 	}
 	return nil
 }

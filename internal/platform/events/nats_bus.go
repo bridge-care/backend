@@ -57,6 +57,14 @@ func (b *NATSBus) Healthy() bool {
 	return b.conn.IsConnected()
 }
 
+func (b *NATSBus) ping(ctx context.Context) error {
+	if !b.Healthy() {
+		return ErrBrokerUnavailable
+	}
+	_, err := b.js.AccountInfo(ctx)
+	return err
+}
+
 func (b *NATSBus) Publish(ctx context.Context, event Event, _ int) error {
 	if !b.Healthy() {
 		return ErrBrokerUnavailable
@@ -85,15 +93,19 @@ func (b *NATSBus) publishFailure(err error) error {
 }
 
 func (b *NATSBus) Consume(ctx context.Context, processor *Processor, sub Subscription) {
+	b.runConsumer(ctx, processor, sub, func(bool) {})
+}
+
+func (b *NATSBus) runConsumer(ctx context.Context, processor *Processor, sub Subscription, ready func(bool)) {
 	for ctx.Err() == nil {
-		if err := b.consume(ctx, processor, sub); err != nil && ctx.Err() == nil {
+		if err := b.consume(ctx, processor, sub, ready); err != nil && ctx.Err() == nil {
 			slog.Warn("event_consumer_interrupted", slog.String("consumer", sub.Consumer), slog.String("error", err.Error()))
 		}
 		wait(ctx, consumerRetryWait)
 	}
 }
 
-func (b *NATSBus) consume(ctx context.Context, processor *Processor, sub Subscription) error {
+func (b *NATSBus) consume(ctx context.Context, processor *Processor, sub Subscription, ready func(bool)) error {
 	setupCtx, cancel := context.WithTimeout(ctx, natsSetupTimeout)
 	defer cancel()
 	b.forgetStream(sub.Source)
@@ -118,9 +130,10 @@ func (b *NATSBus) consume(ctx context.Context, processor *Processor, sub Subscri
 	consumption, err := consumer.Consume(
 		func(msg jetstream.Msg) { deliver(ctx, processor, sub, msg) },
 		jetstream.PullMaxMessages(1),
+		jetstream.PullHeartbeat(2*time.Second),
 		jetstream.ConsumeErrHandler(func(consumption jetstream.ConsumeContext, err error) {
 			slog.Warn("event_consumer_error", slog.String("consumer", sub.Consumer), slog.String("error", err.Error()))
-			if errors.Is(err, jetstream.ErrNoHeartbeat) || errors.Is(err, nats.ErrNoResponders) {
+			if errors.Is(err, jetstream.ErrNoHeartbeat) || errors.Is(err, nats.ErrNoResponders) || errors.Is(err, jetstream.ErrConsumerDeleted) || errors.Is(err, jetstream.ErrBadRequest) {
 				consumption.Stop()
 			}
 		}),
@@ -128,6 +141,8 @@ func (b *NATSBus) consume(ctx context.Context, processor *Processor, sub Subscri
 	if err != nil {
 		return fmt.Errorf("start consumer %s error: %w", sub.Consumer, err)
 	}
+	ready(true)
+	defer ready(false)
 	select {
 	case <-ctx.Done():
 		consumption.Stop()

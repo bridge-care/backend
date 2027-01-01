@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ func connectAndMigrate(ctx context.Context, dbURL, redisURL string) (*TestEnv, e
 		pgPool.Close()
 		return nil, err
 	}
-	if err := database.RunMigrations(ctx, pgPool, MigrationsDir()); err != nil {
+	if err := database.RunMigrations(ctx, pgPool, os.DirFS(MigrationsDir())); err != nil {
 		_ = redisClient.Close()
 		pgPool.Close()
 		return nil, err
@@ -96,7 +97,7 @@ func setupContainerEnv(t *testing.T) *TestEnv {
 		_ = redisClient.Close()
 	})
 
-	if err := database.RunMigrations(ctx, pgPool, MigrationsDir()); err != nil {
+	if err := database.RunMigrations(ctx, pgPool, os.DirFS(MigrationsDir())); err != nil {
 		t.Fatalf("run migrations on container postgres error: %v", err)
 	}
 

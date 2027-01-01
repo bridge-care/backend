@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +41,7 @@ func TestSagaResumesAfterWebhookCommitAndRestoresLostReply(t *testing.T) {
 	if err := database.RollbackMigration(ctx, s.env.PGPool, dir, 2); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RunMigrations(ctx, s.env.PGPool, dir); err != nil {
+	if err := database.RunMigrations(ctx, s.env.PGPool, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
 	}
 	var pending bool

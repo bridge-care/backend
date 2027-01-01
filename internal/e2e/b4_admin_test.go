@@ -17,7 +17,6 @@ import (
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/payment"
-	"github.com/bridge-care/backend/internal/domain/reporting"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -27,6 +26,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
+	"github.com/bridge-care/backend/services/reporting"
 )
 
 func doAdminHTTP(t *testing.T, r http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
@@ -64,7 +64,7 @@ func setupAdminRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, string, st
 	payment.NewHandler(pay).RegisterAdminRoutes(r, mw)
 	ambulance.NewHandler(amb, nil).RegisterAdminRoutes(r, mw)
 	booking.NewHandler(book).RegisterAdminRoutes(r, mw)
-	reporting.NewHandler(reporting.NewService(reporting.NewRepository(env.PGPool))).RegisterAdminRoutes(r, mw)
+	reporting.New(env.PGPool, mw).Routes(r)
 
 	adminTok := tokentest.Access(t, signer, token.Claims{UserID: "10000000-0000-0000-0000-000000000001", Email: "admin@bridgecare.id", Role: "ADMIN", IsVerified: true})
 	patientTok := tokentest.Access(t, signer, token.Claims{UserID: "60000000-0000-0000-0000-000000000006", Email: "sarah.santoso@bridgecare.id", Role: "PATIENT", IsVerified: true})

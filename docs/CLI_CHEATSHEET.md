@@ -31,7 +31,7 @@ go run ./cmd/republish -only=users,providers,files
 go run ./cmd/republish -only=orders,fleets,ledger
 ```
 
-Tanpa `-only`, semua jenis snapshot diterbitkan. Di image produksi, biner tersedia di `/bin/republish`.
+Tanpa `-only`, semua jenis snapshot dibuat. Untuk layanan terpisah, gunakan `go run ./cmd/republish -relay` dengan `NATS_URL` broker tujuan dan salinan database sumber yang outbox lamanya sudah terkirim. Mode ini mengirim outbox tanpa konsumen monolith. Hentikan setelah proyeksi terisi. Di image produksi, biner tersedia di `/bin/republish`.
 
 ### E. Menjalankan dengan Live Reload (Air)
 ```bash
@@ -39,18 +39,29 @@ go install github.com/air-verse/air@latest
 air
 ```
 
+### F. Menjalankan Notification atau Reporting
+
+Gunakan database khusus per layanan, NATS JetStream, dan variabel lingkungan sesuai [README](../README.md#menjalankan-satu-layanan-terpisah). Jalankan dari direktori `backend/`:
+
+```bash
+go run ./services/notification/cmd
+go run ./services/reporting/cmd
+docker build --target service --build-arg SERVICE=notification -t bridgecare-notification .
+docker build --target service --build-arg SERVICE=reporting -t bridgecare-reporting .
+```
+
 ## 2. Pengujian Otomatis dan Cakupan Kode
 
 ### A. Pengujian Unit & Integrasi via testcontainers-go
 `testutil.SetupTestEnv` memakai ulang 1 pasang kontainer PostGIS 16 dan Redis per paket melalui singleton `sync.Once` serta menjalankan `TRUNCATE`/`FLUSHDB` sebelum tiap tes; uji migrasi dan rollback skema memakai `SetupIsolatedTestEnv`:
 ```bash
-GOMAXPROCS=4 go test -p 2 -parallel 2 -race -coverprofile=coverage.out ./internal/... ./cmd/...
+GOMAXPROCS=4 go test -p 2 -parallel 2 -race -coverprofile=coverage.out ./internal/... ./cmd/... ./services/...
 go tool cover -func=coverage.out
 ```
 
 Bila `TEST_DATABASE_URL` dan `TEST_REDIS_URL` diekspor eksplisit di proses (tanpa auto-load `.env`), wajib pakai `-p 1`:
 ```bash
-TEST_DATABASE_URL="<dsn_uji>" TEST_REDIS_URL="<redis_uji>" GOMAXPROCS=4 go test -p 1 -parallel 1 -race ./internal/... ./cmd/...
+TEST_DATABASE_URL="<dsn_uji>" TEST_REDIS_URL="<redis_uji>" GOMAXPROCS=4 go test -p 1 -parallel 1 -race ./internal/... ./cmd/... ./services/...
 ```
 
 ### B. Pengujian pada Paket Domain Spesifik

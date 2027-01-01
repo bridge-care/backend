@@ -30,7 +30,7 @@ func main() {
 	}
 	defer pool.Close()
 
-	if err := database.RunMigrations(ctx, pool, "migrations"); err != nil {
+	if err := database.RunMigrations(ctx, pool, os.DirFS("migrations")); err != nil {
 		log.Fatalf("failed to run migrations before seeding: %v", err)
 	}
 

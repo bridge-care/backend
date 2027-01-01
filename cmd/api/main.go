@@ -4,11 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
-	"net"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -23,23 +20,20 @@ import (
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	notificationdomain "github.com/bridge-care/backend/internal/domain/notification"
 	"github.com/bridge-care/backend/internal/domain/payment"
-	"github.com/bridge-care/backend/internal/domain/reporting"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
-	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/middleware"
-	"github.com/bridge-care/backend/internal/platform/notification"
 	"github.com/bridge-care/backend/internal/platform/realtime"
-	"github.com/bridge-care/backend/internal/platform/redis"
 	"github.com/bridge-care/backend/internal/platform/response"
+	"github.com/bridge-care/backend/internal/platform/servicehost"
 	"github.com/bridge-care/backend/internal/platform/storage"
 	"github.com/bridge-care/backend/internal/platform/token"
-	"github.com/bridge-care/backend/internal/platform/tracing"
+	"github.com/bridge-care/backend/services/notification"
+	"github.com/bridge-care/backend/services/reporting"
 )
 
 const appVersion = "0.1.0"
@@ -53,9 +47,8 @@ type domainHandlers struct {
 	ambulance     *ambulance.Handler
 	payment       *payment.Handler
 	storage       *storage.Handler
-	reporting     *reporting.Handler
-	notifier      *notificationdomain.Worker
-	billing       *ambulance.Service
+	reporting     func(chi.Router)
+	jobs          []func(context.Context)
 	subscriptions []events.Subscription
 }
 
@@ -80,95 +73,17 @@ func run() error {
 		return err
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	stopTracing, err := tracing.Setup(ctx, "bridgecare-api", cfg.OTLPTracesEndpoint)
+	err = servicehost.Run("api", os.DirFS("migrations"), cfg, func(pool *pgxpool.Pool, cache *goredis.Client, _ func(context.Context) error) (http.Handler, servicehost.Module) {
+		handlers := wireDomains(cfg, pool, cache, signer)
+		return buildRouter(cfg, pool, cache, handlers), servicehost.Module{Subscriptions: handlers.subscriptions, Jobs: handlers.jobs}
+	})
 	if err != nil {
-		logger.Error("tracing initialization failed")
-		return err
+		logger.Error("API startup or shutdown failed", "error", err.Error())
 	}
-	defer func() {
-		stopCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stop()
-		if err := stopTracing(stopCtx); err != nil {
-			logger.Warn("tracing shutdown failed")
-		}
-	}()
-
-	pgPool, redisClient, err := initDependencies(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer pgPool.Close()
-	defer func() {
-		if err := redisClient.Close(); err != nil {
-			logger.Warn("redis close error")
-		}
-	}()
-
-	handlers, stopHubs := wireDomains(ctx, cfg, pgPool, redisClient, signer)
-	defer stopHubs()
-	stopEvents, err := events.Start(ctx, pgPool, cfg.NATSURL, handlers.subscriptions...)
-	if err != nil {
-		logger.Error("application events initialization failed")
-		return err
-	}
-	defer stopEvents()
-	billingCtx, cancelBilling := context.WithCancel(ctx)
-	billingDone := make(chan struct{})
-	notifyDone := make(chan struct{})
-	go func() { defer close(notifyDone); handlers.notifier.Run(billingCtx) }()
-	go func() {
-		defer close(billingDone)
-		handlers.billing.RunBilling(billingCtx)
-	}()
-	defer func() {
-		cancelBilling()
-		<-billingDone
-		<-notifyDone
-	}()
-	router := buildRouter(cfg, pgPool, redisClient, handlers)
-	stopCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return serveWithGracefulShutdown(stopCtx, cfg.HTTPHost, cfg.HTTPPort, router)
+	return err
 }
 
-func initDependencies(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, *goredis.Client, error) {
-	pgPool, err := database.NewPostgresPool(ctx, cfg.DatabaseURL)
-	if err != nil {
-		logger.Error("postgres initialization failed")
-		return nil, nil, err
-	}
-	logger.Info("postgres connection pool initialized successfully")
-
-	if migErr := database.RunMigrations(ctx, pgPool, "migrations"); migErr != nil {
-		pgPool.Close()
-		logger.Error("database migrations failed")
-		return nil, nil, migErr
-	}
-	logger.Info("database migrations applied successfully")
-
-	redisClient, err := redis.NewRedisClient(ctx, cfg.RedisURL)
-	if err != nil {
-		pgPool.Close()
-		logger.Error("redis initialization failed")
-		return nil, nil, err
-	}
-	logger.Info("redis client initialized successfully")
-	return pgPool, redisClient, nil
-}
-
-func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, signer *token.Signer) (*domainHandlers, func()) {
-	sender := notification.NewNotificationService(ctx, notification.Config{
-		FirebaseCredentialsFile: cfg.FirebaseCredentialsFile,
-		SMTPHost:                cfg.SMTPHost,
-		SMTPPort:                cfg.SMTPPort,
-		SMTPUser:                cfg.SMTPUser,
-		SMTPPassword:            cfg.SMTPPassword,
-		SMTPFromEmail:           cfg.SMTPFromEmail,
-		SMTPFromName:            cfg.SMTPFromName,
-	}, pgPool)
+func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, signer *token.Signer) *domainHandlers {
 
 	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/api/v1/uploads", 5*1024*1024)
 	consultationRepo := consultation.NewRepository(pgPool)
@@ -184,32 +99,36 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	broker := realtime.NewBroker(redisClient)
 	consultationService := consultation.NewService(consultationRepo, redisClient, paymentService, broker, cfg)
 	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
-	go wsHub.Run()
 	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
 	ambHub := ambulance.NewHub(ambulanceService, broker, cfg.AllowedOrigins)
-	go ambHub.Run()
 	subs := append(identitycopy.Subscriptions(), payment.Subscriptions()...)
 	subs = append(subs, booking.PaymentSubscription(redisClient), consultation.PaymentSubscription(), ambulance.PaymentSubscription())
-	subs = append(subs, reporting.Subscriptions()...)
-	subs = append(subs, notificationdomain.Subscriptions()...)
+	baseAuth := middleware.Authenticate(token.NewLocalVerifier(signer.PublicKey()), authService)
+	reports := reporting.New(pgPool, baseAuth)
+	notify := notification.New(pgPool, cfg, nil)
+	subs = append(subs, reports.Subscriptions...)
+	subs = append(subs, notify.Subscriptions...)
+	jobs := append(notify.Jobs, ambulanceService.RunBilling, func(ctx context.Context) {
+		go wsHub.Run()
+		go ambHub.Run()
+		<-ctx.Done()
+		wsHub.Stop()
+		ambHub.Stop()
+	})
 
 	return &domainHandlers{
-			auth:          auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
-			authChecker:   authService,
-			publicKey:     signer.PublicKey(),
-			booking:       booking.NewHandler(bookingService),
-			consultation:  consultation.NewHandler(consultationService, wsHub),
-			ambulance:     ambulance.NewHandler(ambulanceService, ambHub),
-			payment:       payment.NewHandler(paymentService),
-			storage:       storage.NewHandler(fileStorage, storageRepo),
-			reporting:     reporting.NewHandler(reporting.NewService(reporting.NewRepository(pgPool))),
-			notifier:      notificationdomain.NewWorker(pgPool, sender),
-			billing:       ambulanceService,
-			subscriptions: subs,
-		}, func() {
-			wsHub.Stop()
-			ambHub.Stop()
-		}
+		auth:          auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
+		authChecker:   authService,
+		publicKey:     signer.PublicKey(),
+		booking:       booking.NewHandler(bookingService),
+		consultation:  consultation.NewHandler(consultationService, wsHub),
+		ambulance:     ambulance.NewHandler(ambulanceService, ambHub),
+		payment:       payment.NewHandler(paymentService),
+		storage:       storage.NewHandler(fileStorage, storageRepo),
+		reporting:     reports.Routes,
+		jobs:          jobs,
+		subscriptions: subs,
+	}
 }
 
 func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, h *domainHandlers) *chi.Mux {
@@ -229,7 +148,7 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	}))
 	r.Use(scopedRateLimit(redisClient))
 
-	r.Get("/api/v1/health", newHealthHandler(
+	r.Get(servicehost.HealthPath, newHealthHandler(
 		func(ctx context.Context) error {
 			if pgPool == nil {
 				return errors.New("postgres pool is nil")
@@ -276,7 +195,7 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	}
 
 	if h.reporting != nil {
-		h.reporting.RegisterAdminRoutes(r, authMiddleware)
+		h.reporting(r)
 	}
 	return r
 }
@@ -383,48 +302,4 @@ func resolveOpenAPIPath() string {
 		}
 	}
 	return ""
-}
-
-func serveWithGracefulShutdown(ctx context.Context, host, port string, handler http.Handler) error {
-	addr := net.JoinHostPort(host, port)
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		logger.Error("listen and serve error", "error", err.Error())
-		return err
-	}
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-
-	listenDone := make(chan error, 1)
-	logger.Info("bridge care HTTP server listening", "addr", addr)
-	go func() { listenDone <- server.Serve(listener) }()
-
-	var serveErr error
-	select {
-	case serveErr = <-listenDone:
-	case <-ctx.Done():
-	}
-	logger.Info("shutting down bridge care HTTP server...")
-
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		logger.Error("server forced to shutdown", "error", err.Error())
-		_ = server.Close()
-	}
-	if serveErr == nil {
-		serveErr = <-listenDone
-	}
-	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-		logger.Error("listen and serve error", "error", serveErr.Error())
-		return serveErr
-	}
-	logger.Info("bridge care HTTP server exited gracefully")
-	return nil
 }

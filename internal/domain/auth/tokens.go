@@ -3,66 +3,25 @@ package auth
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
+	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	goredis "github.com/redis/go-redis/v9"
-
-	"github.com/bridge-care/backend/internal/platform/token"
-)
-
-const (
-	revokedJTIPrefix  = "revoked:jti:"
-	revokedUserPrefix = "revoked:user:"
 )
 
 func (s *Service) IsTokenRevoked(ctx context.Context, jti string) (bool, error) {
-	if strings.TrimSpace(jti) == "" {
-		return false, nil
-	}
-	if s.redis == nil {
-		return false, nil
-	}
-	exists, err := s.redis.Exists(ctx, revokedJTIPrefix+jti).Result()
-	if err != nil {
-		return false, fmt.Errorf("check token revocation error: %w", err)
-	}
-	return exists > 0, nil
+	return sessionstate.New(s.redis).IsTokenRevoked(ctx, jti)
 }
 
 func (s *Service) IsUserTokenRevoked(ctx context.Context, userID string, issuedAt time.Time) (bool, error) {
-	if strings.TrimSpace(userID) == "" || s.redis == nil {
-		return false, nil
-	}
-	raw, err := s.redis.Get(ctx, revokedUserPrefix+userID).Result()
-	if err != nil {
-		if err == goredis.Nil {
-			return false, nil
-		}
-		return false, fmt.Errorf("check user revocation error: %w", err)
-	}
-	revokedAtNano, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if parseErr != nil {
-		return true, nil
-	}
-	return issuedAt.IsZero() || issuedAt.UTC().UnixNano() <= revokedAtNano, nil
+	return sessionstate.New(s.redis).IsUserTokenRevoked(ctx, userID, issuedAt)
 }
 
 func (s *Service) RevokeUserTokensBefore(ctx context.Context, userID string, ttl time.Duration) error {
-	if strings.TrimSpace(userID) == "" || s.redis == nil {
-		return nil
-	}
-	if ttl <= 0 {
-		ttl = 7 * 24 * time.Hour
-	}
-	nowNano := strconv.FormatInt(time.Now().UTC().UnixNano(), 10)
-	if err := s.redis.Set(ctx, revokedUserPrefix+userID, nowNano, ttl).Err(); err != nil {
-		return fmt.Errorf("store user token revocation error: %w", err)
-	}
-	return nil
+	return sessionstate.New(s.redis).RevokeUserTokensBefore(ctx, userID, ttl)
 }
 
 func (s *Service) ConsumeRefreshJTI(ctx context.Context, jti string, expiresAt *jwt.NumericDate) (bool, error) {
@@ -80,7 +39,7 @@ func (s *Service) ConsumeRefreshJTI(ctx context.Context, jti string, expiresAt *
 		}
 		ttl = remaining
 	}
-	consumed, err := s.redis.SetNX(ctx, revokedJTIPrefix+jti, "1", ttl).Result()
+	consumed, err := s.redis.SetNX(ctx, sessionstate.RevokedJTIPrefix+jti, "1", ttl).Result()
 	if err != nil {
 		return false, fmt.Errorf("consume refresh jti error: %w", err)
 	}
@@ -99,7 +58,7 @@ func (s *Service) revokeTokenJTI(ctx context.Context, jti string, expiresAt *jwt
 		}
 		ttl = remaining
 	}
-	if err := s.redis.Set(ctx, revokedJTIPrefix+jti, "1", ttl).Err(); err != nil {
+	if err := s.redis.Set(ctx, sessionstate.RevokedJTIPrefix+jti, "1", ttl).Err(); err != nil {
 		return fmt.Errorf("store revoked jti error: %w", err)
 	}
 	return nil

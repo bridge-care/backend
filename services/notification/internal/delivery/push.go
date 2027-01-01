@@ -9,7 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/bridge-care/backend/internal/platform/notification"
+	notification "github.com/bridge-care/backend/services/notification/internal/transport"
 )
 
 const pushParallelism = 5

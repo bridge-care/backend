@@ -2,6 +2,7 @@ package database_test
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"github.com/google/uuid"
@@ -35,7 +36,7 @@ func TestIdentityCopyMigrationRebuildsFromLegacyRows(t *testing.T) {
 	`); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RunMigrations(ctx, env.PGPool, dir); err != nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
 	}
 	var complete bool
@@ -73,7 +74,7 @@ func TestIdentityCopyMigrationRejectsStaleEvents(t *testing.T) {
 	if _, err := env.PGPool.Exec(ctx, `UPDATE healthcare_providers SET is_verified = false WHERE id = $1`, provider); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RunMigrations(ctx, env.PGPool, dir); err != nil {
+	if err := database.RunMigrations(ctx, env.PGPool, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
 	}
 	assertPrunedProviderEventIgnored(t, env, provider, pruned)

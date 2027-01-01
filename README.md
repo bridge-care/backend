@@ -13,7 +13,8 @@ Layanan backend modular monolith berbasis Go untuk platform layanan kesehatan te
 - `internal/domain/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket Lua sekali pakai 30 detik, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
 - `internal/domain/ambulance`: Validasi titik jemput poligon PostGIS dengan cadangan ray-casting, pemilihan armada terdekat ber-kunci non-blocking `FOR UPDATE SKIP LOCKED`, isolasi telemetri GPS pada `ambulance_telemetry_locations`, gateway pelacakan pasien dan radar dispatcher, serta tagihan pasca-layanan Midtrans.
 - Rute `/api/v1/admin` tetap sama. Verifikasi nakes dimiliki auth, katalog dimiliki booking, armada dimiliki ambulance, dan buku besar serta refund dimiliki payment. Domain reporting menyajikan metrik dan audit dari event. Domain notification mengirim email dan push dari antrean pengiriman.
-- `internal/platform/`: Paket fondasi lintas domain untuk konfigurasi lingkungan, kolam koneksi PostgreSQL, migrator skema, klien Redis, broker Pub/Sub, audit naratif, otorisasi RBAC/ABAC, notifikasi SMTP/FCM, penyimpanan berkas, serta format amplop respons JSON terstandar.
+- `internal/platform/`: Fondasi lintas domain untuk konfigurasi, PostgreSQL, migrasi, Redis, event, audit, otorisasi, penyimpanan berkas, dan respons HTTP.
+- `services/notification/` dan `services/reporting/`: Perakit modul yang dipakai `cmd/api` dan binary layanan. Kode layanan berada di `internal/`, binary di `cmd/`, dan migrasi per layanan di `migrations/`.
 
 ## Prasyarat Runtime
 
@@ -70,6 +71,23 @@ Periksa kesehatan server API pada `127.0.0.1:28480`:
 ```bash
 curl -i http://127.0.0.1:28480/api/v1/health
 ```
+
+### Menjalankan satu layanan terpisah
+
+Siapkan database PostgreSQL kosong khusus layanan dan NATS dengan JetStream. Di shell, ekspor `DATABASE_URL` untuk database layanan dan `NATS_URL` untuk broker. Untuk reporting, ekspor `IDENTITY_JWKS_URL` (URL lengkap `/.well-known/jwks.json`) dan `REDIS_URL` yang menunjuk ke database logis Redis milik identity. Binary layanan hanya membaca variabel yang diekspor, bukan berkas `.env`.
+
+Dari `backend/`, pilih salah satu perintah. Migrasi tertanam di binary. Layanan menolak database yang riwayat migrasinya tidak dikenali:
+
+```bash
+go run ./services/notification/cmd
+go run ./services/reporting/cmd
+```
+
+Notification hanya membuka `/api/v1/health` di `127.0.0.1:28489`; reporting memakai `127.0.0.1:28490` dan juga menyajikan rute admin metrik dan audit. Port reporting berada di luar blok awal ADR-010 karena seluruh port lain sudah dialokasikan. Timpakan `HTTP_HOST` dan `HTTP_PORT` bila perlu. SMTP dan Firebase opsional; jika mengisi `SMTP_HOST`, isi juga `SMTP_PORT` (1-65535) dan `SMTP_FROM_EMAIL`. Isi `SMTP_USER` dan `SMTP_PASSWORD` berpasangan.
+
+Jangan menjalankan `cmd/api` dengan NATS yang sama dengan layanan terpisah: nama durable sama sehingga keduanya berebut dan mengakui pesan untuk database berbeda. Untuk membangun ulang proyeksi, gunakan salinan database sumber dengan outbox lama yang sudah terkirim dan broker terpisah. Dari `backend/`, jalankan `go run ./cmd/republish -relay` dengan `DATABASE_URL` sumber dan `NATS_URL` broker tujuan. Perintah menerbitkan seluruh outbox yang belum terkirim tanpa menjalankan konsumen monolith; hentikan setelah proyeksi terisi. Snapshot tidak memicu notifikasi. Salin `device_tokens`, `notification_logs`, dan `audit_logs` secara terpisah bila perlu mempertahankan data tersebut; republish tidak mengisinya.
+
+Gunakan `docker build --target service --build-arg SERVICE=notification -t bridgecare-notification .` atau ganti `notification` dengan `reporting`. Image memakai pengguna `app` dan tidak perlu menyalin berkas migrasi. Port HTTP di dalam kontainer bawaan `28489`; jika memublikasikannya, ikat port host ke `127.0.0.1`.
 
 ## Pengujian, Pemeriksaan Statis, dan Kontrak API
 

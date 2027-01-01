@@ -35,7 +35,7 @@ jobs:
         run: go vet ./...
 
       - name: Build binaries
-        run: go build ./cmd/api ./cmd/worker ./cmd/seed ./cmd/republish
+        run: go build ./cmd/api ./cmd/worker ./cmd/seed ./cmd/republish ./services/notification/cmd ./services/reporting/cmd
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
@@ -48,4 +48,4 @@ jobs:
           govulncheck ./...
 
       - name: Run test suite with race detector
-        run: go test -race -p 2 -parallel 2 ./internal/... ./cmd/...
+        run: go test -race -p 2 -parallel 2 ./internal/... ./cmd/... ./services/...

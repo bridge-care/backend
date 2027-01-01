@@ -57,18 +57,18 @@ func NewNotificationService(ctx context.Context, cfg Config, db *pgxpool.Pool) *
 			opt := option.WithAuthCredentialsFile(option.ServiceAccount, cfg.FirebaseCredentialsFile)
 			app, err := firebase.NewApp(ctx, nil, opt)
 			if err != nil {
-				slog.Warn("firebase_app_init_failed", slog.String("error", err.Error()))
+				slog.Warn("firebase_app_init_failed")
 			} else {
 				client, err := app.Messaging(ctx)
 				if err != nil {
-					slog.Warn("firebase_messaging_client_failed", slog.String("error", err.Error()))
+					slog.Warn("firebase_messaging_client_failed")
 				} else {
 					svc.fcmClient = client
 					slog.Info("firebase_messaging_initialized")
 				}
 			}
 		} else {
-			slog.Warn("firebase_credentials_not_found", slog.String("file", cfg.FirebaseCredentialsFile))
+			slog.Warn("firebase_credentials_not_found")
 		}
 	}
 
@@ -118,19 +118,22 @@ func (s *NotificationService) UnregisterDeviceToken(ctx context.Context, userID 
 func (s *NotificationService) Configured(channel string) bool {
 	switch channel {
 	case "EMAIL":
-		return s.cfg.SMTPHost != "" && s.cfg.SMTPPort > 0
+		return s.cfg.SMTPHost != ""
 	case "FCM":
-		return s.fcmClient != nil
+		return s.cfg.FirebaseCredentialsFile != ""
 	default:
 		return false
 	}
 }
 
-var ErrSkipped = errors.New("notification channel unavailable or has no recipient")
+var ErrSkipped = errors.New("notification channel disabled or has no recipient")
 
 func (s *NotificationService) SendPush(ctx context.Context, userID uuid.UUID, title, body string, data map[string]string) error {
-	if s.fcmClient == nil || s.db == nil {
-		return ErrSkipped
+	if err := s.checkFCM(); err != nil {
+		return err
+	}
+	if s.db == nil {
+		return errors.New("notification store unavailable")
 	}
 	rows, err := s.db.Query(ctx, `SELECT fcm_token FROM device_tokens WHERE user_id=$1 AND is_active`, userID)
 	if err != nil {
@@ -152,11 +155,21 @@ func (s *NotificationService) SendPush(ctx context.Context, userID uuid.UUID, ti
 }
 
 func (s *NotificationService) SendDevice(ctx context.Context, token, title, body string, data map[string]string) error {
-	if s.fcmClient == nil {
-		return ErrSkipped
+	if err := s.checkFCM(); err != nil {
+		return err
 	}
 	_, err := s.fcmClient.Send(ctx, &messaging.Message{Token: token, Notification: &messaging.Notification{Title: title, Body: body}, Data: data})
 	return err
+}
+
+func (s *NotificationService) checkFCM() error {
+	if !s.Configured("FCM") {
+		return ErrSkipped
+	}
+	if s.fcmClient == nil {
+		return errors.New("FCM client is not initialized")
+	}
+	return nil
 }
 
 func (s *NotificationService) SendEmail(ctx context.Context, toEmail, subject, htmlBody string) error {
@@ -167,8 +180,11 @@ func (s *NotificationService) SendEmail(ctx context.Context, toEmail, subject, h
 	if hasCRLF(subject) || hasCRLF(s.cfg.SMTPFromName) {
 		return errors.New("invalid email header characters")
 	}
-	if s.cfg.SMTPHost == "" || s.cfg.SMTPPort <= 0 {
+	if !s.Configured("EMAIL") {
 		return ErrSkipped
+	}
+	if s.cfg.SMTPPort < 1 || s.cfg.SMTPPort > 65535 {
+		return errors.New("invalid SMTP port")
 	}
 	from := s.cfg.SMTPFromEmail
 	if from == "" {
