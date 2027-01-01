@@ -17,6 +17,19 @@ Dokumen ini mendefinisikan arsitektur relasional per proses bisnis, kamus data l
 
 ---
 
+## Salinan Identity pada Domain
+
+Migrasi `000012_create_identity_copies` membuat enam tabel tanpa FK ke identity. Setiap tabel memakai `id UUID` dari sumber sebagai PK dan `version BIGINT NOT NULL DEFAULT 0`. Seeder mengisi baris baru dengan versi 0. Migrasi mengunci tabel sumber dan memakai nilai terakhir sequence `outbox` sebagai versi awal, atau 0 jika sequence belum pernah dipakai. Penghapusan event lama tidak mengatur ulang sequence. Konsumen memakai `seq` event sebagai versi dan hanya mengganti baris bila versi event lebih tinggi.
+
+| Tabel | Sumber | Kolom selain `id` dan `version` |
+|---|---|---|
+| `booking_users`, `consultation_users`, `ambulance_users` | `users` | `role`, `is_active`, `full_name`, `email`, `phone_number` |
+| `booking_providers` | `healthcare_providers` | `user_id`, `is_verified`, `specialization`, `str_number`, `hourly_rate`, `bio`, `rating`, `total_reviews` |
+| `consultation_providers` | `healthcare_providers` | `user_id`, `is_verified`, `hourly_rate` |
+| `consultation_files` | `uploaded_files` | `uploader_id` |
+
+Kolom salinan memakai tipe dan panjang kolom sumber. Kedua salinan provider memiliki indeks `user_id`. Pencarian substring tetap memakai `ILIKE` tanpa ekstensi tambahan. FK pada tabel transaksi lama tetap berlaku hingga B5.
+
 ## 2. Diagram Hubungan Entitas (ERD) per Proses Bisnis
 
 ### 2.1 Diagram Global Seluruh Domain Sistem

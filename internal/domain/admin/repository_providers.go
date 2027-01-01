@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 )
 
 type Repository struct {
@@ -68,6 +70,22 @@ func (r *Repository) ListProviders(ctx context.Context, f ProviderFilter) ([]Pro
 }
 
 func (r *Repository) VerifyProvider(ctx context.Context, id uuid.UUID, status string, reason *string) (*ProviderItem, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin provider verification: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var userID uuid.UUID
+	if err := tx.QueryRow(ctx, `
+		SELECT u.id FROM users u JOIN healthcare_providers hp ON hp.user_id = u.id
+		WHERE hp.id = $1 FOR NO KEY UPDATE OF u
+	`, id).Scan(&userID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrProviderNotFound
+		}
+		return nil, fmt.Errorf("lock provider user: %w", err)
+	}
+
 	query := `
 		WITH updated AS (
 			UPDATE healthcare_providers
@@ -88,12 +106,18 @@ func (r *Repository) VerifyProvider(ctx context.Context, id uuid.UUID, status st
 		FROM updated hp
 		JOIN users u ON u.id = hp.user_id
 	`
-	item, err := scanProviderRow(r.pool.QueryRow(ctx, query, id, status, reason))
+	item, err := scanProviderRow(tx.QueryRow(ctx, query, id, status, reason))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrProviderNotFound
 		}
 		return nil, fmt.Errorf("verify provider error: %w", err)
+	}
+	if err := identitycopy.AppendProvider(ctx, tx, id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit provider verification: %w", err)
 	}
 	return &item, nil
 }

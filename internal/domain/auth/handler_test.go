@@ -20,24 +20,32 @@ import (
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/storage"
+	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/identitytest"
 )
 
-func buildTestAuthRouter(env *testutil.TestEnv) *chi.Mux {
+type testAuthRouter struct {
+	*chi.Mux
+	env *testutil.TestEnv
+}
+
+func buildTestAuthRouter(t *testing.T, env *testutil.TestEnv) *testAuthRouter {
+	t.Helper()
+	identitytest.StartRelay(t, env)
+	signer, verifier := tokentest.New(t)
 	cfg := &config.Config{
 		AppEnv:                 "test",
-		JWTSecret:              "test-access-secret-32-chars-minimum",
-		JWTRefreshSecret:       "test-refresh-secret-32-chars-minimum",
 		JWTExpiryMinutes:       15,
 		RefreshTokenExpiryDays: 7,
 	}
-	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
+	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, signer)
 	svc.SetFileOwnershipChecker(storage.NewRepository(env.PGPool))
 	h := auth.NewHandler(svc, false, cfg.RefreshTokenExpiryDays)
 
 	r := chi.NewRouter()
-	h.RegisterRoutes(r, middleware.Authenticate(cfg.JWTSecret, svc))
-	return r
+	h.RegisterRoutes(r, middleware.Authenticate(verifier, svc))
+	return &testAuthRouter{Mux: r, env: env}
 }
 
 func doJSONRequest(t *testing.T, r http.Handler, method string, path string, body any, bearer string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
@@ -58,12 +66,19 @@ func doJSONRequest(t *testing.T, r http.Handler, method string, path string, bod
 	}
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
+	if router, ok := r.(*testAuthRouter); ok && rec.Code == http.StatusCreated && strings.HasPrefix(path, "/api/v1/auth/register/") {
+		var result struct{ Data auth.RegisterResponse }
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WaitRegisteredIdentity(t, router.env, result.Data.UserID, result.Data.ProviderID)
+	}
 	return rec
 }
 
 func TestAuthHandlerRejectsLegacyRegisterAndAdminProvider(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 
 	legacyRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register", map[string]string{"email": "x@y.com"}, "")
 	if legacyRec.Code != http.StatusNotFound && legacyRec.Code != http.StatusMethodNotAllowed {
@@ -81,7 +96,7 @@ func TestAuthHandlerRejectsLegacyRegisterAndAdminProvider(t *testing.T) {
 
 func TestAuthHandlerPatientLifecycleAndProfileUpdate(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 
 	regRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
 		Email: "andi.handler@bridgecare.id", Password: "Password123!", FullName: "Andi Wijaya", PhoneNumber: "+628123456789",
@@ -124,7 +139,7 @@ func TestAuthHandlerPatientLifecycleAndProfileUpdate(t *testing.T) {
 
 func TestAuthHandlerProviderRegisterAndProfileUpdate(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 
 	regRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/provider", auth.RegisterProviderRequest{
 		Email: "doc.handler@bridgecare.id", Password: "Password123!", FullName: "Dr. Budi Santoso", PhoneNumber: "+628123450099",
@@ -190,7 +205,7 @@ func TestAuthHandlerProviderRegisterAndProfileUpdate(t *testing.T) {
 
 func TestAuthHandlerRefreshCookieAndValidationErrors(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 
 	_, _ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
 		Email: "refresh.http@bridgecare.id", Password: "Password123!", FullName: "Refresh HTTP", PhoneNumber: "+628123450777",
@@ -245,7 +260,7 @@ func TestAuthHandlerRefreshCookieAndValidationErrors(t *testing.T) {
 
 func TestAuthHandlerBadInputsDuplicatesAndProfileErrors(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 
 	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/patient", bytes.NewBufferString("{bad"))
 	rec := httptest.NewRecorder()
@@ -287,7 +302,7 @@ func TestAuthHandlerBadInputsDuplicatesAndProfileErrors(t *testing.T) {
 
 func TestAuthHandlerInactiveUserProviderGetMeAndDuplicates(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 
 	provReq := auth.RegisterProviderRequest{
 		Email: "dup.doc@bridgecare.id", Password: "Password123!", FullName: "Dr. Dup", PhoneNumber: "+628123450910",
@@ -323,10 +338,10 @@ func TestAuthHandlerInactiveUserProviderGetMeAndDuplicates(t *testing.T) {
 
 func TestAuthHandlerDirectMissingClaimsBadJSONAndDupPhone(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	cfg := &config.Config{AppEnv: "test", JWTSecret: "sec-1", JWTRefreshSecret: "sec-2", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
-	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
+	cfg := &config.Config{AppEnv: "test", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
+	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, tokentest.NewSigner(t))
 	h := auth.NewHandler(svc, false, 7)
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 
 	rec := httptest.NewRecorder()
 	h.GetMe(rec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil))
@@ -364,8 +379,9 @@ func TestAuthHandlerDirectMissingClaimsBadJSONAndDupPhone(t *testing.T) {
 
 func TestAuthHandlerMalformedBodiesAndMissingUser(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	cfg := &config.Config{AppEnv: "test", JWTSecret: "sec-1", JWTRefreshSecret: "sec-2", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
-	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, nil)
+	cfg := &config.Config{AppEnv: "test", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
+	signer, verifier := tokentest.New(t)
+	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, nil, signer)
 	h := auth.NewHandler(svc, false, 7)
 
 	if rev, err := svc.IsTokenRevoked(t.Context(), ""); err != nil || rev {
@@ -375,7 +391,7 @@ func TestAuthHandlerMalformedBodiesAndMissingUser(t *testing.T) {
 		t.Fatalf("expected ErrUserNotFound for unknown user")
 	}
 
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 	for _, path := range []string{"/api/v1/auth/register/provider", "/api/v1/auth/login"} {
 		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString("{bad"))
 		rec := httptest.NewRecorder()
@@ -386,7 +402,7 @@ func TestAuthHandlerMalformedBodiesAndMissingUser(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	h.RegisterRoutes(chi.NewRouter(), middleware.Authenticate(cfg.JWTSecret))
+	h.RegisterRoutes(chi.NewRouter(), middleware.Authenticate(verifier))
 	loginRec := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/patient", auth.RegisterPatientRequest{
 		Email: "p3.json@bridgecare.id", Password: "Password123!", FullName: "P3", PhoneNumber: "+628110000119",
 	}, "")
@@ -408,7 +424,7 @@ func TestAuthHandlerMalformedBodiesAndMissingUser(t *testing.T) {
 
 func TestAuthHandlerProviderRegValidationAndLogoutCookie(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 	_ = doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/provider", auth.RegisterProviderRequest{
 		Email: "bad@b.id", Password: "Password123!", FullName: "Bad", PhoneNumber: "+628110", Role: "NURSE", HourlyRate: decimal.NewFromInt(100),
 	}, "")
@@ -434,8 +450,8 @@ func TestAuthHandlerProviderRegValidationAndLogoutCookie(t *testing.T) {
 
 func TestAuthHandlerMissingRecordAndBadTokenClaims(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	cfg := &config.Config{AppEnv: "test", JWTSecret: "sec-1", JWTRefreshSecret: "sec-2", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
-	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
+	cfg := &config.Config{AppEnv: "test", JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
+	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, tokentest.NewSigner(t))
 	h := auth.NewHandler(svc, false, 7)
 
 	missingClaims := context.WithValue(t.Context(), middleware.UserContextKey, &middleware.UserClaims{
@@ -458,7 +474,7 @@ func TestAuthHandlerMissingRecordAndBadTokenClaims(t *testing.T) {
 		t.Fatalf("expected 422 UpdateProfile bad uuid, got %d", rec.Code)
 	}
 
-	r := buildTestAuthRouter(env)
+	r := buildTestAuthRouter(t, env)
 	badDOB := "not-a-date"
 	if res := doJSONRequest(t, r, http.MethodPost, "/api/v1/auth/register/provider", auth.RegisterProviderRequest{
 		Email: "baddob@b.id", Password: "Password123!", FullName: "B", PhoneNumber: "+628112",

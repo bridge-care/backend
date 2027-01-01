@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bridge-care/backend/internal/platform/authz"
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 )
 
 var (
@@ -37,15 +38,23 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 }
 
 func (r *Repository) InsertFile(ctx context.Context, meta *FileMetadata) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin file metadata transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	query := `
 		INSERT INTO uploaded_files (id, uploader_id, stored_filename, mime_type, size_bytes, purpose, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`
-	_, err := r.pool.Exec(ctx, query, meta.ID, meta.UploaderID, meta.StoredFilename, meta.MIMEType, meta.SizeBytes, meta.Purpose, meta.CreatedAt)
+	_, err = tx.Exec(ctx, query, meta.ID, meta.UploaderID, meta.StoredFilename, meta.MIMEType, meta.SizeBytes, meta.Purpose, meta.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("insert uploaded file metadata error: %w", err)
 	}
-	return nil
+	if err := identitycopy.AppendFile(ctx, tx, meta.ID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *Repository) GetFileForAuthorizedUser(ctx context.Context, fileID uuid.UUID, sub authz.Subject) (*FileMetadata, error) {

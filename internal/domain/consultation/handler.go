@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/bridge-care/backend/internal/platform/authz"
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/response"
 )
@@ -259,6 +260,8 @@ func subjectFromRequest(w http.ResponseWriter, r *http.Request) (authz.Subject, 
 
 func handleConsultationError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, identitycopy.ErrNotReady):
+		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Patient contact is temporarily unavailable", nil)
 	case errors.Is(err, ErrConsultationNotFound), errors.Is(err, ErrDoctorNotFound):
 		response.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error(), nil)
 	case errors.Is(err, authz.ErrAccessDenied), errors.Is(err, authz.ErrUnverifiedProvider), errors.Is(err, authz.ErrUnassignedProvider), errors.Is(err, ErrProviderUnverified):

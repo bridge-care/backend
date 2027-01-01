@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 )
 
 var (
@@ -102,7 +104,7 @@ func lockNearestFleetTx(ctx context.Context, tx pgx.Tx, lon, lat float64) (*Flee
 		       f.latitude, f.longitude, u.full_name, u.phone_number,
 		       COALESCE(ST_DistanceSphere(f.current_location, ST_SetSRID(ST_MakePoint($1, $2), 4326)) / 1000.0, 999999.0)
 		FROM ambulance_fleets f
-		JOIN users u ON u.id = f.driver_id
+		JOIN ambulance_users u ON u.id = f.driver_id
 		WHERE f.operational_status = 'AVAILABLE'
 		  AND f.is_active = TRUE
 		ORDER BY COALESCE(ST_DistanceSphere(f.current_location, ST_SetSRID(ST_MakePoint($1, $2), 4326)), 999999999.0) ASC
@@ -263,11 +265,12 @@ func (r *Repository) GetActiveRequestByFleetID(ctx context.Context, fleetID uuid
 	return &req, nil
 }
 
-func (r *Repository) GetCustomerContact(ctx context.Context, userID uuid.UUID) (*CustomerContact, error) {
+func (r *Repository) readCustomerContact(ctx context.Context, userID uuid.UUID) (*CustomerContact, error) {
 	var c CustomerContact
-	if err := r.pool.QueryRow(ctx, `SELECT full_name, email, phone_number FROM users WHERE id = $1`, userID).Scan(
-		&c.FullName, &c.Email, &c.Phone,
-	); err != nil {
+	err := identitycopy.WaitForRow(ctx, func(ctx context.Context) error {
+		return r.pool.QueryRow(ctx, `SELECT full_name, email, phone_number FROM ambulance_users WHERE id = $1`, userID).Scan(&c.FullName, &c.Email, &c.Phone)
+	})
+	if err != nil {
 		return nil, fmt.Errorf("get customer contact error: %w", err)
 	}
 	return &c, nil
@@ -281,7 +284,7 @@ func (r *Repository) ListFleets(ctx context.Context) ([]FleetStatusItem, error) 
 		       COALESCE(lt.longitude, f.longitude),
 		       COALESCE(lt.recorded_at, f.last_location_updated_at)
 		FROM ambulance_fleets f
-		JOIN users u ON u.id = f.driver_id
+		JOIN ambulance_users u ON u.id = f.driver_id
 		LEFT JOIN LATERAL (
 			SELECT latitude, longitude, recorded_at
 			FROM ambulance_telemetry_locations t
@@ -370,7 +373,7 @@ func (r *Repository) GetRequestByID(ctx context.Context, id uuid.UUID) (*Request
 		       COALESCE(lt.latitude, f.latitude), COALESCE(lt.longitude, f.longitude)
 		FROM ambulance_requests ar
 		LEFT JOIN ambulance_fleets f ON f.id = ar.assigned_fleet_id
-		LEFT JOIN users u ON u.id = f.driver_id
+		LEFT JOIN ambulance_users u ON u.id = f.driver_id
 		LEFT JOIN LATERAL (
 			SELECT latitude, longitude
 			FROM ambulance_telemetry_locations t

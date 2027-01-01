@@ -139,6 +139,8 @@ Response (200 OK):
 ## 4. PATCH /api/v1/ambulance/requests/{id}/status
 Pengemudi memutasi status tahapan penjemputan darurat.
 
+Jika transisi ke `ARRIVED_HOSPITAL` perlu menghasilkan tagihan dan kontak pasien belum tersalin setelah menunggu paling lama 2 detik, API mengembalikan `503 SERVICE_UNAVAILABLE`. Status permintaan dan armada tidak berubah. Klien dapat mencoba lagi.
+
 Request Headers:
 ```text
 Content-Type: application/json

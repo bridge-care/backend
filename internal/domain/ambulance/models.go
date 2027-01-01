@@ -159,4 +159,5 @@ type TransitionResult struct {
 	PreviousStatus string
 	CurrentStatus  string
 	TotalFare      decimal.Decimal
+	contact        *CustomerContact
 }

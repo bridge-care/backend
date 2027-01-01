@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/bridge-care/backend/internal/platform/authz"
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/response"
 )
@@ -218,6 +219,8 @@ func parsePageLimit(rawPage string, rawLimit string) (int, int) {
 
 func handleCreateBookingError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, identitycopy.ErrNotReady):
+		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Patient contact is temporarily unavailable", nil)
 	case errors.Is(err, ErrSlotAlreadyLocked), errors.Is(err, ErrTooManyPendingBookings):
 		response.Error(w, http.StatusConflict, "SLOT_ALREADY_LOCKED", err.Error(), nil)
 	case errors.Is(err, ErrProviderNotFound), errors.Is(err, ErrServiceNotFound):

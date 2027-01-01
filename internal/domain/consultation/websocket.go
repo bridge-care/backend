@@ -16,14 +16,21 @@ import (
 	"github.com/bridge-care/backend/internal/platform/realtime"
 )
 
+type hubRegistration struct {
+	client *Client
+	ctx    context.Context
+}
+
 type Hub struct {
 	mu             sync.RWMutex
 	rooms          map[uuid.UUID]map[*Client]bool
 	subscribers    map[uuid.UUID]*redis.PubSub
-	register       chan *Client
+	register       chan hubRegistration
 	unregister     chan *Client
-	done           chan struct{}
-	stopOnce       sync.Once
+	ctx            context.Context
+	cancel         context.CancelFunc
+	runOnce        sync.Once
+	workers        sync.WaitGroup
 	service        *Service
 	broker         realtime.Broker
 	allowedOrigins []string
@@ -31,12 +38,14 @@ type Hub struct {
 }
 
 func NewHub(service *Service, broker realtime.Broker, allowedOrigins []string) *Hub {
+	ctx, cancel := context.WithCancel(context.Background())
 	h := &Hub{
 		rooms:          make(map[uuid.UUID]map[*Client]bool),
 		subscribers:    make(map[uuid.UUID]*redis.PubSub),
-		register:       make(chan *Client),
+		register:       make(chan hubRegistration),
 		unregister:     make(chan *Client, 64),
-		done:           make(chan struct{}),
+		ctx:            ctx,
+		cancel:         cancel,
 		service:        service,
 		broker:         broker,
 		allowedOrigins: allowedOrigins,
@@ -65,23 +74,38 @@ func isAllowedWSOrigin(origin string, allowed []string) bool {
 }
 
 func (h *Hub) Stop() {
-	h.stopOnce.Do(func() {
-		close(h.done)
-	})
+	h.cancel()
+	h.Run()
 }
 
 func (h *Hub) Run() {
-	for {
+	h.runOnce.Do(h.run)
+}
+
+func (h *Hub) run() {
+	for h.ctx.Err() == nil {
 		select {
-		case <-h.done:
-			h.shutdownRooms()
-			return
-		case client := <-h.register:
-			h.handleRegister(client)
+		case <-h.ctx.Done():
+		case reg := <-h.register:
+			h.handleRegister(reg.client)
+			h.startClient(reg)
 		case client := <-h.unregister:
 			h.handleUnregister(client)
 		}
 	}
+	h.shutdownRooms()
+	h.workers.Wait()
+}
+
+func (h *Hub) startClient(reg hubRegistration) {
+	h.workers.Go(reg.client.WritePump)
+	h.workers.Go(func() {
+		ctx, cancel := context.WithCancel(reg.ctx)
+		defer cancel()
+		stop := context.AfterFunc(h.ctx, cancel)
+		defer stop()
+		reg.client.ReadPump(ctx)
+	})
 }
 
 func (h *Hub) shutdownRooms() {
@@ -94,6 +118,7 @@ func (h *Hub) shutdownRooms() {
 	for cid, clients := range h.rooms {
 		for client := range clients {
 			client.closeSend()
+			_ = client.Conn.Close()
 		}
 		delete(h.rooms, cid)
 	}
@@ -106,7 +131,7 @@ func (h *Hub) handleRegister(client *Client) {
 		pubsub := h.subscribeRoomSync(client.ConsultationID)
 		if pubsub != nil {
 			h.subscribers[client.ConsultationID] = pubsub
-			go h.consumeRoomPubSub(client.ConsultationID, pubsub)
+			h.workers.Go(func() { h.consumeRoomPubSub(client.ConsultationID, pubsub) })
 		}
 	}
 	h.rooms[client.ConsultationID][client] = true
@@ -124,9 +149,9 @@ func (h *Hub) handleRegister(client *Client) {
 	h.mu.Unlock()
 
 	if hasPatient && hasDoctor {
-		go func(cid uuid.UUID) {
-			_ = h.service.EngageSession(context.Background(), cid)
-		}(client.ConsultationID)
+		h.workers.Go(func() {
+			_ = h.service.EngageSession(h.ctx, client.ConsultationID)
+		})
 	}
 }
 
@@ -136,6 +161,7 @@ func (h *Hub) handleUnregister(client *Client) {
 		if _, ok := clients[client]; ok {
 			delete(clients, client)
 			client.closeSend()
+			_ = client.Conn.Close()
 			if len(clients) == 0 {
 				delete(h.rooms, client.ConsultationID)
 				if pubsub, hasSub := h.subscribers[client.ConsultationID]; hasSub {
@@ -153,11 +179,11 @@ func (h *Hub) subscribeRoomSync(consultationID uuid.UUID) *redis.PubSub {
 		return nil
 	}
 	channelName := "consultation:channel:" + consultationID.String()
-	pubsub := h.broker.Subscribe(context.Background(), channelName)
+	pubsub := h.broker.Subscribe(h.ctx, channelName)
 	if pubsub == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(h.ctx, 2*time.Second)
 	defer cancel()
 	_, _ = pubsub.Receive(ctx)
 	return pubsub
@@ -219,7 +245,7 @@ func (h *Hub) broadcastToRoom(consultationID, senderID uuid.UUID, isTermination 
 func (h *Hub) requestUnregister(client *Client) {
 	select {
 	case h.unregister <- client:
-	case <-h.done:
+	case <-h.ctx.Done():
 	default:
 	}
 }
@@ -325,12 +351,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	select {
-	case h.register <- client:
-	case <-h.done:
+	case h.register <- hubRegistration{client: client, ctx: context.WithoutCancel(r.Context())}:
+	case <-h.ctx.Done():
 		_ = conn.Close()
 		return
 	}
 
-	go client.WritePump()
-	go client.ReadPump(context.WithoutCancel(r.Context()))
 }

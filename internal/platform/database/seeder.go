@@ -88,6 +88,9 @@ func SeedAll(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := seedAmbulanceResources(ctx, tx, ids, now); err != nil {
 		return err
 	}
+	if err := CopyIdentityBaseline(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 

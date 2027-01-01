@@ -13,42 +13,78 @@ import (
 	"github.com/bridge-care/backend/internal/platform/authz"
 )
 
+type transitionState struct {
+	status, code         string
+	patientID            uuid.UUID
+	fleetID, driverID    *uuid.UUID
+	pickupLat, pickupLon float64
+	estimatedDistance    *float64
+	createdAt            time.Time
+}
+
+func readTransition(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, id uuid.UUID, sub authz.Subject, nextStatus string, lock bool) (transitionState, error) {
+	query := `
+		SELECT ar.status::text, ar.request_code, ar.patient_id, ar.assigned_fleet_id, f.driver_id,
+		       ar.pickup_latitude, ar.pickup_longitude, ar.estimated_distance_km, ar.created_at
+		FROM ambulance_requests ar
+		LEFT JOIN ambulance_fleets f ON f.id = ar.assigned_fleet_id
+		WHERE ar.id = $1
+	`
+	if lock {
+		query += "FOR UPDATE OF ar"
+	}
+	var state transitionState
+	err := db.QueryRow(ctx, query, id).Scan(&state.status, &state.code, &state.patientID, &state.fleetID, &state.driverID,
+		&state.pickupLat, &state.pickupLon, &state.estimatedDistance, &state.createdAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if nextStatus == "ARRIVED_HOSPITAL" && sub.Role != "ADMIN" && sub.Role != "DISPATCHER" {
+			return state, authz.ErrAccessDenied
+		}
+		return state, ErrRequestNotFound
+	}
+	if err != nil {
+		return state, fmt.Errorf("read ambulance request for transition: %w", err)
+	}
+	if err := authorizeStatusTransition(sub, state.patientID, state.driverID, state.status, nextStatus); err != nil {
+		return state, err
+	}
+	if !isAllowedAmbulanceTransition(state.status, nextStatus) {
+		return state, ErrInvalidTransition
+	}
+	return state, nil
+}
+
 func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub authz.Subject, nextStatus string) (*TransitionResult, error) {
+	var patientID uuid.UUID
+	var contact *CustomerContact
+	if nextStatus == "ARRIVED_HOSPITAL" {
+		state, err := readTransition(ctx, r.pool, id, sub, nextStatus, false)
+		if err != nil {
+			return nil, err
+		}
+		patientID = state.patientID
+		contact, err = r.readCustomerContact(ctx, patientID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin status tx error: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var currentStatus, requestCode string
-	var patientID uuid.UUID
-	var fleetID, driverID *uuid.UUID
-	var pLat, pLon float64
-	var estDistKM *float64
-	var createdAt time.Time
-
-	err = tx.QueryRow(ctx, `
-		SELECT ar.status::text, ar.request_code, ar.patient_id, ar.assigned_fleet_id, f.driver_id,
-		       ar.pickup_latitude, ar.pickup_longitude, ar.estimated_distance_km, ar.created_at
-		FROM ambulance_requests ar
-		LEFT JOIN ambulance_fleets f ON f.id = ar.assigned_fleet_id
-		WHERE ar.id = $1
-		FOR UPDATE OF ar
-	`, id).Scan(&currentStatus, &requestCode, &patientID, &fleetID, &driverID, &pLat, &pLon, &estDistKM, &createdAt)
+	state, err := readTransition(ctx, tx, id, sub, nextStatus, true)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrRequestNotFound
-		}
-		return nil, fmt.Errorf("lock ambulance request error: %w", err)
-	}
-
-	if err := authorizeStatusTransition(sub, patientID, driverID, currentStatus, nextStatus); err != nil {
 		return nil, err
 	}
-	if !isAllowedAmbulanceTransition(currentStatus, nextStatus) {
+	if contact != nil && patientID != state.patientID {
 		return nil, ErrInvalidTransition
 	}
-	if currentStatus == "ARRIVED_HOSPITAL" && nextStatus == "COMPLETED" {
+	if state.status == "ARRIVED_HOSPITAL" && nextStatus == "COMPLETED" {
 		var settled bool
 		if err := tx.QueryRow(
 			ctx,
@@ -62,16 +98,18 @@ func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub a
 		}
 	}
 
-	if err := applyFleetLifecycleTx(ctx, tx, fleetID, nextStatus); err != nil {
-		return nil, err
-	}
-
 	totalFare := decimal.Zero
 	if nextStatus == "ARRIVED_HOSPITAL" {
-		totalFare, err = computePostServiceFareTx(ctx, tx, fleetID, createdAt, pLon, pLat, estDistKM)
+		totalFare, err = computePostServiceFareTx(ctx, tx, state.fleetID, state.createdAt, state.pickupLon, state.pickupLat, state.estimatedDistance)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := applyFleetLifecycleTx(ctx, tx, state.fleetID, nextStatus); err != nil {
+		return nil, err
+	}
+
+	if nextStatus == "ARRIVED_HOSPITAL" {
 		_, err = tx.Exec(ctx, `
 			UPDATE ambulance_requests
 			SET status = $1::ambulance_request_status_enum, total_fare = $2, updated_at = CURRENT_TIMESTAMP
@@ -93,12 +131,13 @@ func (r *Repository) TransitionStatusTx(ctx context.Context, id uuid.UUID, sub a
 	}
 	return &TransitionResult{
 		RequestID:      id,
-		RequestCode:    requestCode,
-		PatientID:      patientID,
-		FleetID:        fleetID,
-		PreviousStatus: currentStatus,
+		RequestCode:    state.code,
+		PatientID:      state.patientID,
+		FleetID:        state.fleetID,
+		PreviousStatus: state.status,
 		CurrentStatus:  nextStatus,
 		TotalFare:      totalFare,
+		contact:        contact,
 	}, nil
 }
 

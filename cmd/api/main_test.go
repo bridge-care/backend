@@ -4,15 +4,52 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/token"
+	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 )
+
+func TestServeWithGracefulShutdownReturnsBindError(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serveWithGracefulShutdown(t.Context(), host, port, http.NotFoundHandler()); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("expected address in use, got %v", err)
+	}
+}
+
+func TestServeWithGracefulShutdownReturnsNilOnStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := serveWithGracefulShutdown(ctx, "127.0.0.1", "0", http.NotFoundHandler()); err != nil {
+		t.Fatalf("expected normal shutdown, got %v", err)
+	}
+}
+
+func TestJWKSRouteIsPublic(t *testing.T) {
+	signer := tokentest.NewSigner(t)
+	r := buildRouter(&config.Config{}, nil, nil, &domainHandlers{publicKey: signer.PublicKey()})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, token.JWKSPath, nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "public, max-age=300" {
+		t.Fatalf("unexpected public JWKS response: %d %v", rec.Code, rec.Header())
+	}
+}
 
 func TestHealthHandlerHealthy(t *testing.T) {
 	h := newHealthHandler(

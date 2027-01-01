@@ -11,7 +11,7 @@ import (
 	"github.com/google/uuid"
 	goredis "github.com/redis/go-redis/v9"
 
-	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/token"
 )
 
 const (
@@ -108,7 +108,7 @@ func (s *Service) revokeTokenJTI(ctx context.Context, jti string, expiresAt *jwt
 func (s *Service) generateAccessToken(user *User) (string, int, error) {
 	expiresIn := s.config.JWTExpiryMinutes * 60
 	expiresAt := time.Now().Add(time.Duration(s.config.JWTExpiryMinutes) * time.Minute)
-	tokenStr, err := signUserJWT(user, "access", s.config.JWTSecret, expiresAt)
+	tokenStr, err := s.signUserJWT(user, token.Access, expiresAt)
 	if err != nil {
 		return "", 0, err
 	}
@@ -117,10 +117,10 @@ func (s *Service) generateAccessToken(user *User) (string, int, error) {
 
 func (s *Service) generateRefreshToken(user *User) (string, error) {
 	expiresAt := time.Now().Add(time.Duration(s.config.RefreshTokenExpiryDays) * 24 * time.Hour)
-	return signUserJWT(user, "refresh", s.config.JWTRefreshSecret, expiresAt)
+	return s.signUserJWT(user, token.Refresh, expiresAt)
 }
 
-func signUserJWT(user *User, tokenType string, secret string, expiresAt time.Time) (string, error) {
+func (s *Service) signUserJWT(user *User, tokenType string, expiresAt time.Time) (string, error) {
 	var providerIDStr *string
 	if user.ProviderID != nil {
 		val := user.ProviderID.String()
@@ -128,7 +128,7 @@ func signUserJWT(user *User, tokenType string, secret string, expiresAt time.Tim
 	}
 
 	now := time.Now().UTC()
-	claims := &middleware.UserClaims{
+	claims := token.Claims{
 		UserID:     user.ID.String(),
 		ProviderID: providerIDStr,
 		Email:      user.Email,
@@ -143,30 +143,9 @@ func signUserJWT(user *User, tokenType string, secret string, expiresAt time.Tim
 		},
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenStr, err := token.SignedString([]byte(secret))
+	tokenStr, err := s.signer.Sign(claims)
 	if err != nil {
 		return "", fmt.Errorf("sign %s token error: %w", tokenType, err)
 	}
 	return tokenStr, nil
-}
-
-func parseJWTWithSecret(tokenStr string, secret string, expectedType string) (*middleware.UserClaims, error) {
-	claims := &middleware.UserClaims{}
-	token, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-		}
-		return []byte(secret), nil
-	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
-	if err != nil || !token.Valid {
-		return nil, ErrInvalidToken
-	}
-	if expectedType != "" && claims.TokenType != expectedType {
-		return nil, ErrInvalidToken
-	}
-	if strings.TrimSpace(claims.ID) == "" {
-		return nil, ErrInvalidToken
-	}
-	return claims, nil
 }

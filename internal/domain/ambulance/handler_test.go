@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
@@ -22,26 +21,10 @@ import (
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/platform/token"
+	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 )
-
-func signAmbTestJWT(t *testing.T, secret, userID, role string) string {
-	t.Helper()
-	claims := &middleware.UserClaims{
-		UserID:    userID,
-		Role:      role,
-		TokenType: "access",
-		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        uuid.NewString(),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-		},
-	}
-	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
-	if err != nil {
-		t.Fatalf("sign jwt error: %v", err)
-	}
-	return tok
-}
 
 func doAmbHTTP(t *testing.T, r http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -70,7 +53,7 @@ func TestAmbulanceHandlerEndpointsIDORAndLiveWebSocket(t *testing.T) {
 		AllowedOrigins:    []string{"http://localhost:5173"},
 		MidtransServerKey: "amb-handler-test-key",
 	}
-	secret := "amb-handler-jwt-secret"
+	signer, verifier := tokentest.New(t)
 	broker := realtime.NewBroker(env.RedisClient)
 	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubAmbulanceSnap{})
 	svc := ambulance.NewService(ambulance.NewRepository(env.PGPool), env.RedisClient, paySvc, broker, cfg)
@@ -81,17 +64,17 @@ func TestAmbulanceHandlerEndpointsIDORAndLiveWebSocket(t *testing.T) {
 
 	r := chi.NewRouter()
 	r.Use(middleware.Logger)
-	ambulance.NewHandler(svc, hub).RegisterRoutes(r, middleware.Authenticate(secret))
+	ambulance.NewHandler(svc, hub).RegisterRoutes(r, middleware.Authenticate(verifier))
 
 	patientID := "60000000-0000-0000-0000-000000000006"
 	otherPatientID := uuid.NewString()
 	driver1ID := "40000000-0000-0000-0000-000000000004"
 	dispatcherID := "55000000-0000-0000-0000-000000000055"
 
-	patientTok := signAmbTestJWT(t, secret, patientID, "PATIENT")
-	otherTok := signAmbTestJWT(t, secret, otherPatientID, "PATIENT")
-	driver1Tok := signAmbTestJWT(t, secret, driver1ID, "AMBULANCE_DRIVER")
-	dispatcherTok := signAmbTestJWT(t, secret, dispatcherID, "DISPATCHER")
+	patientTok := tokentest.Access(t, signer, token.Claims{UserID: patientID, Role: "PATIENT"})
+	otherTok := tokentest.Access(t, signer, token.Claims{UserID: otherPatientID, Role: "PATIENT"})
+	driver1Tok := tokentest.Access(t, signer, token.Claims{UserID: driver1ID, Role: "AMBULANCE_DRIVER"})
+	dispatcherTok := tokentest.Access(t, signer, token.Claims{UserID: dispatcherID, Role: "DISPATCHER"})
 
 	createRec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/requests", ambulance.CreateAmbulanceRequest{
 		PickupAddress:   "Jl. Thamrin No. 5, Jakarta Pusat",
@@ -254,7 +237,7 @@ func TestAmbulanceHandlerEndpointsIDORAndLiveWebSocket(t *testing.T) {
 	if rec := doAmbHTTP(t, r, http.MethodPost, "/api/v1/ambulance/ws-ticket", "bad-json", dispatcherTok); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 bad ws-ticket JSON, got %d", rec.Code)
 	}
-	nurseTok := signAmbTestJWT(t, secret, uuid.NewString(), "NURSE")
+	nurseTok := tokentest.Access(t, signer, token.Claims{UserID: uuid.NewString(), Role: "NURSE"})
 	if rec := doAmbHTTP(t, r, http.MethodGet, "/api/v1/ambulance/requests", nil, nurseTok); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 unpermitted role GET /requests, got %d", rec.Code)
 	}

@@ -15,6 +15,9 @@ func main() {
 	if strings.EqualFold(strings.TrimSpace(cfg.AppEnv), "production") {
 		log.Fatalf("refusing to run database seeder in production environment")
 	}
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("invalid seeder configuration: %v", err)
+	}
 	defaultPwd := strings.TrimSpace(os.Getenv("USER_DEFAULT_PASSWORD"))
 	if len(defaultPwd) < 8 || len(defaultPwd) > 72 {
 		log.Fatalf("USER_DEFAULT_PASSWORD must be configured with length 8-72 bytes before running seeder")

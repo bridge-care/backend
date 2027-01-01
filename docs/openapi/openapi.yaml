@@ -112,6 +112,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
+    PatientContactUnavailable:
+      description: Kontak pasien belum tersalin. Kode galat `SERVICE_UNAVAILABLE`. Permintaan yang gagal tidak membuat pesanan atau mengubah status. Klien dapat mencoba lagi.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
     RateLimitError:
       description: Batas kuota permintaan terlampaui.
       headers:
@@ -1356,6 +1362,52 @@ components:
           type: string
           format: date-time
 paths:
+  /.well-known/jwks.json:
+    get:
+      operationId: getJSONWebKeySet
+      tags: [Auth]
+      summary: Ambil kunci publik untuk verifikasi JWT
+      security: []
+      responses:
+        '200':
+          description: Daftar kunci publik Ed25519. Tidak memuat kunci privat.
+          headers:
+            Cache-Control:
+              description: Cache publik selama 300 detik.
+              schema:
+                type: string
+                enum: ['public, max-age=300']
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      required: [kty, crv, use, alg, kid, x]
+                      additionalProperties: false
+                      properties:
+                        kty:
+                          type: string
+                          enum: [OKP]
+                        crv:
+                          type: string
+                          enum: [Ed25519]
+                        use:
+                          type: string
+                          enum: [sig]
+                        alg:
+                          type: string
+                          enum: [EdDSA]
+                        kid:
+                          type: string
+                          description: Identitas kunci dalam base64url tanpa padding.
+                        x:
+                          type: string
+                          description: Kunci publik dalam base64url tanpa padding.
   /api/v1/health:
     get:
       tags: [System]
@@ -1786,6 +1838,8 @@ paths:
           $ref: '#/components/responses/ConflictError'
         '422':
           $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/PatientContactUnavailable'
   /api/v1/bookings/{id}:
     get:
       tags: [Booking]
@@ -2114,6 +2168,8 @@ paths:
           $ref: '#/components/responses/ConflictError'
         '422':
           $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/PatientContactUnavailable'
   /api/v1/consultations/{id}/ice-servers:
     get:
       tags: [Consultation]
@@ -2436,6 +2492,8 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '422':
           $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/PatientContactUnavailable'
   /api/v1/ambulance/fleets:
     get:
       tags: [Ambulance]

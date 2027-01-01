@@ -24,9 +24,12 @@ Proyek ini ditujukan untuk pembelajaran dan portofolio. Pemisahan layanan dipili
 4. Event ditulis ke tabel `outbox` dalam transaksi yang sama dengan perubahan datanya. Panggil `Append` setelah semua perubahan pada agregat selesai. Kunci transaksi per agregat memastikan `seq` mengikuti urutan commit. Transaksi yang menyentuh beberapa agregat harus mengambil kunci agregat dalam urutan tetap untuk mencegah deadlock. Saat pindah ke database per layanan, lanjutkan sequence `outbox` dari nilai lama, jangan mulai lagi dari 1. Satu relay aktif mengirimkan event, dijaga advisory lock PostgreSQL.
 5. Penerima mencatat ID event di tabel `inbox` dalam transaksi yang sama dengan perubahannya, sehingga event yang terkirim ulang tidak diproses dua kali.
 6. Jika pemrosesan gagal 10 kali, penerima mencatat event di `dead_events` dan `inbox` dalam satu transaksi. Untuk memproses ulang, operator harus menghapus kedua baris untuk pasangan `consumer` dan `event_id` dalam satu transaksi sebelum menjalankan perintah `republish`. Relay tetap mencoba menerbitkan event yang gagal dikirim. Saat koneksi broker putus, relay tidak menambah jumlah percobaan.
-7. Subjek event berformat `bridgecare.<layanan>.<event>.v1`. Data medis dilarang masuk event. Data kontak identity disimpan paling lama 7 hari sejak `occurred_at`.
+7. Subjek event berformat `bridgecare.<layanan>.<event>.v1`. Data medis dilarang masuk event. Batas 7 hari sejak `occurred_at` berlaku untuk data kontak di penyimpanan event. Tabel salinan menyimpan keadaan kontak yang dipakai dalam operasi domain.
 8. Bila alamat NATS kosong, relay meneruskan event langsung ke penerima dalam proses yang sama. Dengan cara ini monolith tetap berjalan selama peralihan.
 9. Konteks trace OpenTelemetry ikut disimpan bersama event, sehingga satu alur dapat ditelusuri lintas layanan.
+10. Identity menandatangani token akses dan refresh dengan satu kunci Ed25519 (`EdDSA`). Layanan lain memverifikasi token lewat kunci publik di `GET /.well-known/jwks.json` tanpa memiliki kunci privat. API yang masih berjalan sebagai monolith memverifikasi dengan kunci publik lokal. Token HS256 lama tidak diterima.
+11. Identity menerbitkan `identity.user_changed`, `identity.provider_changed`, dan `identity.file_uploaded` dari transaksi perubahan sumber. Payload berisi keadaan terakhir untuk baris tersebut. Payload tidak memuat profil pasien, alamat, data medis, nomor SIP, atau URL dokumen.
+12. Konsumen mengisi `booking_users`, `booking_providers`, `consultation_users`, `consultation_providers`, `consultation_files`, dan `ambulance_users`. Versi event harus lebih tinggi dari versi di salinan. Migrasi `000012` mengisi salinan memakai batas sequence `outbox` saat tabel sumber dikunci, atau 0 jika sequence belum pernah dipakai. Verifikasi nakes dan metrik admin masih membaca tabel asal sampai B4; FK lama tetap sampai B5.
 
 ### Retensi dan pemulihan
 
@@ -37,11 +40,11 @@ Proyek ini ditujukan untuk pembelajaran dan portofolio. Pemisahan layanan dipili
 ## Konsekuensi
 
 - Pembayaran lunas dan konfirmasi pesanan tidak lagi terjadi dalam satu transaksi. Ada jeda singkat, dan kegagalan konfirmasi ditangani lewat refund.
-- Salinan data dapat tertinggal dari pemiliknya. Penerima membandingkan versi event agar data lama tidak menimpa data baru.
+- Salinan data dapat tertinggal dari pemiliknya. Penerima membandingkan versi event agar data lama tidak menimpa data baru. Booking dan konsultasi dapat terlambat melihat pencabutan verifikasi nakes hingga event diproses, dan jeda ini diterima.
 - Urutan event tidak dijamin ketika terjadi percobaan ulang, sehingga penerima tidak boleh bergantung pada urutan kedatangan.
 - Operasi bertambah: broker, tujuh proses, tujuh database, dan pelacakan terdistribusi.
 - PostgreSQL, Redis, dan NATS masing-masing tetap satu server dan menjadi titik gagal bersama. Risiko ini diterima untuk lingkungan lokal.
 
 ## Status Implementasi
 
-Fondasi event berada di `internal/platform/events/`, pelacakan di `internal/platform/tracing/`, dan tabelnya pada migrasi `000011_create_event_tables`. Domain belum memakai fondasi ini, dan API masih berjalan sebagai monolith.
+API masih berjalan sebagai monolith. Identity sudah memakai fondasi event di `internal/platform/events/` dan migrasi `000011_create_event_tables`. Relay API mengisi tabel salinan saat `NATS_URL` kosong maupun saat broker dikonfigurasi. Worker tidak menjalankan relay. `cmd/republish` membaca keadaan identity saat ini dan menerbitkan event baru untuk memulihkan salinan; perintah ini tidak mengirim ulang event lama.

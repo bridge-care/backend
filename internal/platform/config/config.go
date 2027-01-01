@@ -14,8 +14,9 @@ type Config struct {
 	CookieSecure            bool
 	DatabaseURL             string
 	RedisURL                string
-	JWTSecret               string
-	JWTRefreshSecret        string
+	NATSURL                 string
+	OTLPTracesEndpoint      string
+	JWTSigningKey           string
 	JWTExpiryMinutes        int
 	RefreshTokenExpiryDays  int
 	MidtransServerKey       string
@@ -52,8 +53,10 @@ func loadCoreAndNetwork(cfg *Config) {
 	cfg.HTTPPort = envOrDefault("HTTP_PORT", "28480")
 	cfg.SwaggerEnabled = envBoolOrDefault("SWAGGER_ENABLED", envLower == "development")
 	cfg.CookieSecure = envBoolOrDefault("COOKIE_SECURE", envLower != "development" && envLower != "test")
-	cfg.DatabaseURL = envOrDefault("DATABASE_URL", "postgres://bridgecare_user:bridgecare_password@127.0.0.1:28482/bridgecare_db?sslmode=disable")
+	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	cfg.RedisURL = envOrDefault("REDIS_URL", "redis://127.0.0.1:28483/0")
+	cfg.NATSURL = strings.TrimSpace(os.Getenv("NATS_URL"))
+	cfg.OTLPTracesEndpoint = strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
 	cfg.UploadsDir = envOrDefault("UPLOADS_DIR", "./uploads")
 
 	originsStr := os.Getenv("CORS_ALLOWED_ORIGINS")
@@ -71,8 +74,7 @@ func loadCoreAndNetwork(cfg *Config) {
 }
 
 func loadAuthConfig(cfg *Config) {
-	cfg.JWTSecret = envOrDefault("JWT_SECRET", defaultDevJWTSecret)
-	cfg.JWTRefreshSecret = envOrDefault("JWT_REFRESH_SECRET", defaultDevJWTRefreshSecret)
+	cfg.JWTSigningKey = os.Getenv("JWT_SIGNING_KEY")
 	cfg.JWTExpiryMinutes = envIntOrDefault("JWT_EXPIRY_MINUTES", 15)
 	cfg.RefreshTokenExpiryDays = envIntOrDefault("REFRESH_TOKEN_EXPIRY_DAYS", 7)
 }

@@ -1,5 +1,11 @@
 # Kontrak API: Autentikasi & Identitas
 
+Token akses dan refresh ditandatangani dengan kunci Ed25519 yang sama (`alg: EdDSA`). Header `kid` memilih kunci publik. Verifikasi mewajibkan `exp`, `iss: bridgecare-identity`, dan `jti`. Token dengan `token_type: refresh` tidak dapat dipakai sebagai token akses, dan token dengan `token_type: access` tidak dapat dipakai untuk refresh. Token HS256 lama ditolak. Pencabutan sesi tetap memakai Redis.
+
+## GET /.well-known/jwks.json
+
+Endpoint publik tanpa autentikasi. Respons `200 OK` bertipe `application/json` dengan header `Cache-Control: public, max-age=300`. Isi respons adalah objek `keys` berisi daftar kunci publik, tanpa envelope API. Setiap kunci memuat `kty: OKP`, `crv: Ed25519`, `use: sig`, `alg: EdDSA`, `kid`, dan `x`. Nilai `kid` adalah 16 byte pertama SHA-256 dari kunci publik, dan `x` adalah byte kunci publik. Keduanya dikodekan dengan base64url tanpa padding. Respons tidak memuat seed atau kunci privat.
+
 ## 1. POST /api/v1/auth/register/patient
 Mendaftarkan akun pasien baru dan menginisiasi profil kesehatan dasar secara atomik. Peran akun dikunci menjadi `PATIENT`.
 

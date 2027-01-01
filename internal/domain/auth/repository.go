@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
+
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 )
 
 type Repository struct {
@@ -98,6 +100,9 @@ func (r *Repository) CreatePatientTx(ctx context.Context, u *User, p *profileIns
 	if err := insertProfileRow(ctx, tx, u.ID, p, u.CreatedAt); err != nil {
 		return err
 	}
+	if err := identitycopy.AppendUser(ctx, tx, u.ID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -133,6 +138,12 @@ func (r *Repository) CreateProviderTx(ctx context.Context, u *User, prov *provid
 			return ErrUserAlreadyExists
 		}
 		return fmt.Errorf("insert healthcare_provider error: %w", err)
+	}
+	if err := identitycopy.AppendUser(ctx, tx, u.ID); err != nil {
+		return err
+	}
+	if err := identitycopy.AppendProvider(ctx, tx, prov.ID); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -261,6 +272,9 @@ func (r *Repository) UpdateProfileTx(ctx context.Context, userID uuid.UUID, prov
 		_ = tx.Rollback(ctx)
 	}()
 
+	if err := identitycopy.LockUser(ctx, tx, userID); err != nil {
+		return false, fmt.Errorf("lock profile user: %w", err)
+	}
 	if err := updateUserContactTx(ctx, tx, userID, req); err != nil {
 		return false, err
 	}
@@ -271,6 +285,14 @@ func (r *Repository) UpdateProfileTx(ctx context.Context, userID uuid.UUID, prov
 	if providerID != nil {
 		credentialChanged, err = updateProviderFieldsTx(ctx, tx, *providerID, req)
 		if err != nil {
+			return false, err
+		}
+	}
+	if err := identitycopy.AppendUser(ctx, tx, userID); err != nil {
+		return false, err
+	}
+	if providerID != nil {
+		if err := identitycopy.AppendProvider(ctx, tx, *providerID); err != nil {
 			return false, err
 		}
 	}
@@ -337,7 +359,7 @@ func updateProviderFieldsTx(ctx context.Context, tx pgx.Tx, providerID uuid.UUID
 	var currentlyVerified bool
 	if err := tx.QueryRow(
 		ctx,
-		"SELECT specialization, str_document_url, sip_document_url, is_verified FROM healthcare_providers WHERE id = $1 FOR UPDATE",
+		"SELECT specialization, str_document_url, sip_document_url, is_verified FROM healthcare_providers WHERE id = $1 FOR NO KEY UPDATE",
 		providerID,
 	).Scan(&currentSpec, &currentSTR, &currentSIP, &currentlyVerified); err != nil {
 		return false, fmt.Errorf("lock provider profile error: %w", err)

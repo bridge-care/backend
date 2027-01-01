@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"net"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/notification"
@@ -34,6 +36,8 @@ import (
 	"github.com/bridge-care/backend/internal/platform/redis"
 	"github.com/bridge-care/backend/internal/platform/response"
 	"github.com/bridge-care/backend/internal/platform/storage"
+	"github.com/bridge-care/backend/internal/platform/token"
+	"github.com/bridge-care/backend/internal/platform/tracing"
 )
 
 const appVersion = "0.1.0"
@@ -41,6 +45,7 @@ const appVersion = "0.1.0"
 type domainHandlers struct {
 	auth         *auth.Handler
 	authChecker  middleware.TokenRevocationChecker
+	publicKey    ed25519.PublicKey
 	booking      *booking.Handler
 	consultation *consultation.Handler
 	ambulance    *ambulance.Handler
@@ -50,56 +55,94 @@ type domainHandlers struct {
 }
 
 func main() {
+	if err := run(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	decimal.MarshalJSONWithoutQuotes = true
 	cfg := config.Load()
 	logger.Setup(cfg.AppEnv)
 	if err := cfg.Validate(); err != nil {
 		logger.Error("invalid application configuration", "error", err.Error())
-		os.Exit(1)
+		return err
+	}
+
+	signer, err := token.NewSigner(cfg.JWTSigningKey, cfg.IsDevOrTest())
+	if err != nil {
+		logger.Error("invalid JWT signing configuration", "error", err.Error())
+		return err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	pgPool, redisClient := initDependencies(ctx, cfg)
-	defer pgPool.Close()
+	stopTracing, err := tracing.Setup(ctx, "bridgecare-api", cfg.OTLPTracesEndpoint)
+	if err != nil {
+		logger.Error("tracing initialization failed")
+		return err
+	}
 	defer func() {
-		if err := redisClient.Close(); err != nil {
-			logger.Warn("redis close error", "error", err.Error())
+		stopCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if err := stopTracing(stopCtx); err != nil {
+			logger.Warn("tracing shutdown failed")
 		}
 	}()
 
-	handlers := wireDomains(ctx, cfg, pgPool, redisClient)
+	pgPool, redisClient, err := initDependencies(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pgPool.Close()
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			logger.Warn("redis close error")
+		}
+	}()
+
+	stopEvents, err := identitycopy.Start(ctx, pgPool, cfg.NATSURL)
+	if err != nil {
+		logger.Error("identity events initialization failed")
+		return err
+	}
+	defer stopEvents()
+
+	handlers, stopHubs := wireDomains(ctx, cfg, pgPool, redisClient, signer)
+	defer stopHubs()
 	router := buildRouter(cfg, pgPool, redisClient, handlers)
-	serveWithGracefulShutdown(cfg.HTTPHost, cfg.HTTPPort, router)
+	stopCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serveWithGracefulShutdown(stopCtx, cfg.HTTPHost, cfg.HTTPPort, router)
 }
 
-func initDependencies(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, *goredis.Client) {
+func initDependencies(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, *goredis.Client, error) {
 	pgPool, err := database.NewPostgresPool(ctx, cfg.DatabaseURL)
 	if err != nil {
-		logger.Error("postgres initialization failed", "error", err.Error())
-		os.Exit(1)
+		logger.Error("postgres initialization failed")
+		return nil, nil, err
 	}
 	logger.Info("postgres connection pool initialized successfully")
 
 	if migErr := database.RunMigrations(ctx, pgPool, "migrations"); migErr != nil {
 		pgPool.Close()
-		logger.Error("database migrations failed", "error", migErr.Error())
-		os.Exit(1)
+		logger.Error("database migrations failed")
+		return nil, nil, migErr
 	}
 	logger.Info("database migrations applied successfully")
 
 	redisClient, err := redis.NewRedisClient(ctx, cfg.RedisURL)
 	if err != nil {
 		pgPool.Close()
-		logger.Error("redis initialization failed", "error", err.Error())
-		os.Exit(1)
+		logger.Error("redis initialization failed")
+		return nil, nil, err
 	}
 	logger.Info("redis client initialized successfully")
-	return pgPool, redisClient
+	return pgPool, redisClient, nil
 }
 
-func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client) *domainHandlers {
+func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, signer *token.Signer) (*domainHandlers, func()) {
 	auditService := audit.NewAuditService(pgPool)
 	_ = notification.NewNotificationService(ctx, notification.Config{
 		FirebaseCredentialsFile: cfg.FirebaseCredentialsFile,
@@ -113,7 +156,7 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 
 	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/api/v1/uploads", 5*1024*1024)
 	storageRepo := storage.NewRepository(pgPool)
-	authService := auth.NewService(auth.NewRepository(pgPool), cfg, redisClient)
+	authService := auth.NewService(auth.NewRepository(pgPool), cfg, redisClient, signer)
 	authService.SetAuditLogger(auditService)
 	authService.SetFileOwnershipChecker(storageRepo)
 	paymentService := payment.NewService(payment.NewRepository(pgPool), cfg, redisClient)
@@ -123,7 +166,6 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	broker := realtime.NewBroker(redisClient)
 	consultationService := consultation.NewService(consultation.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
 	consultationService.SetAuditLogger(auditService)
-	consultationService.SetFileOwnershipChecker(storageRepo)
 	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
 	go wsHub.Run()
 	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, paymentService, broker, cfg)
@@ -134,15 +176,19 @@ func wireDomains(ctx context.Context, cfg *config.Config, pgPool *pgxpool.Pool, 
 	adminService.SetTokenRevoker(authService, time.Duration(cfg.RefreshTokenExpiryDays)*24*time.Hour)
 
 	return &domainHandlers{
-		auth:         auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
-		authChecker:  authService,
-		booking:      booking.NewHandler(bookingService),
-		consultation: consultation.NewHandler(consultationService, wsHub),
-		ambulance:    ambulance.NewHandler(ambulanceService, ambHub),
-		payment:      payment.NewHandler(paymentService),
-		storage:      storage.NewHandler(fileStorage, storageRepo),
-		admin:        admin.NewHandler(adminService),
-	}
+			auth:         auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
+			authChecker:  authService,
+			publicKey:    signer.PublicKey(),
+			booking:      booking.NewHandler(bookingService),
+			consultation: consultation.NewHandler(consultationService, wsHub),
+			ambulance:    ambulance.NewHandler(ambulanceService, ambHub),
+			payment:      payment.NewHandler(paymentService),
+			storage:      storage.NewHandler(fileStorage, storageRepo),
+			admin:        admin.NewHandler(adminService),
+		}, func() {
+			wsHub.Stop()
+			ambHub.Stop()
+		}
 }
 
 func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, h *domainHandlers) *chi.Mux {
@@ -182,7 +228,8 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		return r
 	}
 
-	baseAuthMW := middleware.Authenticate(cfg.JWTSecret, h.authChecker)
+	r.Get(token.JWKSPath, token.NewJWKSHandler(h.publicKey))
+	baseAuthMW := middleware.Authenticate(token.NewLocalVerifier(h.publicKey), h.authChecker)
 	authMiddleware := withAuthAndIdempotency(baseAuthMW, middleware.Idempotency(redisClient, 24*time.Hour))
 	if h.auth != nil {
 		h.auth.RegisterRoutes(r, baseAuthMW)
@@ -313,8 +360,13 @@ func resolveOpenAPIPath() string {
 	return ""
 }
 
-func serveWithGracefulShutdown(host, port string, handler http.Handler) {
+func serveWithGracefulShutdown(ctx context.Context, host, port string, handler http.Handler) error {
 	addr := net.JoinHostPort(host, port)
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		logger.Error("listen and serve error", "error", err.Error())
+		return err
+	}
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
@@ -324,24 +376,30 @@ func serveWithGracefulShutdown(host, port string, handler http.Handler) {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	stopChan := make(chan os.Signal, 1)
-	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
+	listenDone := make(chan error, 1)
+	logger.Info("bridge care HTTP server listening", "addr", addr)
+	go func() { listenDone <- server.Serve(listener) }()
 
-	go func() {
-		logger.Info("bridge care HTTP server listening", "addr", addr)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Error("listen and serve error", "error", err.Error())
-		}
-	}()
-
-	<-stopChan
+	var serveErr error
+	select {
+	case serveErr = <-listenDone:
+	case <-ctx.Done():
+	}
 	logger.Info("shutting down bridge care HTTP server...")
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
-
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("server forced to shutdown", "error", err.Error())
+		_ = server.Close()
+	}
+	if serveErr == nil {
+		serveErr = <-listenDone
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		logger.Error("listen and serve error", "error", serveErr.Error())
+		return serveErr
 	}
 	logger.Info("bridge care HTTP server exited gracefully")
+	return nil
 }

@@ -10,36 +10,19 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/admin"
+	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/token"
+	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/identitytest"
 )
-
-func signAdminJWT(t *testing.T, secret, userID, email, role string) string {
-	t.Helper()
-	claims := &middleware.UserClaims{
-		UserID:     userID,
-		Email:      email,
-		Role:       role,
-		IsVerified: true,
-		TokenType:  "access",
-		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        uuid.NewString(),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-		},
-	}
-	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
-	if err != nil {
-		t.Fatalf("sign admin jwt error: %v", err)
-	}
-	return tok
-}
 
 func doAdminHTTP(t *testing.T, r http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -71,14 +54,14 @@ func setupAdminRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, string, st
 	if err := database.SeedAll(context.Background(), env.PGPool); err != nil {
 		t.Fatalf("seed admin test db error: %v", err)
 	}
-	secret := "admin-domain-test-secret-32-chars"
+	signer, verifier := tokentest.New(t)
 	auditSvc := audit.NewAuditService(env.PGPool)
 	svc := admin.NewService(admin.NewRepository(env.PGPool), auditSvc)
 	svc.SetTokenRevoker(&stubTokenRevoker{}, 24*time.Hour)
 	r := chi.NewRouter()
-	admin.NewHandler(svc).RegisterRoutes(r, middleware.Authenticate(secret))
-	adminTok := signAdminJWT(t, secret, "10000000-0000-0000-0000-000000000001", "admin@bridgecare.id", "ADMIN")
-	patientTok := signAdminJWT(t, secret, "60000000-0000-0000-0000-000000000006", "sarah.santoso@bridgecare.id", "PATIENT")
+	admin.NewHandler(svc).RegisterRoutes(r, middleware.Authenticate(verifier))
+	adminTok := tokentest.Access(t, signer, token.Claims{UserID: "10000000-0000-0000-0000-000000000001", Email: "admin@bridgecare.id", Role: "ADMIN", IsVerified: true})
+	patientTok := tokentest.Access(t, signer, token.Claims{UserID: "60000000-0000-0000-0000-000000000006", Email: "sarah.santoso@bridgecare.id", Role: "PATIENT", IsVerified: true})
 	return r, adminTok, patientTok, auditSvc
 }
 
@@ -103,6 +86,7 @@ func TestCursorRoundTripAndValidation(t *testing.T) {
 func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	r, adminTok, patientTok, _ := setupAdminRouter(t, env)
+	identitytest.StartRelay(t, env)
 	ctx := context.Background()
 
 	recDeny := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/providers", nil, patientTok)
@@ -130,6 +114,18 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 	if recVerify.Code != http.StatusOK {
 		t.Fatalf("expected 200 verify provider, got %d body=%s", recVerify.Code, recVerify.Body.String())
 	}
+
+	providerID := uuid.MustParse(unverifiedID)
+	bookingRepo := booking.NewRepository(env.PGPool)
+	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
+		providers, _, err := bookingRepo.ListProviders(ctx, "NURSE", "", 1, 100)
+		for _, provider := range providers {
+			if provider.ProviderID == providerID {
+				return true, nil
+			}
+		}
+		return false, err
+	})
 
 	recSvcList := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/services", nil, adminTok)
 	if recSvcList.Code != http.StatusOK {
@@ -179,6 +175,8 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("insert test driver user error: %v", err)
 	}
+
+	testutil.CopyIdentityFixtures(t, env)
 
 	lat, lon := -6.22, 106.82
 	recFleetCreate := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/fleets", admin.CreateFleetRequest{
