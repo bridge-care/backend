@@ -8,9 +8,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
-	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/services/ambulance"
 )
 
 func arriveB7Ambulance(t *testing.T, f b7Fixture, patient, admin string) ambulance.UpdateStatusResponse {

@@ -3,6 +3,7 @@ package identitycopy
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,9 +48,12 @@ func consumers() []consumer {
 	}
 }
 
-func Subscriptions() []events.Subscription {
+func Subscriptions(only ...string) []events.Subscription {
 	var subscriptions []events.Subscription
 	for _, c := range consumers() {
+		if len(only) > 0 && !slices.Contains(only, c.name) {
+			continue
+		}
 		names := make([]string, 0, len(c.projections))
 		for _, p := range c.projections {
 			names = append(names, p.event)

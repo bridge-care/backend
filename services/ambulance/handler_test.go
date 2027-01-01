@@ -14,7 +14,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
-	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
@@ -23,6 +22,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
+	"github.com/bridge-care/backend/services/ambulance"
 )
 
 func doAmbHTTP(t *testing.T, r http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {

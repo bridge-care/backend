@@ -27,15 +27,25 @@ func (tokens PaymentTokens) validate(allowEmpty bool) error {
 		if allowEmpty && token == "" {
 			continue
 		}
-		if token == "" || len(token) > 256 || seen[token] {
-			return errors.New("payment caller tokens must be non-empty, distinct and at most 256 bytes")
+		if seen[token] {
+			return errors.New("payment caller tokens must be distinct")
 		}
-		for _, char := range token {
-			if char < '!' || char > '~' {
-				return errors.New("payment caller tokens must contain visible ASCII only")
-			}
+		if err := validatePaymentCallerToken(token, allowEmpty); err != nil {
+			return err
 		}
 		seen[token] = true
+	}
+	return nil
+}
+
+func validatePaymentCallerToken(token string, allowEmpty bool) error {
+	if (!allowEmpty && token == "") || len(token) > 256 {
+		return errors.New("payment caller token must be non-empty and at most 256 bytes")
+	}
+	for _, char := range token {
+		if char < '!' || char > '~' {
+			return errors.New("payment caller token must contain visible ASCII only")
+		}
 	}
 	return nil
 }

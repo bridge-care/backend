@@ -21,11 +21,19 @@ import (
 
 func TestServiceSchemasMatchOwnedTables(t *testing.T) {
 	mono := testutil.SetupIsolatedTestEnv(t)
-	for _, name := range []string{"notification", "reporting", "payment"} {
+	for _, name := range []string{"notification", "reporting", "payment", "ambulance"} {
 		t.Run(name, func(t *testing.T) {
 			pool := openServiceDatabase(t, mono, name)
 			tables := strings.Fields(tableOwners[name] + " " + tableOwners["shared"])
-			got := schemaRows(t, pool, `SELECT tablename::text FROM pg_tables WHERE schemaname='public' ORDER BY 1`, nil)
+			got := schemaRows(t, pool, `SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='public' AND c.relkind IN ('r','p')
+ AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.refclassid='pg_extension'::regclass AND d.deptype='e') ORDER BY 1`, nil)
+			if name == "ambulance" {
+				extensions := schemaRows(t, pool, `SELECT extname::text FROM pg_extension ORDER BY extname`, nil)
+				if want := []string{"plpgsql", "postgis", "uuid-ossp"}; !reflect.DeepEqual(want, extensions) {
+					t.Errorf("unexpected extensions: got %v, want %v", extensions, want)
+				}
+			}
 			if len(got) != len(tables) {
 				t.Errorf("unexpected tables: %v", got)
 			}
@@ -56,7 +64,12 @@ func createServiceTestDatabase(t *testing.T, mono *testutil.TestEnv, name string
 	return pool
 }
 
-var serviceMigrations = map[string]fs.FS{"notification": notification.Migrations(), "reporting": reporting.Migrations(), "payment": os.DirFS(filepath.Join(testutil.BackendRoot(), "services/payment/migrations"))}
+var serviceMigrations = map[string]fs.FS{
+	"notification": notification.Migrations(),
+	"reporting":    reporting.Migrations(),
+	"payment":      os.DirFS(filepath.Join(testutil.BackendRoot(), "services/payment/migrations")),
+	"ambulance":    os.DirFS(filepath.Join(testutil.BackendRoot(), "services/ambulance/migrations")),
+}
 
 var schemaQueries = map[string]string{
 	"columns": `SELECT jsonb_build_array(a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, a.attidentity, a.attgenerated, pg_get_expr(d.adbin,d.adrelid))::text

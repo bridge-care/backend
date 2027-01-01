@@ -220,7 +220,7 @@ func (h *Hub) broadcastToScope(scope string, clientMessage []byte) {
 			messageType: websocket.TextMessage,
 			payload:     clientMessage,
 		}) {
-			h.requestUnregister(client)
+			h.handleUnregister(client)
 		}
 	}
 }
@@ -229,7 +229,6 @@ func (h *Hub) requestUnregister(client *Client) {
 	select {
 	case h.unregister <- client:
 	case <-h.ctx.Done():
-	default:
 	}
 }
 

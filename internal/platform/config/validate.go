@@ -19,9 +19,8 @@ func (c *Config) Validate() error {
 		return errors.New("DATABASE_URL must be configured")
 	}
 	if c.PaymentGRPCAddr != "" {
-		host, port, err := net.SplitHostPort(c.PaymentGRPCAddr)
-		if err != nil || host == "" || !validPaymentPort(port) || strings.ContainsAny(host, "@/?# \t\r\n") {
-			return errors.New("PAYMENT_GRPC_ADDR must be a host and port")
+		if err := validatePaymentAddress(c.PaymentGRPCAddr); err != nil {
+			return err
 		}
 		if c.NATSURL == "" {
 			return errors.New("NATS_URL must be configured with PAYMENT_GRPC_ADDR")
@@ -30,6 +29,18 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	return c.validateAllowedOrigins()
+}
+
+func validatePaymentAddress(address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" || !validPaymentPort(port) || strings.ContainsAny(host, "@/?# \t\r\n") {
+		return errors.New("PAYMENT_GRPC_ADDR must be a host and port")
+	}
+	return nil
+}
+
+func (c *Config) validateAllowedOrigins() error {
 	if c.IsDevOrTest() {
 		return nil
 	}

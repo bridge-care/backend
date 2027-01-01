@@ -11,11 +11,11 @@ import (
 	"github.com/google/uuid"
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
-	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
+	"github.com/bridge-care/backend/services/ambulance"
 )
 
 type recoveringGateway struct{ calls atomic.Int32 }

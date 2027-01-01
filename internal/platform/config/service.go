@@ -40,6 +40,10 @@ func LoadService(name, defaultPort string) (*Config, error) {
 				return nil, err
 			}
 		}
+	case "ambulance":
+		if err := loadAmbulanceServiceConfig(cfg); err != nil {
+			return nil, err
+		}
 	default:
 		return nil, errors.New("unknown service")
 	}

@@ -65,7 +65,10 @@ func loadCoreAndNetwork(cfg *Config) {
 	cfg.NATSURL = strings.TrimSpace(os.Getenv("NATS_URL"))
 	cfg.OTLPTracesEndpoint = strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
 	cfg.UploadsDir = envOrDefault("UPLOADS_DIR", "./uploads")
+	loadAllowedOrigins(cfg)
+}
 
+func loadAllowedOrigins(cfg *Config) {
 	originsStr := os.Getenv("CORS_ALLOWED_ORIGINS")
 	if originsStr != "" {
 		cfg.AllowedOrigins = splitCommaTrimmed(originsStr)

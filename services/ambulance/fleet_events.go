@@ -8,7 +8,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bridge-care/backend/internal/platform/events"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
+
+func RepublishOrders(ctx context.Context, pool *pgxpool.Pool) error {
+	return ordersaga.Ambulance.Republish(ctx, pool)
+}
 
 func RepublishFleets(ctx context.Context, pool *pgxpool.Pool) error {
 	return events.RepublishRows(ctx, pool, "ambulance_fleets", func(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {

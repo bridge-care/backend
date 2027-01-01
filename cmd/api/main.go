@@ -17,7 +17,6 @@ import (
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
-	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
@@ -33,6 +32,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/servicehost"
 	"github.com/bridge-care/backend/internal/platform/storage"
 	"github.com/bridge-care/backend/internal/platform/token"
+	"github.com/bridge-care/backend/services/ambulance"
 	"github.com/bridge-care/backend/services/notification"
 	"github.com/bridge-care/backend/services/payment"
 	"github.com/bridge-care/backend/services/reporting"
@@ -46,7 +46,7 @@ type domainHandlers struct {
 	publicKey     ed25519.PublicKey
 	booking       *booking.Handler
 	consultation  *consultation.Handler
-	ambulance     *ambulance.Handler
+	ambulance     func(chi.Router)
 	payment       *payment.Handler
 	storage       *storage.Handler
 	reporting     func(chi.Router)
@@ -106,7 +106,7 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	authService.SetAuditLogger(authAudit)
 	authService.SetFileOwnershipChecker(storageRepo)
 
-	subs := identitycopy.Subscriptions()
+	subs := identitycopy.Subscriptions("booking_identity", "consultation_identity")
 	var paymentHandler *payment.Handler
 	var paymentJobs []func(context.Context)
 	if initiator == nil {
@@ -123,22 +123,21 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	broker := realtime.NewBroker(redisClient)
 	consultationService := consultation.NewService(consultationRepo, redisClient, initiator, broker, cfg)
 	wsHub := consultation.NewHub(consultationService, broker, cfg.AllowedOrigins)
-	ambulanceService := ambulance.NewService(ambulance.NewRepository(pgPool), redisClient, initiator, broker, cfg)
-	ambHub := ambulance.NewHub(ambulanceService, broker, cfg.AllowedOrigins)
-	subs = append(subs, booking.PaymentSubscription(redisClient), consultation.PaymentSubscription(), ambulance.PaymentSubscription())
+	subs = append(subs, booking.PaymentSubscription(redisClient), consultation.PaymentSubscription())
 	baseAuth := middleware.Authenticate(token.NewLocalVerifier(signer.PublicKey()), authService)
+	ambulances := ambulance.New(pgPool, redisClient, cfg, baseAuth, initiator)
+	subs = append(subs, ambulances.Subscriptions...)
 	reports := reporting.New(pgPool, baseAuth)
 	notify := notification.New(pgPool, cfg, nil)
 	subs = append(subs, reports.Subscriptions...)
 	subs = append(subs, notify.Subscriptions...)
-	jobs := append(notify.Jobs, ambulanceService.RunBilling, func(ctx context.Context) {
+	jobs := append(notify.Jobs, func(ctx context.Context) {
 		go wsHub.Run()
-		go ambHub.Run()
 		<-ctx.Done()
 		wsHub.Stop()
-		ambHub.Stop()
 	})
 
+	jobs = append(jobs, ambulances.Jobs...)
 	jobs = append(jobs, paymentJobs...)
 
 	return &domainHandlers{
@@ -147,7 +146,7 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		publicKey:     signer.PublicKey(),
 		booking:       booking.NewHandler(bookingService),
 		consultation:  consultation.NewHandler(consultationService, wsHub),
-		ambulance:     ambulance.NewHandler(ambulanceService, ambHub),
+		ambulance:     ambulances.Routes,
 		payment:       paymentHandler,
 		storage:       storage.NewHandler(fileStorage, storageRepo),
 		reporting:     reports.Routes,
@@ -208,8 +207,7 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		h.consultation.RegisterRoutes(r, authMiddleware)
 	}
 	if h.ambulance != nil {
-		h.ambulance.RegisterRoutes(r, authMiddleware)
-		h.ambulance.RegisterAdminRoutes(r, authMiddleware)
+		h.ambulance(r)
 	}
 	if h.payment != nil {
 		h.payment.RegisterRoutes(r, baseAuthMW)
@@ -267,7 +265,7 @@ func withAuthAndIdempotency(authMW, idemMW func(http.Handler) http.Handler) func
 
 func isIdempotentEndpoint(path string) bool {
 	switch path {
-	case "/api/v1/bookings", "/api/v1/consultations", "/api/v1/ambulance/requests", "/api/v1/admin/refunds":
+	case "/api/v1/bookings", "/api/v1/consultations", "/api/v1/admin/refunds":
 		return true
 	default:
 		return false

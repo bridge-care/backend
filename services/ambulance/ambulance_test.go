@@ -3,6 +3,7 @@ package ambulance_test
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,13 +13,13 @@ import (
 	"github.com/shopspring/decimal"
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
-	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
+	"github.com/bridge-care/backend/services/ambulance"
 )
 
 type stubAmbulanceSnap struct{}
@@ -33,6 +34,19 @@ func (s *stubAmbulanceSnap) CreateTransaction(_ context.Context, req *paymentcon
 
 func (s *stubAmbulanceSnap) CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	return s.CreateTransaction(ctx, req)
+}
+
+func TestRepublishOrdersWritesSnapshot(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	pool, _ := testutil.CreateDatabase(t, env, "ambulance_republish_"+uuid.NewString()[:8])
+	if err := database.RunServiceMigrations(t.Context(), pool, os.DirFS("migrations")); err != nil {
+		t.Fatal(err)
+	}
+	sagatest.CheckAmbulanceOrderRepublish(t, pool, func() {
+		if err := ambulance.RepublishOrders(t.Context(), pool); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestGeospatialHelpersPureGo(t *testing.T) {

@@ -6,10 +6,10 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/services/ambulance"
 )
 
 func TestArrivalWithoutContactRemainsBillable(t *testing.T) {
