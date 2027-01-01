@@ -13,12 +13,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
-	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/services/booking"
 )
 
 func setupBookingTestRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, *token.Signer) {

@@ -14,11 +14,11 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
-	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/services/booking"
 )
 
 type stubPaymentInitiator struct{}

@@ -37,9 +37,7 @@ var (
 	ErrProviderUnverified = errors.New("doctor provider is not verified")
 )
 
-type PaymentInitiator interface {
-	CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error)
-}
+type PaymentInitiator = paymentcontract.Initiator
 
 type Service struct {
 	repo             *Repository

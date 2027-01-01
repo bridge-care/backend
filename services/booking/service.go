@@ -29,9 +29,7 @@ var (
 
 const maxPendingBookingsPerPatient = 3
 
-type PaymentInitiator interface {
-	CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error)
-}
+type PaymentInitiator = paymentcontract.Initiator
 
 type Service struct {
 	repo             *Repository

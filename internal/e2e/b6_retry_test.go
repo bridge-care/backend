@@ -9,7 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
-	"github.com/bridge-care/backend/internal/domain/booking"
+	"github.com/bridge-care/backend/services/booking"
 	"github.com/bridge-care/backend/services/consultation"
 )
 
