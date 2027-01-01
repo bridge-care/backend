@@ -8,14 +8,14 @@ import (
 
 	"github.com/google/uuid"
 
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/domain/payment"
 )
 
 type failOnceForOrder struct{ failNext bool }
 
-func (g *failOnceForOrder) CreateTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+func (g *failOnceForOrder) CreateTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	if g.failNext {
 		g.failNext = false
 		return unavailableSnap{}.CreateTransaction(ctx, req)

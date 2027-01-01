@@ -65,6 +65,10 @@ func SetupTestEnv(t *testing.T) *TestEnv {
 		t.Fatalf("TEST_DATABASE_URL and TEST_REDIS_URL must both be set together")
 	}
 
+	if !sharedLifecycle && dbURL == "" {
+		return setupContainerEnv(t)
+	}
+
 	sharedOnce.Do(func() {
 		if dbURL != "" && redisURL != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

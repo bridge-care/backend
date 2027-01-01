@@ -11,7 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 
-	"github.com/bridge-care/backend/internal/domain/payment"
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/authz"
 )
@@ -30,7 +30,7 @@ var (
 const maxPendingBookingsPerPatient = 3
 
 type PaymentInitiator interface {
-	CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error)
+	CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error)
 }
 
 type Service struct {
@@ -154,7 +154,7 @@ func (s *Service) persistAndInitiatePayment(ctx context.Context, patientID uuid.
 		defer stop()
 		cancelErr := s.repo.UpdateBookingStatusConditional(cleanup, b.ID, "PENDING_PAYMENT", "CANCELLED", audit.Actor{Role: "SYSTEM"})
 		ReleaseSlotLocks(cleanup, s.redis, req.HealthcareProviderID, bookingID, req.StartTime, req.EndTime)
-		return nil, errors.Join(payment.ErrSnapUnavailable, err, cancelErr)
+		return nil, errors.Join(paymentcontract.ErrSnapUnavailable, err, cancelErr)
 	}
 
 	return &CreateBookingResponse{
@@ -175,7 +175,7 @@ func (s *Service) initiateSnap(ctx context.Context, patientID uuid.UUID, contact
 	if s.paymentInitiator == nil {
 		return "snap-token-" + bookingID.String()[:8], "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + bookingID.String()[:8], nil
 	}
-	snapReq := &payment.CreateSnapTokenRequest{
+	snapReq := &paymentcontract.CreateSnapTokenRequest{
 		PatientID:   patientID,
 		OrderID:     orderID,
 		BookingID:   &bookingID,

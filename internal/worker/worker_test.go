@@ -111,8 +111,8 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	start := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Hour)
 	bID := uuid.New()
 	_, err := env.PGPool.Exec(ctx, `
-		INSERT INTO home_care_bookings (id, booking_code, patient_id, healthcare_provider_id, booking_period, service_address, service_latitude, service_longitude, base_price, total_price, status)
-		VALUES ($1, $2, $3, $4, tstzrange($5, $6, '[)'), 'Jakarta', -6.2, 106.8, 200000, 200000, 'PENDING_PAYMENT')
+		INSERT INTO home_care_bookings (id, booking_code, patient_id, healthcare_provider_id, booking_period, service_address, service_latitude, service_longitude, base_price, total_price, status, created_at)
+		VALUES ($1, $2, $3, $4, tstzrange($5, $6, '[)'), 'Jakarta', -6.2, 106.8, 200000, 200000, 'PENDING_PAYMENT', NOW() - INTERVAL '25 minutes')
 	`, bID, "HC-EXP-"+bID.String()[:8], patientID, nurseProviderID, start, start.Add(time.Hour))
 	if err != nil {
 		t.Fatalf("insert booking error: %v", err)
@@ -174,8 +174,8 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 
 	expConsID := uuid.New()
 	_, _ = env.PGPool.Exec(ctx, `
-		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, max_duration_seconds, price, status)
-		VALUES ($1, $2, $3, $4, 1800, 150000, 'PENDING_PAYMENT')
+		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, max_duration_seconds, price, status, created_at)
+		VALUES ($1, $2, $3, $4, 1800, 150000, 'PENDING_PAYMENT', NOW() - INTERVAL '25 minutes')
 	`, expConsID, "TC-EXP-"+expConsID.String()[:8], patientID, doctorProviderID)
 	_, _ = env.PGPool.Exec(ctx, `
 		INSERT INTO payments (id, order_id, consultation_id, gross_amount, currency, transaction_status, expiry_time)
@@ -237,8 +237,8 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	otherStart := start.Add(6 * time.Hour)
 	otherBID := uuid.New()
 	_, _ = env.PGPool.Exec(ctx, `
-		INSERT INTO home_care_bookings (id, booking_code, patient_id, healthcare_provider_id, booking_period, service_address, service_latitude, service_longitude, base_price, total_price, status)
-		VALUES ($1, $2, $3, $4, tstzrange($5, $6, '[)'), 'Jakarta', -6.2, 106.8, 200000, 200000, 'PENDING_PAYMENT')
+		INSERT INTO home_care_bookings (id, booking_code, patient_id, healthcare_provider_id, booking_period, service_address, service_latitude, service_longitude, base_price, total_price, status, created_at)
+		VALUES ($1, $2, $3, $4, tstzrange($5, $6, '[)'), 'Jakarta', -6.2, 106.8, 200000, 200000, 'PENDING_PAYMENT', NOW() - INTERVAL '25 minutes')
 	`, otherBID, "HC-OWN-"+otherBID.String()[:8], patientID, nurseProviderID, otherStart, otherStart.Add(time.Hour))
 	_, _ = env.PGPool.Exec(ctx, `
 		INSERT INTO payments (id, order_id, booking_id, gross_amount, currency, transaction_status, expiry_time)
@@ -247,7 +247,7 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	otherLockKey := fmt.Sprintf("lock:slot:%s:%d", nurseProviderID.String(), otherStart.Unix())
 	differentOwner := uuid.NewString()
 	_ = env.RedisClient.Set(ctx, otherLockKey, differentOwner, 15*time.Minute).Err()
-	runner.ReconcileExpiredPayments(ctx)
+	runner.ReconcileExpiredOrders(ctx)
 	if val, _ := env.RedisClient.Get(ctx, otherLockKey).Result(); val != differentOwner {
 		t.Fatalf("expected worker not to delete slot lock owned by another booking, got %q", val)
 	}
@@ -268,7 +268,7 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	`, uuid.New(), "ORDER-AMB-ORPH-"+ambReqID.String()[:6], ambReqID)
 
 	nilBrokerRunner := NewRunner(env.PGPool, env.RedisClient, nil)
-	nilBrokerRunner.ReconcileExpiredPayments(ctx)
+	nilBrokerRunner.ReconcileExpiredOrders(ctx)
 	_ = env.RedisClient.ZAdd(ctx, consultation.WarningScheduleZSetKey, goredisZ(time.Now().Add(-time.Second), "invalid-uuid")).Err()
 	_ = env.RedisClient.ZAdd(ctx, consultation.TerminationScheduleZSetKey, goredisZ(time.Now().Add(-time.Second), uuid.NewString())).Err()
 	nilBrokerRunner.ProcessDueSchedules(ctx, time.Now().UTC())

@@ -21,10 +21,10 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
@@ -35,6 +35,7 @@ import (
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
 	"github.com/bridge-care/backend/internal/worker"
+	"github.com/bridge-care/backend/services/payment"
 )
 
 type e2eSuite struct {
@@ -45,12 +46,12 @@ type e2eSuite struct {
 
 type stubE2ESnapGateway struct{}
 
-func (s *stubE2ESnapGateway) CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+func (s *stubE2ESnapGateway) CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	return s.CreateTransaction(ctx, req)
 }
 
-func (s *stubE2ESnapGateway) CreateTransaction(_ context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
-	return &payment.CreateSnapTokenResponse{
+func (s *stubE2ESnapGateway) CreateTransaction(_ context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
+	return &paymentcontract.CreateSnapTokenResponse{
 		OrderID:     req.OrderID,
 		Token:       "snap-e2e-" + req.OrderID,
 		RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + req.OrderID,

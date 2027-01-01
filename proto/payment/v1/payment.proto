@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package payment.v1;
+
+option go_package = "github.com/bridge-care/backend/proto/payment/v1;paymentv1";
+
+service PaymentService {
+  rpc CreateSnapTransaction(CreateSnapTransactionRequest) returns (CreateSnapTransactionResponse);
+}
+
+message CreateSnapTransactionRequest {
+  string order_id = 1;
+  string patient_id = 2;
+  int64 gross_amount = 3;
+  oneof target {
+    string booking_id = 4;
+    string consultation_id = 5;
+    string ambulance_request_id = 6;
+  }
+  string customer_name = 7;
+  string customer_email = 8;
+  string customer_phone = 9;
+}
+
+message CreateSnapTransactionResponse {
+  string order_id = 1;
+  string token = 2;
+  string redirect_url = 3;
+}

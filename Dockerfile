@@ -63,8 +63,12 @@ FROM build-base AS service-builder
 
 ARG SERVICE
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    case "$SERVICE" in notification|reporting) ;; *) exit 1 ;; esac \
-    && CGO_ENABLED=0 GOOS=linux go build -p 2 -ldflags="-w -s" -o /bin/service "./services/$SERVICE/cmd"
+    case "$SERVICE" in notification|reporting|payment) ;; *) exit 1 ;; esac \
+    && CGO_ENABLED=0 GOOS=linux go build -p 2 -ldflags="-w -s" -o /bin/service "./services/$SERVICE/cmd" \
+    && mkdir -p /service-files \
+    && if [ "$SERVICE" = payment ]; then \
+        mkdir -p /service-files/services/payment && cp -R services/payment/migrations /service-files/services/payment/; \
+    fi
 
 FROM alpine:3.20 AS service
 
@@ -73,10 +77,12 @@ RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -S app \
     && adduser -S app -G app
 COPY --from=service-builder /bin/service /bin/service
+COPY --from=service-builder /service-files/ /app/
 
+ARG SERVICE_HTTP_PORT=28489
 USER app
-ENV HTTP_HOST=0.0.0.0 HTTP_PORT=28489
-EXPOSE 28489
+ENV HTTP_HOST=0.0.0.0 HTTP_PORT=$SERVICE_HTTP_PORT PAYMENT_GRPC_HOST=0.0.0.0
+EXPOSE 28489 28491 28492
 HEALTHCHECK CMD wget -q -O /dev/null "http://127.0.0.1:${HTTP_PORT}/api/v1/health" || exit 1
 CMD ["/bin/service"]
 

@@ -27,6 +27,8 @@ type Module struct {
 	Routes        func(chi.Router)
 	Subscriptions []events.Subscription
 	Jobs          []func(context.Context)
+	Start         func() (func(), error)
+	Checks        map[string]func(context.Context) error
 }
 
 type Assemble func(*pgxpool.Pool, *goredis.Client, func(context.Context) error) (http.Handler, Module)
@@ -80,9 +82,15 @@ func Run(name string, migrations fs.FS, cfg *config.Config, assemble Assemble) e
 		return startupFailure("application events initialization failed", err)
 	}
 	natsCheck = check
-	stopJobs := startJobs(ctx, module.Jobs)
-	defer stopJobs()
 	defer stopEvents()
+	if module.Start != nil {
+		stopModule, err := module.Start()
+		if err != nil {
+			return startupFailure("service listener initialization failed", err)
+		}
+		defer stopModule()
+	}
+	defer startJobs(ctx, module.Jobs)()
 	return Serve(stopCtx, cfg.HTTPHost, cfg.HTTPPort, router)
 }
 

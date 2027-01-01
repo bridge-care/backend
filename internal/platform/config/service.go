@@ -31,9 +31,14 @@ func LoadService(name, defaultPort string) (*Config, error) {
 		if err := validateServiceSMTP(cfg); err != nil {
 			return nil, err
 		}
-	case "reporting":
+	case "reporting", "payment":
 		if err := loadReportingConfig(cfg); err != nil {
 			return nil, err
+		}
+		if name == "payment" {
+			if err := loadPaymentServiceConfig(cfg); err != nil {
+				return nil, err
+			}
 		}
 	default:
 		return nil, errors.New("unknown service")

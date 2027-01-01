@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -10,17 +11,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/middleware"
-	"github.com/bridge-care/backend/internal/platform/republish"
 	"github.com/bridge-care/backend/internal/platform/servicehost"
 	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
+	"github.com/bridge-care/backend/internal/republish"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/services/notification"
 	"github.com/bridge-care/backend/services/reporting"
@@ -28,8 +30,8 @@ import (
 
 func TestRepublishToStandaloneServices(t *testing.T) {
 	mono := testutil.SetupIsolatedTestEnv(t)
-	reportDB := openServiceDatabase(t, mono, "reporting")
-	notificationDB := openServiceDatabase(t, mono, "notification")
+	reportDB := openServiceDatabase(t, mono, "reporting", reporting.Migrations())
+	notificationDB := openServiceDatabase(t, mono, "notification", notification.Migrations())
 	nats := testutil.StartNATS(t)
 	ctx := t.Context()
 	if err := database.SeedAll(ctx, mono.PGPool); err != nil {
@@ -107,7 +109,7 @@ func (s *replaySender) SendDevice(context.Context, string, string, string, map[s
 
 func TestStandaloneReportingJWKSAndRedisAccess(t *testing.T) {
 	mono := testutil.SetupIsolatedTestEnv(t)
-	db := openServiceDatabase(t, mono, "reporting")
+	db := openServiceDatabase(t, mono, "reporting", reporting.Migrations())
 	signer, _ := tokentest.New(t)
 	jwksHandler := token.NewJWKSHandler(signer.PublicKey())
 	var ready atomic.Bool
@@ -170,4 +172,13 @@ func assertMetricStatus(t *testing.T, router http.Handler, bearer string, want i
 	if rec := requestMetrics(router, bearer); rec.Code != want {
 		t.Fatalf("metrics status=%d, want=%d: %s", rec.Code, want, rec.Body)
 	}
+}
+
+func openServiceDatabase(t *testing.T, env *testutil.TestEnv, name string, source fs.FS) *pgxpool.Pool {
+	t.Helper()
+	pool, _ := testutil.CreateDatabase(t, env, name)
+	if err := database.RunServiceMigrations(t.Context(), pool, source); err != nil {
+		t.Fatal(err)
+	}
+	return pool
 }

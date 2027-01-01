@@ -23,6 +23,8 @@ type Config struct {
 	MidtransServerKey       string
 	MidtransClientKey       string
 	MidtransIsProduction    bool
+	PaymentGRPCAddr         string
+	PaymentTokens           PaymentTokens
 	AllowedOrigins          []string
 	TURNURLs                []string
 	TURNSecret              string
@@ -44,6 +46,10 @@ func Load() *Config {
 	loadCoreAndNetwork(cfg)
 	loadAuthConfig(cfg)
 	loadExternalConfig(cfg)
+	cfg.PaymentGRPCAddr = strings.TrimSpace(os.Getenv("PAYMENT_GRPC_ADDR"))
+	if cfg.PaymentGRPCAddr != "" {
+		cfg.PaymentTokens = readPaymentTokens()
+	}
 	return cfg
 }
 

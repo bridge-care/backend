@@ -11,8 +11,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
+	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -23,21 +23,21 @@ import (
 
 type stubPaymentInitiator struct{}
 
-func (s *stubPaymentInitiator) CreateTransaction(_ context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
-	return &payment.CreateSnapTokenResponse{
+func (s *stubPaymentInitiator) CreateTransaction(_ context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
+	return &paymentcontract.CreateSnapTokenResponse{
 		OrderID:     req.OrderID,
 		Token:       "snap-" + req.OrderID,
 		RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + req.OrderID,
 	}, nil
 }
 
-func (s *stubPaymentInitiator) CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+func (s *stubPaymentInitiator) CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	return s.CreateTransaction(ctx, req)
 }
 
 type failingPaymentInitiator struct{}
 
-func (f *failingPaymentInitiator) CreateSnapTransaction(_ context.Context, _ *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error) {
+func (f *failingPaymentInitiator) CreateSnapTransaction(_ context.Context, _ *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error) {
 	return nil, errors.New("gateway down")
 }
 
@@ -92,7 +92,7 @@ func TestConsultationHybridScheduleQuotaAndPayment(t *testing.T) {
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
 
 	cfg := &config.Config{MidtransServerKey: "test-key"}
-	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubPaymentInitiator{})
+	paySvc := sagatest.NewTestPayment(env, cfg, &stubPaymentInitiator{})
 	svc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, paySvc, realtime.NewBroker(env.RedisClient), cfg)
 
 	docSub := authz.Subject{UserID: doctorUserID, ProviderID: &doctorProviderID, Role: "DOCTOR", IsVerified: true}
