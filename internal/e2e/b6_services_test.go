@@ -13,7 +13,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/events"
@@ -24,6 +23,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/republish"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/services/identity/auth"
 	"github.com/bridge-care/backend/services/notification"
 	"github.com/bridge-care/backend/services/reporting"
 )

@@ -12,7 +12,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 
-	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
@@ -22,6 +21,7 @@ import (
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
 	"github.com/bridge-care/backend/services/ambulance"
 	"github.com/bridge-care/backend/services/booking"
+	"github.com/bridge-care/backend/services/identity/auth"
 	"github.com/bridge-care/backend/services/payment"
 )
 

@@ -15,7 +15,7 @@ import (
 func TestServiceImportBoundaries(t *testing.T) {
 	const prefix = "github.com/bridge-care/backend/services/"
 	sources := os.DirFS(testutil.BackendRoot())
-	for _, root := range []string{"services", "internal/platform", "internal/domain", "internal/contracts"} {
+	for _, root := range []string{"services", "internal/platform", "internal/contracts"} {
 		err := fs.WalkDir(sources, root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -36,7 +36,7 @@ func TestServiceImportBoundaries(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if (strings.HasPrefix(path, "services/ambulance/") || strings.HasPrefix(path, "services/consultation/") || strings.HasPrefix(path, "services/booking/")) && strings.HasPrefix(imported, "github.com/bridge-care/backend/internal/domain/") {
+				if (strings.HasPrefix(path, "services/ambulance/") || strings.HasPrefix(path, "services/consultation/") || strings.HasPrefix(path, "services/booking/") || strings.HasPrefix(path, "services/identity/")) && strings.HasPrefix(imported, "github.com/bridge-care/backend/internal/domain/") {
 					t.Errorf("%s imports %s", path, imported)
 				}
 				if service, ok := strings.CutPrefix(imported, prefix); ok && (root != "services" || strings.Split(path, "/")[1] != strings.Split(service, "/")[0]) {

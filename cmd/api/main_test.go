@@ -17,6 +17,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/servicehost"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
+	"github.com/bridge-care/backend/services/identity"
 )
 
 func TestServeWithGracefulShutdownReturnsBindError(t *testing.T) {
@@ -44,7 +45,7 @@ func TestServeWithGracefulShutdownReturnsNilOnStop(t *testing.T) {
 
 func TestJWKSRouteIsPublic(t *testing.T) {
 	signer := tokentest.NewSigner(t)
-	r := buildRouter(&config.Config{}, nil, nil, &domainHandlers{publicKey: signer.PublicKey()})
+	r := buildRouter(&config.Config{}, nil, nil, &domainHandlers{identity: identity.New(nil, nil, &config.Config{}, signer).Routes})
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, token.JWKSPath, nil))
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "public, max-age=300" {

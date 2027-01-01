@@ -26,6 +26,22 @@ func LoadService(name, defaultPort string) (*Config, error) {
 		return nil, errors.New("NATS_URL must be configured")
 	}
 	switch name {
+	case "identity":
+		cfg.SwaggerEnabled = swaggerEnabled(cfg.AppEnv)
+		cfg.RedisURL = strings.TrimSpace(os.Getenv("REDIS_URL"))
+		if cfg.RedisURL == "" {
+			if !cfg.IsDevOrTest() {
+				return nil, errors.New("REDIS_URL must be configured")
+			}
+			cfg.RedisURL = "redis://127.0.0.1:28483/0"
+		}
+		cfg.CookieSecure = envBoolOrDefault("COOKIE_SECURE", !cfg.IsDevOrTest())
+		cfg.UploadsDir = envOrDefault("UPLOADS_DIR", "./uploads")
+		loadAllowedOrigins(cfg)
+		loadAuthConfig(cfg)
+		if err := cfg.validateAllowedOrigins(); err != nil {
+			return nil, err
+		}
 	case "notification":
 		loadNotificationConfig(cfg)
 		if err := validateServiceSMTP(cfg); err != nil {

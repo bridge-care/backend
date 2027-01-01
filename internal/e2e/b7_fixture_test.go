@@ -19,9 +19,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/services/identity/auth"
 )
 
 const b7Password = "E2ETestPass123!"

@@ -19,7 +19,7 @@ import (
 func main() {
 	decimal.MarshalJSONWithoutQuotes = true
 	if len(os.Args) > 1 {
-		if err := republishCommand(os.Args[1:]); err != nil {
+		if err := servicehost.RunCommand(os.Args[1:], os.DirFS("services/booking/migrations"), "booking", republishCommand); err != nil {
 			log.Fatal(err)
 		}
 		return

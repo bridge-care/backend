@@ -169,8 +169,6 @@ var dynamicTables = map[string]dynamicSQL{
 func codeOwner(filename string) string {
 	dir := path.Dir(filename)
 	switch dir {
-	case "internal/domain/auth", "internal/platform/storage":
-		return "identity"
 	case "internal/platform/events":
 		return "shared"
 	}
@@ -193,7 +191,7 @@ func TestSQLStaysWithinTableOwnership(t *testing.T) {
 	sources := os.DirFS(testutil.BackendRoot())
 	fset := token.NewFileSet()
 	packages := map[string]map[string]*ast.File{}
-	for _, root := range []string{"internal/domain", "internal/platform", "internal/republish", "cmd/republish", "cmd/seed", "services"} {
+	for _, root := range []string{"internal/platform", "internal/republish", "cmd/republish", "cmd/seed", "services"} {
 		err := fs.WalkDir(sources, root, func(filename string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err

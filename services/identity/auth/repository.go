@@ -294,6 +294,9 @@ func (r *Repository) UpdateProfileTx(ctx context.Context, userID uuid.UUID, role
 		if err != nil {
 			return false, err
 		}
+		if err := protectCredentialFiles(ctx, tx, userID, req); err != nil {
+			return false, err
+		}
 	}
 	if err := identitycopy.AppendUser(ctx, tx, userID); err != nil {
 		return false, err

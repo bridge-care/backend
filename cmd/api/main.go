@@ -2,23 +2,17 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"net/http"
 	"os"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
-	"github.com/go-chi/cors"
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
-	httpSwagger "github.com/swaggo/http-swagger/v2"
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
-	"github.com/bridge-care/backend/internal/domain/auth"
-	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/logger"
@@ -26,11 +20,13 @@ import (
 	"github.com/bridge-care/backend/internal/platform/paymentclient"
 	"github.com/bridge-care/backend/internal/platform/response"
 	"github.com/bridge-care/backend/internal/platform/servicehost"
-	"github.com/bridge-care/backend/internal/platform/storage"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
+	"github.com/bridge-care/backend/internal/platform/swagger"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/services/ambulance"
 	"github.com/bridge-care/backend/services/booking"
 	"github.com/bridge-care/backend/services/consultation"
+	"github.com/bridge-care/backend/services/identity"
 	"github.com/bridge-care/backend/services/notification"
 	"github.com/bridge-care/backend/services/payment"
 	"github.com/bridge-care/backend/services/reporting"
@@ -39,14 +35,12 @@ import (
 const appVersion = "0.1.0"
 
 type domainHandlers struct {
-	auth          *auth.Handler
-	authChecker   middleware.TokenRevocationChecker
-	publicKey     ed25519.PublicKey
+	identity      func(chi.Router)
+	auth          func(http.Handler) http.Handler
 	booking       func(chi.Router)
 	consultation  func(chi.Router)
 	ambulance     func(chi.Router)
 	payment       *payment.Handler
-	storage       *storage.Handler
 	reporting     func(chi.Router)
 	jobs          []func(context.Context)
 	subscriptions []events.Subscription
@@ -95,16 +89,8 @@ func run() error {
 }
 
 func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, signer *token.Signer, initiator paymentcontract.Initiator) *domainHandlers {
-
-	fileStorage := storage.NewFileStorage(cfg.UploadsDir, "/api/v1/uploads", 5*1024*1024)
-	consultationRepo := consultation.NewRepository(pgPool)
-	storageRepo := storage.NewRepository(pgPool, consultationRepo)
-	authService := auth.NewService(auth.NewRepository(pgPool), cfg, redisClient, signer)
-	authAudit := audit.NewAuditService(pgPool, "identity")
-	authService.SetAuditLogger(authAudit)
-	authService.SetFileOwnershipChecker(storageRepo)
-
-	var subs []events.Subscription
+	accounts := identity.New(pgPool, redisClient, cfg, signer)
+	subs := accounts.Subscriptions
 	var paymentHandler *payment.Handler
 	var paymentJobs []func(context.Context)
 	if initiator == nil {
@@ -115,7 +101,7 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		subs = append(subs, payment.Subscriptions()...)
 		paymentJobs = append(paymentJobs, repo.RunReconciliation)
 	}
-	baseAuth := middleware.Authenticate(token.NewLocalVerifier(signer.PublicKey()), authService)
+	baseAuth := middleware.Authenticate(token.NewLocalVerifier(signer.PublicKey()), sessionstate.New(redisClient))
 	bookings := booking.New(pgPool, redisClient, cfg, baseAuth, initiator)
 	subs = append(subs, bookings.Subscriptions...)
 	ambulances := ambulance.New(pgPool, redisClient, cfg, baseAuth, initiator)
@@ -132,14 +118,12 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	jobs = append(jobs, paymentJobs...)
 
 	return &domainHandlers{
-		auth:          auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
-		authChecker:   authService,
-		publicKey:     signer.PublicKey(),
+		identity:      accounts.Routes,
+		auth:          baseAuth,
 		booking:       bookings.Routes,
 		consultation:  consultations.Routes,
 		ambulance:     ambulances.Routes,
 		payment:       paymentHandler,
-		storage:       storage.NewHandler(fileStorage, storageRepo),
 		reporting:     reports.Routes,
 		jobs:          jobs,
 		subscriptions: subs,
@@ -153,15 +137,7 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	r.Use(middleware.MaxJSONBody(1 << 20))
 	r.Use(middleware.Logger)
 	r.Use(chimiddleware.Recoverer)
-	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   cfg.AllowedOrigins,
-		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "X-Request-ID", "Idempotency-Key", "traceparent"},
-		ExposedHeaders:   []string{"Link", "Set-Cookie", "X-Request-ID", "Retry-After"},
-		AllowCredentials: true,
-		MaxAge:           300,
-	}))
-	r.Use(scopedRateLimit(redisClient))
+	r.Use(middleware.CORS(cfg.AllowedOrigins))
 
 	r.Get(servicehost.HealthPath, newHealthHandler(
 		func(ctx context.Context) error {
@@ -177,18 +153,16 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 			return redisClient.Ping(ctx).Err()
 		},
 	))
-	registerSwaggerRoutes(r, cfg.SwaggerEnabled)
+	swagger.RegisterRoutes(r, cfg.SwaggerEnabled)
 
 	if h == nil {
 		return r
 	}
 
-	r.Get(token.JWKSPath, token.NewJWKSHandler(h.publicKey))
-	baseAuthMW := middleware.Authenticate(token.NewLocalVerifier(h.publicKey), h.authChecker)
+	baseAuthMW := h.auth
 	authMiddleware := servicehost.OrderIdempotency(baseAuthMW, redisClient, "/api/v1/admin/refunds")
-	if h.auth != nil {
-		h.auth.RegisterRoutes(r, baseAuthMW)
-		h.auth.RegisterAdminRoutes(r, authMiddleware)
+	if h.identity != nil {
+		h.identity(r)
 	}
 	if h.booking != nil {
 		h.booking(r)
@@ -203,42 +177,11 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		h.payment.RegisterRoutes(r, baseAuthMW)
 		h.payment.RegisterAdminRoutes(r, authMiddleware)
 	}
-	if h.storage != nil {
-		h.storage.RegisterRoutes(r, baseAuthMW)
-	}
 
 	if h.reporting != nil {
 		h.reporting(r)
 	}
 	return r
-}
-
-func scopedRateLimit(redisClient *goredis.Client) func(http.Handler) http.Handler {
-	loginRL := middleware.RateLimit(redisClient, middleware.RateLimitConfig{Name: "auth-login", Limit: 20, Window: time.Minute, ByMail: true})
-	registerRL := middleware.RateLimit(redisClient, middleware.RateLimitConfig{Name: "auth-register", Limit: 10, Window: time.Minute})
-	refreshRL := middleware.RateLimit(redisClient, middleware.RateLimitConfig{Name: "auth-refresh", Limit: 30, Window: time.Minute})
-	uploadRL := middleware.RateLimit(redisClient, middleware.RateLimitConfig{Name: "upload", Limit: 20, Window: time.Minute})
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPost {
-				switch r.URL.Path {
-				case "/api/v1/auth/login":
-					loginRL(next).ServeHTTP(w, r)
-					return
-				case "/api/v1/auth/register/patient", "/api/v1/auth/register/provider":
-					registerRL(next).ServeHTTP(w, r)
-					return
-				case "/api/v1/auth/refresh":
-					refreshRL(next).ServeHTTP(w, r)
-					return
-				case "/api/v1/uploads/documents":
-					uploadRL(next).ServeHTTP(w, r)
-					return
-				}
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
 }
 
 func newHealthHandler(pgCheck func(context.Context) error, redisCheck func(context.Context) error) http.HandlerFunc {
@@ -262,36 +205,4 @@ func newHealthHandler(pgCheck func(context.Context) error, redisCheck func(conte
 		}
 		response.Success(w, http.StatusOK, "Bridge Care API is healthy", status)
 	}
-}
-
-func registerSwaggerRoutes(r *chi.Mux, enabled bool) {
-	if !enabled {
-		return
-	}
-	r.Get("/swagger/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
-		specPath := resolveOpenAPIPath()
-		if specPath == "" {
-			response.Error(w, http.StatusNotFound, "OPENAPI_SPEC_NOT_FOUND", "OpenAPI specification file not found", nil)
-			return
-		}
-		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
-		http.ServeFile(w, r, specPath)
-	})
-	r.Get("/swagger", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/swagger/index.html", http.StatusMovedPermanently)
-	})
-	r.Get("/swagger/*", httpSwagger.Handler(httpSwagger.URL("/swagger/openapi.yaml")))
-}
-
-func resolveOpenAPIPath() string {
-	candidates := []string{
-		"docs/openapi/openapi.yaml",
-		"../../docs/openapi/openapi.yaml",
-	}
-	for _, path := range candidates {
-		if _, err := os.Stat(path); err == nil {
-			return path
-		}
-	}
-	return ""
 }

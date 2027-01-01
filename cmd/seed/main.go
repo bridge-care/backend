@@ -12,8 +12,8 @@ import (
 
 func main() {
 	cfg := config.Load()
-	if strings.EqualFold(strings.TrimSpace(cfg.AppEnv), "production") {
-		log.Fatalf("refusing to run database seeder in production environment")
+	if !cfg.IsDevOrTest() {
+		log.Fatalf("seed is only available in development and test")
 	}
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("invalid seeder configuration: %v", err)

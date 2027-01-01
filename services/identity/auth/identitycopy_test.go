@@ -1,4 +1,4 @@
-package identitycopy_test
+package auth_test
 
 import (
 	"context"
@@ -9,13 +9,13 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
-	"github.com/bridge-care/backend/internal/platform/storage"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/identitytest"
+	"github.com/bridge-care/backend/services/identity/auth"
+	"github.com/bridge-care/backend/services/identity/storage"
 )
 
 var seededPatient = uuid.MustParse("60000000-0000-0000-0000-000000000006")

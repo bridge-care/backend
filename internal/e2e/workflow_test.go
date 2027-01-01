@@ -22,17 +22,17 @@ import (
 	"github.com/shopspring/decimal"
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
-	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
-	"github.com/bridge-care/backend/internal/platform/storage"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
 	"github.com/bridge-care/backend/services/booking"
 	"github.com/bridge-care/backend/services/consultation"
+	"github.com/bridge-care/backend/services/identity/auth"
+	"github.com/bridge-care/backend/services/identity/storage"
 	"github.com/bridge-care/backend/services/payment"
 )
 
@@ -398,7 +398,7 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 	}
 	t.Cleanup(func() { stopJobs(); jobs.Wait() })
 
-	storage.NewHandler(storage.NewFileStorage(t.TempDir(), "/api/v1/uploads", 1<<20), storage.NewRepository(env.PGPool, consultation.NewRepository(env.PGPool))).RegisterRoutes(r, authMW)
+	storage.NewHandler(storage.NewFileStorage(t.TempDir(), "/api/v1/uploads", 1<<20), storage.NewRepository(env.PGPool)).RegisterRoutes(r, authMW)
 
 	s := &e2eSuite{env: env, router: r, serverKey: cfg.MidtransServerKey}
 	patientTok := s.loginE2EUser(t, "sarah.santoso@bridgecare.id", "E2ETestPass123!")

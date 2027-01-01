@@ -29,21 +29,12 @@ type FileMetadata struct {
 	CreatedAt      time.Time
 }
 
-type AttachmentAccessChecker interface {
-	CanAccessAttachment(context.Context, uuid.UUID, authz.Subject) (bool, error)
-}
-
 type Repository struct {
-	pool        *pgxpool.Pool
-	attachments AttachmentAccessChecker
+	pool *pgxpool.Pool
 }
 
-func NewRepository(pool *pgxpool.Pool, checker ...AttachmentAccessChecker) *Repository {
-	r := &Repository{pool: pool}
-	if len(checker) > 0 {
-		r.attachments = checker[0]
-	}
-	return r
+func NewRepository(pool *pgxpool.Pool) *Repository {
+	return &Repository{pool: pool}
 }
 
 func (r *Repository) InsertFile(ctx context.Context, meta *FileMetadata) error {
@@ -86,10 +77,10 @@ func (r *Repository) GetFileForAuthorizedUser(ctx context.Context, fileID uuid.U
 		return &meta, nil
 	}
 
-	if r.attachments == nil {
+	if meta.Purpose == "STR" || meta.Purpose == "SIP" {
 		return nil, ErrFileForbidden
 	}
-	allowed, err := r.attachments.CanAccessAttachment(ctx, fileID, sub)
+	allowed, err := r.canDownloadAttachment(ctx, fileID, sub)
 	if err != nil {
 		return nil, err
 	}

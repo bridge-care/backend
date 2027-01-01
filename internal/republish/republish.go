@@ -15,7 +15,7 @@ import (
 )
 
 func Run(ctx context.Context, pool *pgxpool.Pool, only string) error {
-	all := []string{"users", "providers", "files", "orders", "fleets", "ledger"}
+	all := []string{"users", "providers", "files", "orders", "fleets", "ledger", "attachments"}
 	selected := map[string]bool{}
 	for _, name := range strings.Split(only, ",") {
 		name = strings.TrimSpace(name)
@@ -25,7 +25,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, only string) error {
 	}
 	for name := range selected {
 		switch name {
-		case "users", "providers", "files", "orders", "fleets", "ledger":
+		case "users", "providers", "files", "orders", "fleets", "ledger", "attachments":
 		default:
 			return fmt.Errorf("invalid republish target %q", name)
 		}
@@ -51,6 +51,8 @@ func runTarget(ctx context.Context, pool *pgxpool.Pool, name string) error {
 			return err
 		}
 		return consultation.RepublishOrders(ctx, pool)
+	case "attachments":
+		return consultation.RepublishAttachments(ctx, pool)
 	case "fleets":
 		return ambulance.RepublishFleets(ctx, pool)
 	case "ledger":

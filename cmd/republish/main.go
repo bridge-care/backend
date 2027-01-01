@@ -18,7 +18,7 @@ import (
 )
 
 func main() {
-	only := flag.String("only", "", "comma-separated snapshots: users, providers, files, orders, fleets, ledger (default: all)")
+	only := flag.String("only", "", "comma-separated snapshots: users, providers, files, orders, fleets, ledger, attachments (default: all)")
 	relay := flag.Bool("relay", false, "run only the source outbox relay after queuing snapshots (requires NATS_URL; stop with Ctrl-C)")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -37,7 +37,7 @@ func run(ctx context.Context, cfg *config.Config, only string, relay bool) error
 	}
 	if cfg.PaymentGRPCAddr != "" {
 		if only == "" {
-			only = "users,providers,files,orders,fleets"
+			only = "users,providers,files,orders,fleets,attachments"
 		}
 		for _, name := range strings.Split(only, ",") {
 			if strings.TrimSpace(name) == "ledger" {

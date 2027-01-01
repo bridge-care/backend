@@ -10,10 +10,10 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
 	"github.com/bridge-care/backend/services/booking"
 	"github.com/bridge-care/backend/services/consultation"
+	"github.com/bridge-care/backend/services/identity/auth"
 )
 
 func TestNewPatientOrdersWaitForIdentityRelay(t *testing.T) {
