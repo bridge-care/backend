@@ -14,9 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
+  lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -26,7 +26,18 @@ jobs:
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - name: Restore Go cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-lint-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-lint-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-lint-${{ runner.os }}-
 
       - name: Verify formatting
         run: test -z "$(gofmt -s -l .)"
@@ -47,5 +58,79 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
           govulncheck ./...
 
+      - name: Save Go cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-lint-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+
+  test:
+    name: test (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [e2e, heavy, rest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-${{ matrix.group }}-${{ runner.os }}-
+
       - name: Run test suite with race detector
-        run: go test -race -p 2 -parallel 2 ./internal/... ./cmd/... ./services/...
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          all=$(go list ./internal/... ./cmd/... ./services/...)
+          e2e='/internal/e2e(/|$)'
+          heavy='/internal/(platform/database|domain/auth|domain/payment|domain/ambulance)(/|$)'
+          case "$GROUP" in
+            e2e) packages=$(grep -E "$e2e" <<< "$all") ;;
+            heavy) packages=$(grep -E "$heavy" <<< "$all") ;;
+            rest) packages=$(grep -vE "$e2e|$heavy" <<< "$all") ;;
+          esac
+          mapfile -t selected <<< "$packages"
+          go test -count=1 -race -p 4 -parallel 2 "${selected[@]}"
+
+      - name: Save Go cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+
+  verify:
+    if: always()
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Require every check to pass
+        env:
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+        run: test "$LINT" = success && test "$TEST" = success
