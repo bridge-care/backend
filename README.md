@@ -11,7 +11,7 @@ Layanan backend modular monolith berbasis Go untuk platform layanan kesehatan te
 - `internal/domain/booking`: Katalog layanan klinis, penjadwalan slot `home_care_bookings` anti-irisan berbasis PostgreSQL `btree_gist` dan kunci distribusi Redis, alur status layanan, serta ringkasan tindakan medis.
 - `services/payment`: Inisiasi Midtrans Snap, verifikasi webhook SHA-512 dengan mutex Redis, pencatatan ledger di PostgreSQL, dan pengiriman event pembayaran ke pemilik pesanan.
 - `internal/domain/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket Lua sekali pakai 30 detik, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
-- `internal/domain/ambulance`: Validasi titik jemput poligon PostGIS dengan cadangan ray-casting, pemilihan armada terdekat ber-kunci non-blocking `FOR UPDATE SKIP LOCKED`, isolasi telemetri GPS pada `ambulance_telemetry_locations`, gateway pelacakan pasien dan radar dispatcher, serta tagihan pasca-layanan Midtrans.
+- `services/ambulance`: Validasi titik jemput dengan poligon PostGIS, pemilihan armada terdekat dengan `FOR UPDATE SKIP LOCKED`, pelacakan dan radar dispatcher lewat Redis, serta tagihan pasca-layanan.
 - Rute `/api/v1/admin` tetap sama. Verifikasi nakes dimiliki auth, katalog dimiliki booking, armada dimiliki ambulance, dan buku besar serta refund dimiliki payment. Domain reporting menyajikan metrik dan audit dari event. Domain notification mengirim email dan push dari antrean pengiriman.
 - `internal/platform/`: Fondasi lintas domain untuk konfigurasi, PostgreSQL, migrasi, Redis, event, audit, otorisasi, penyimpanan berkas, dan respons HTTP.
 - `services/notification/` dan `services/reporting/`: Perakit modul yang dipakai `cmd/api` dan binary layanan. Kode layanan berada di `internal/`, binary di `cmd/`, dan migrasi per layanan di `migrations/`.
@@ -105,6 +105,24 @@ go run ./services/payment/cmd republish ledger
 ```
 
 Nyalakan payment agar relay mengirim snapshot ledger. Dari database API, jalankan `go run ./cmd/republish -only=orders` untuk mengisi `payment_orders` lewat event. Ini tidak membuat tagihan, refund, atau entri ledger. Tunggu proyeksi pesanan siap sebelum mengalihkan trafik.
+
+### Menjalankan ambulans mandiri
+
+Siapkan database kosong dengan PostGIS dan izin memasang `postgis` serta `uuid-ossp`. Ekspor `DATABASE_URL` khusus ambulans, `NATS_URL` yang sama dengan payment, `REDIS_URL` yang sama dengan identity dan antar replika ambulans, serta `IDENTITY_JWKS_URL`. Isi `PAYMENT_GRPC_ADDR` dan `PAYMENT_AMBULANCE_TOKEN` dengan nilai yang dikenal payment. Token booking dan konsultasi serta kunci Midtrans tidak dipakai proses ambulans. Setel `CORS_ALLOWED_ORIGINS` sesuai origin publik untuk WebSocket.
+
+```sh
+go run ./services/ambulance/cmd
+docker build --target service --build-arg SERVICE=ambulance --build-arg SERVICE_HTTP_PORT=28493 -t bridgecare-ambulance .
+```
+
+HTTP berjalan di `127.0.0.1:28493` secara bawaan. Pada origin publik yang sama, arahkan `/api/v1/ambulance/*`, `/api/v1/admin/fleets`, `/api/v1/admin/fleets/*`, dan `/ws/ambulance` ke ambulans. Teruskan header `Idempotency-Key` dan upgrade WebSocket. Layanan menyimpan tagihan tertunda di PostgreSQL jika payment mati, lalu mencobanya kembali.
+
+Hentikan pemilik ambulans lama dan tunggu outbox terkirim sebelum memindahkan trafik. Jangan menjalankan ambulans mandiri bersama `cmd/api` pada NATS yang sama jika database keduanya berbeda: konsumen dan job ambulans masih terpasang pada monolith. Salin area cakupan, armada, pesanan, dan telemetri dengan ID aslinya. Isi salinan `ambulance_users` dari event identity. Lanjutkan `outbox_seq_seq` dari versi sumber agar payment dan reporting tidak mengabaikan snapshot baru. Setelah salin, antrekan snapshot dengan `DATABASE_URL` milik ambulans, lalu nyalakan layanan agar relay mengirimkannya:
+
+```sh
+go run ./services/ambulance/cmd republish orders
+go run ./services/ambulance/cmd republish fleets
+```
 
 ### Membuat ulang kode gRPC
 

@@ -63,12 +63,12 @@ FROM build-base AS service-builder
 
 ARG SERVICE
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    case "$SERVICE" in notification|reporting|payment) ;; *) exit 1 ;; esac \
+    case "$SERVICE" in notification|reporting|payment|ambulance) ;; *) exit 1 ;; esac \
     && CGO_ENABLED=0 GOOS=linux go build -p 2 -ldflags="-w -s" -o /bin/service "./services/$SERVICE/cmd" \
     && mkdir -p /service-files \
-    && if [ "$SERVICE" = payment ]; then \
-        mkdir -p /service-files/services/payment && cp -R services/payment/migrations /service-files/services/payment/; \
-    fi
+    && case "$SERVICE" in payment|ambulance) \
+        mkdir -p "/service-files/services/$SERVICE" && cp -R "services/$SERVICE/migrations" "/service-files/services/$SERVICE/" ;; \
+    esac
 
 FROM alpine:3.20 AS service
 
@@ -82,7 +82,7 @@ COPY --from=service-builder /service-files/ /app/
 ARG SERVICE_HTTP_PORT=28489
 USER app
 ENV HTTP_HOST=0.0.0.0 HTTP_PORT=$SERVICE_HTTP_PORT PAYMENT_GRPC_HOST=0.0.0.0
-EXPOSE 28489 28491 28492
+EXPOSE 28489 28491 28492 28493
 HEALTHCHECK CMD wget -q -O /dev/null "http://127.0.0.1:${HTTP_PORT}/api/v1/health" || exit 1
 CMD ["/bin/service"]
 
