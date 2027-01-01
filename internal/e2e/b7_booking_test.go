@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
+	"github.com/bridge-care/backend/services/booking"
 )
 
 func b7BookingRequest() booking.CreateBookingRequest {

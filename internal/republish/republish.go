@@ -8,8 +8,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
-	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/services/ambulance"
+	"github.com/bridge-care/backend/services/booking"
 	"github.com/bridge-care/backend/services/consultation"
 	"github.com/bridge-care/backend/services/payment"
 )
@@ -44,7 +44,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, only string) error {
 func runTarget(ctx context.Context, pool *pgxpool.Pool, name string) error {
 	switch name {
 	case "orders":
-		if err := ordersaga.Booking.Republish(ctx, pool); err != nil {
+		if err := booking.RepublishOrders(ctx, pool); err != nil {
 			return err
 		}
 		if err := ambulance.RepublishOrders(ctx, pool); err != nil {

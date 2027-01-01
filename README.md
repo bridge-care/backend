@@ -8,7 +8,7 @@ Layanan backend modular monolith berbasis Go untuk platform layanan kesehatan te
 - `cmd/worker`: Proses latar belakang terpisah untuk penjadwal Redis Sorted Set berinterval 1 detik dan rekonsiliasi pesanan kedaluwarsa serta batas ruang tunggu berinterval 60 detik.
 - `cmd/seed`: Utilitas inisialisasi akun demo, katalog layanan, jadwal dokter, area cakupan poligon ambulans, dan armada awal.
 - `internal/domain/auth`: Registrasi pasien maupun tenaga kesehatan, autentikasi JWT ganda dengan rotasi dan daftar hitam token Redis, serta pemeliharaan profil akun.
-- `internal/domain/booking`: Katalog layanan klinis, penjadwalan slot `home_care_bookings` anti-irisan berbasis PostgreSQL `btree_gist` dan kunci distribusi Redis, alur status layanan, serta ringkasan tindakan medis.
+- `services/booking`: Katalog layanan klinis, penjadwalan slot `home_care_bookings` anti-irisan berbasis PostgreSQL `btree_gist` dan kunci distribusi Redis, alur status layanan, serta ringkasan tindakan medis.
 - `services/payment`: Inisiasi Midtrans Snap, verifikasi webhook SHA-512 dengan mutex Redis, pencatatan ledger di PostgreSQL, dan pengiriman event pembayaran ke pemilik pesanan.
 - `services/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket Lua sekali pakai 30 detik, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
 - `services/ambulance`: Validasi titik jemput dengan poligon PostGIS, pemilihan armada terdekat dengan `FOR UPDATE SKIP LOCKED`, pelacakan dan radar dispatcher lewat Redis, serta tagihan pasca-layanan.
@@ -34,7 +34,7 @@ cp .env.example .env
 Lengkapi variabel sensitif pada berkas `.env` sesuai lingkungan lokal Anda:
 
 - `HTTP_HOST` dan `HTTP_PORT`: Alamat dan port mendengarkan server API lokal (nilai bawaan `127.0.0.1` dan `28480`; di dalam kontainer Docker ditimpa ke `0.0.0.0` dan `8080`).
-- `DATABASE_URL`: URL koneksi PostgreSQL wajib untuk API, worker, dan seeder. Ganti `GANTI_PASSWORD` pada templat dengan kata sandi PostgreSQL yang dipakai.
+- `DATABASE_URL`: URL koneksi PostgreSQL wajib untuk API dan seeder. Ganti `GANTI_PASSWORD` pada templat dengan kata sandi PostgreSQL yang dipakai.
 - `REDIS_URL`: String koneksi Redis sasaran (bawaan `redis://127.0.0.1:28483/0`).
 - `NATS_URL`: Alamat broker NATS JetStream. Jika kosong, relay API meneruskan event ke konsumen di proses yang sama. Worker tidak menjalankan relay.
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`: URL tujuan ekspor trace API. Kosong berarti trace tidak diekspor.
@@ -64,7 +64,7 @@ go run ./cmd/republish -only=orders,fleets,ledger
 
 Tanpa `-only`, perintah menerbitkan seluruh jenis snapshot. Ini tidak menghapus data sumber atau memutar ulang event lama.
 
-Hentikan API dan worker versi lama sebelum menerapkan migrasi `000014`. Setelah dinyalakan kembali, API menjalankan relay untuk saga, audit, dan proyeksi; menjalankan pengirim notifikasi; serta mencoba ulang tagihan ambulans yang tertunda. API juga menangani penjadwal sesi, kedaluwarsa pesanan konsultasi, dan SLA ruang tunggu. Worker hanya menangani kedaluwarsa booking tanpa menjalankan relay. Payment menangani kedaluwarsa tagihan dan pengumuman ulang settlement di proses pemiliknya.
+Hentikan API dan worker versi lama sebelum menerapkan migrasi `000014`. Setelah dinyalakan kembali, API menjalankan relay untuk saga, audit, dan proyeksi; menjalankan pengirim notifikasi; serta mencoba ulang tagihan ambulans yang tertunda. API juga menangani penjadwal sesi, SLA ruang tunggu, serta kedaluwarsa booking dan konsultasi. `cmd/worker` tetap berjalan untuk Compose lama tanpa menjalankan pekerjaan latar. Payment menangani kedaluwarsa tagihan dan pengumuman ulang settlement di proses pemiliknya.
 
 Periksa kesehatan server API pada `127.0.0.1:28480`:
 
@@ -136,6 +136,19 @@ docker build --target service --build-arg SERVICE=consultation --build-arg SERVI
 HTTP memakai `127.0.0.1:28494` secara bawaan di host. Gateway pada origin publik yang sama dapat meneruskan `/api/v1/consultations`, `/api/v1/consultations/*`, rute jadwal dokter, dan `/ws/consultations` tanpa mengubah URL publik. Lampiran tetap di storage identity. Konsultasi memeriksa kepemilikan dari `consultation_files`; unduhan oleh lawan bicara masih memerlukan pemeriksaan storage terhadap database konsultasi yang berwenang. Jangan alihkan trafik produksi sebelum jalur ini tersedia.
 
 Jangan menjalankan `cmd/api` dan konsultasi mandiri dengan database berbeda pada broker yang sama: keduanya memasang konsumen konsultasi yang sama. Saat beralih, hentikan pemilik lama, tunggu pengiriman outbox, salin tabel konsultasi beserta ID dan waktu aslinya, lalu lanjutkan `outbox_seq_seq` dari batas sebelumnya. Proyeksi identity dapat dibangun lewat republish `users,providers,files` dari sumber identity. Jalankan `go run ./services/consultation/cmd republish orders` dengan `DATABASE_URL` konsultasi untuk membangun ulang snapshot pesanan, lalu nyalakan relay layanan. Jalankan republish `orders` monolith hanya selama monolith masih menjadi pemilik data konsultasi.
+
+### Menjalankan booking mandiri
+
+Siapkan database kosong yang mengizinkan `btree_gist` dan `uuid-ossp`. Ekspor `DATABASE_URL`, `NATS_URL`, `REDIS_URL`, dan `IDENTITY_JWKS_URL` sesuai `.env.example`. Pakai broker yang sama dengan payment dan Redis yang sama dengan identity serta semua replika booking. Ekspor `PAYMENT_GRPC_ADDR` dan `PAYMENT_BOOKING_TOKEN` yang dikenal payment. Token booking wajib di luar `development` dan `test`; booking tidak membaca token pemanggil lain atau kredensial Midtrans.
+
+```bash
+go run ./services/booking/cmd
+docker build --target service --build-arg SERVICE=booking --build-arg SERVICE_HTTP_PORT=28495 -t bridgecare-booking .
+```
+
+HTTP host memakai `127.0.0.1:28495`. Gateway pada origin publik yang sama meneruskan rute `/api/v1/bookings`, `/api/v1/bookings/*`, `/api/v1/providers`, `/api/v1/providers/*`, `/api/v1/services`, dan `/api/v1/admin/services` beserta rute turunannya tanpa mengubah URL publik.
+
+Jangan jalankan dua pemilik booking dengan database berbeda pada broker yang sama. Saat peralihan, hentikan pemilik lama, tunggu outbox terkirim, salin tabel booking termasuk katalog dan relasi penyedia, pertahankan ID dan waktu, lalu lanjutkan `outbox_seq_seq` dari batas sebelumnya. Bangun salinan identity dengan republish `users,providers`. Jalankan `go run ./services/booking/cmd republish orders` pada database booking untuk menerbitkan snapshot dari pemilik baru. `cmd/api` belum memiliki sakelar untuk melepas booking, sehingga peralihan produksi memerlukan pemisahan pemilik lama sebelum trafik dialihkan.
 
 ### Membuat ulang kode gRPC
 

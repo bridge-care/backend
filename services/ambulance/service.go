@@ -31,9 +31,7 @@ var (
 	ErrInvalidWSTicket  = errors.New("invalid or expired ambulance websocket ticket")
 )
 
-type PaymentInitiator interface {
-	CreateSnapTransaction(ctx context.Context, req *paymentcontract.CreateSnapTokenRequest) (*paymentcontract.CreateSnapTokenResponse, error)
-}
+type PaymentInitiator = paymentcontract.Initiator
 
 type Service struct {
 	repo             *Repository

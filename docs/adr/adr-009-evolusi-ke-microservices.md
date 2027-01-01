@@ -84,8 +84,16 @@ Database milik ambulans memuat PostGIS untuk area cakupan, pencarian armada, dan
 
 ### B9: konsultasi mandiri
 
-`services/consultation.New` merakit rute, konsumen identity dan payment, hub, serta penjadwal untuk `cmd/api` maupun binary konsultasi. Binary mandiri memverifikasi token pengguna lewat JWKS dan status sesi di Redis. Checkout memanggil payment lewat gRPC dengan `PAYMENT_CONSULTATION_TOKEN`. `cmd/worker` hanya merekonsiliasi kedaluwarsa booking.
+`services/consultation.New` merakit rute, konsumen identity dan payment, hub, serta penjadwal untuk `cmd/api` maupun binary konsultasi. Binary mandiri memverifikasi token pengguna lewat JWKS dan status sesi di Redis. Checkout memanggil payment lewat gRPC dengan `PAYMENT_CONSULTATION_TOKEN`.
 
 Kehadiran pasien dan dokter dicatat di Redis per koneksi selama 15 detik dan diperbarui setiap 5 detik. Putus normal melepas koneksi itu; kegagalan proses mengandalkan kedaluwarsa. Redis yang gagal diperiksa tidak memicu aktivasi. Perubahan atomik `PAID_WAITING_DOCTOR` ke `ACTIVE` memilih satu transaksi meskipun dua replika melihat kedua pihak hadir. Penjadwal memulihkan ZSET dari konsultasi aktif. Pengambilan jadwal atomik di Redis, penjaga peringatan, dan transisi SQL mencegah pengiriman ganda saat dua replika berjalan.
 
 Skema mandiri memiliki tabel konsultasi, salinan identity, dan tabel event. Event pesanan membawa snapshot status dan metadata operasi. Isi chat, lampiran, dan resume tidak masuk outbox; hub tetap mengirim chat melalui kanal privat Redis untuk WebSocket. Binary konsultasi tidak membaca tabel identity atau berkas fisik. Storage tetap memeriksa izin unduh; dalam monolith pemeriksaan lampiran memakai repository konsultasi yang sama. Cutover mandiri memerlukan jalur pemeriksaan unduhan terhadap pemilik data baru. Tidak ada sakelar konsumsi konsultasi di API: dua pemilik dengan database berbeda tidak boleh berbagi durable consumer yang sama. `consultation republish orders` berjalan di pemilik data aktif.
+
+### Booking mandiri (B10)
+
+`services/booking.New` merakit rute, konsumen identity dan payment, serta pekerjaan kedaluwarsa untuk `cmd/api` maupun binary booking. Binary memverifikasi token pengguna lewat JWKS dan memeriksa sesi di Redis. Checkout memanggil payment lewat gRPC dengan `PAYMENT_BOOKING_TOKEN`. `cmd/worker` tetap ada untuk Compose lama dan tidak menjalankan pekerjaan latar.
+
+Database booking memiliki katalog, data booking, salinan identity, dan tabel event. Constraint `btree_gist` sama dengan monolith dan menolak irisan slot untuk `CONFIRMED`, `IN_TRANSIT`, `IN_SERVICE`, dan `COMPLETED`. Saat beralih, jalankan `booking republish orders` pada pemilik data aktif. Pemilik lama dan baru tidak boleh mengonsumsi event booking bersamaan dengan database berbeda.
+
+Refund penuh dari dasbor Midtrans mengubah booking `CONFIRMED` dan konsultasi `PAID_WAITING_DOCTOR` menjadi `REFUNDED` dengan alasan `GATEWAY_REFUND` jika belum ada alasan. Slot booking kembali tersedia. Pesanan yang sedang dilayani atau sudah selesai tidak berubah. Jika event refund tiba sebelum settlement, konsumen mencatat alasan pada pesanan tanpa mengubah status; settlement berikutnya menyelesaikan refund tanpa masuk ke `REQUIRES_REFUND`. Refund admin tetap memakai alasan yang sudah dicatat pada pesanan.

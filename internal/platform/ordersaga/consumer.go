@@ -58,9 +58,7 @@ func (s Store) consume(ctx context.Context, tx pgx.Tx, event events.Event, after
 			changed, err = s.persist(ctx, tx, o.Ref, data.Reason, nil, nil)
 		}
 	case Refunded:
-		if o.Status == "REQUIRES_REFUND" {
-			changed, err = s.persist(ctx, tx, o.Ref, "REFUNDED", o.RefundReason, nil)
-		}
+		changed, err = s.applyRefund(ctx, tx, o, event)
 	}
 	if err != nil || !changed || after == nil {
 		return err
@@ -70,6 +68,34 @@ func (s Store) consume(ctx context.Context, tx pgx.Tx, event events.Event, after
 		return err
 	}
 	return after(ctx, tx, o)
+}
+
+const gatewayRefundReason = "GATEWAY_REFUND"
+
+func (s Store) applyRefund(ctx context.Context, tx pgx.Tx, o Order, event events.Event) (bool, error) {
+	var data Refund
+	if err := event.Decode(&data); err != nil {
+		return false, err
+	}
+	if data.At.IsZero() || !data.Amount.IsPositive() {
+		return false, events.ErrInvalidEvent
+	}
+	reason := o.RefundReason
+	if reason == nil {
+		value := gatewayRefundReason
+		reason = &value
+	}
+	if o.Status == "REQUIRES_REFUND" || s.kind != AmbulanceType && o.Status == s.confirmed {
+		return s.persist(ctx, tx, o.Ref, "REFUNDED", reason, nil)
+	}
+	if s.kind != AmbulanceType && o.PaidAt == nil && o.RefundReason == nil {
+		switch o.Status {
+		case s.pending, "CREATED", "CANCELLED", "EXPIRED":
+			_, err := tx.Exec(ctx, "UPDATE "+s.table+" SET refund_reason = $2 WHERE id = $1", o.Ref, reason)
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 func (s Store) applySettlement(ctx context.Context, tx pgx.Tx, o Order, event events.Event) (bool, error) {
@@ -120,6 +146,9 @@ func (s Store) settle(ctx context.Context, tx pgx.Tx, o Order, data Settlement) 
 	default:
 		return false, fmt.Errorf("cannot settle %s order in %s state", s.source, o.Status)
 	}
+	if o.RefundReason != nil && *o.RefundReason == gatewayRefundReason && s.kind != AmbulanceType {
+		return s.persist(ctx, tx, o.Ref, "REFUNDED", o.RefundReason, &data.At)
+	}
 	if !o.Amount.Equal(data.Amount) {
 		return s.requireRefund(ctx, tx, o.Ref, data.At, "AMOUNT_MISMATCH")
 	}
@@ -159,6 +188,6 @@ func (s Store) requireRefund(ctx context.Context, tx pgx.Tx, id uuid.UUID, paidA
 }
 
 func (s Store) persist(ctx context.Context, tx pgx.Tx, id uuid.UUID, status string, reason *string, paidAt *time.Time) (bool, error) {
-	query := "UPDATE " + s.table + " SET status = $2::" + s.enum + ", refund_reason = $3, paid_at = COALESCE($4, paid_at), updated_at = CURRENT_TIMESTAMP WHERE id = $1"
+	query := "UPDATE " + s.table + " SET status = $2::" + s.enum + ", refund_reason = COALESCE($3, refund_reason), paid_at = COALESCE($4, paid_at), updated_at = CURRENT_TIMESTAMP WHERE id = $1"
 	return s.Exec(ctx, tx, id, query, id, status, reason, paidAt)
 }

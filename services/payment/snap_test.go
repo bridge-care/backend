@@ -16,9 +16,8 @@ import (
 	"github.com/shopspring/decimal"
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
-	"github.com/bridge-care/backend/internal/domain/booking"
-	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
 	"github.com/bridge-care/backend/services/payment"
@@ -162,10 +161,10 @@ func TestSnapDiscardsGatewayTokenAfterPaymentClosed(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	sagatest.StartRelay(t, env)
-	sub := authz.Subject{Role: "PATIENT", UserID: uuid.MustParse("60000000-0000-0000-0000-000000000006")}
-	bkg := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, svc)
-	if _, err := bkg.MutateBookingStatus(ctx, sub, id, "CANCELLED"); err != nil {
+	if err := pgx.BeginFunc(ctx, env.PGPool, func(tx pgx.Tx) error {
+		_, err := ordersaga.Booking.Exec(ctx, tx, id, `UPDATE home_care_bookings SET status = 'CANCELLED' WHERE id = $1`, id)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {

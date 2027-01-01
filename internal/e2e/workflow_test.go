@@ -23,7 +23,6 @@ import (
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/auth"
-	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
@@ -32,6 +31,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
+	"github.com/bridge-care/backend/services/booking"
 	"github.com/bridge-care/backend/services/consultation"
 	"github.com/bridge-care/backend/services/payment"
 )

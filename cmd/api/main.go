@@ -18,11 +18,9 @@ import (
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
 	"github.com/bridge-care/backend/internal/domain/auth"
-	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/events"
-	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/paymentclient"
@@ -31,6 +29,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/storage"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/services/ambulance"
+	"github.com/bridge-care/backend/services/booking"
 	"github.com/bridge-care/backend/services/consultation"
 	"github.com/bridge-care/backend/services/notification"
 	"github.com/bridge-care/backend/services/payment"
@@ -43,7 +42,7 @@ type domainHandlers struct {
 	auth          *auth.Handler
 	authChecker   middleware.TokenRevocationChecker
 	publicKey     ed25519.PublicKey
-	booking       *booking.Handler
+	booking       func(chi.Router)
 	consultation  func(chi.Router)
 	ambulance     func(chi.Router)
 	payment       *payment.Handler
@@ -105,7 +104,7 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	authService.SetAuditLogger(authAudit)
 	authService.SetFileOwnershipChecker(storageRepo)
 
-	subs := identitycopy.Subscriptions("booking_identity")
+	var subs []events.Subscription
 	var paymentHandler *payment.Handler
 	var paymentJobs []func(context.Context)
 	if initiator == nil {
@@ -116,11 +115,9 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		subs = append(subs, payment.Subscriptions()...)
 		paymentJobs = append(paymentJobs, repo.RunReconciliation)
 	}
-	bookingService := booking.NewService(booking.NewRepository(pgPool), redisClient, initiator)
-	bookingAudit := audit.NewAuditService(pgPool, "booking")
-	bookingService.SetAuditLogger(bookingAudit)
-	subs = append(subs, booking.PaymentSubscription(redisClient))
 	baseAuth := middleware.Authenticate(token.NewLocalVerifier(signer.PublicKey()), authService)
+	bookings := booking.New(pgPool, redisClient, cfg, baseAuth, initiator)
+	subs = append(subs, bookings.Subscriptions...)
 	ambulances := ambulance.New(pgPool, redisClient, cfg, baseAuth, initiator)
 	subs = append(subs, ambulances.Subscriptions...)
 	consultations := consultation.New(pgPool, redisClient, cfg, baseAuth, initiator)
@@ -129,7 +126,8 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 	notify := notification.New(pgPool, cfg, nil)
 	subs = append(subs, reports.Subscriptions...)
 	subs = append(subs, notify.Subscriptions...)
-	jobs := append(notify.Jobs, ambulances.Jobs...)
+	jobs := append(notify.Jobs, bookings.Jobs...)
+	jobs = append(jobs, ambulances.Jobs...)
 	jobs = append(jobs, consultations.Jobs...)
 	jobs = append(jobs, paymentJobs...)
 
@@ -137,7 +135,7 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 		auth:          auth.NewHandler(authService, cfg.CookieSecure, cfg.RefreshTokenExpiryDays),
 		authChecker:   authService,
 		publicKey:     signer.PublicKey(),
-		booking:       booking.NewHandler(bookingService),
+		booking:       bookings.Routes,
 		consultation:  consultations.Routes,
 		ambulance:     ambulances.Routes,
 		payment:       paymentHandler,
@@ -187,14 +185,13 @@ func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 
 	r.Get(token.JWKSPath, token.NewJWKSHandler(h.publicKey))
 	baseAuthMW := middleware.Authenticate(token.NewLocalVerifier(h.publicKey), h.authChecker)
-	authMiddleware := withAuthAndIdempotency(baseAuthMW, middleware.Idempotency(redisClient, 24*time.Hour))
+	authMiddleware := servicehost.OrderIdempotency(baseAuthMW, redisClient, "/api/v1/admin/refunds")
 	if h.auth != nil {
 		h.auth.RegisterRoutes(r, baseAuthMW)
 		h.auth.RegisterAdminRoutes(r, authMiddleware)
 	}
 	if h.booking != nil {
-		h.booking.RegisterRoutes(r, authMiddleware)
-		h.booking.RegisterAdminRoutes(r, authMiddleware)
+		h.booking(r)
 	}
 	if h.consultation != nil {
 		h.consultation(r)
@@ -241,27 +238,6 @@ func scopedRateLimit(redisClient *goredis.Client) func(http.Handler) http.Handle
 			}
 			next.ServeHTTP(w, r)
 		})
-	}
-}
-
-func withAuthAndIdempotency(authMW, idemMW func(http.Handler) http.Handler) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return authMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPost && isIdempotentEndpoint(r.URL.Path) {
-				idemMW(next).ServeHTTP(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		}))
-	}
-}
-
-func isIdempotentEndpoint(path string) bool {
-	switch path {
-	case "/api/v1/bookings", "/api/v1/admin/refunds":
-		return true
-	default:
-		return false
 	}
 }
 

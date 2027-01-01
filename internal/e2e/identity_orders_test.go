@@ -11,8 +11,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/bridge-care/backend/internal/domain/auth"
-	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
+	"github.com/bridge-care/backend/services/booking"
 	"github.com/bridge-care/backend/services/consultation"
 )
 

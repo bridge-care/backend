@@ -11,7 +11,9 @@ Jalankan layanan infrastruktur dari direktori root workspace memakai `docker com
 go run cmd/api/main.go
 ```
 
-### B. Menjalankan Background Worker (Penjadwal ZSET 1 Detik & Rekonsiliasi 60 Detik)
+### B. Menjalankan Worker untuk Compose Lama
+
+API menjalankan penjadwal dan rekonsiliasi. Proses ini tidak menjalankan pekerjaan latar.
 ```bash
 go run cmd/worker/main.go
 ```
@@ -50,6 +52,16 @@ docker build --target service --build-arg SERVICE=notification -t bridgecare-not
 docker build --target service --build-arg SERVICE=reporting -t bridgecare-reporting .
 ```
 
+### G. Menjalankan Booking Mandiri (127.0.0.1:28495)
+
+Ekspor variabel [booking](../README.md#menjalankan-booking-mandiri) sebelum menjalankan layanan atau menerbitkan ulang snapshot pesanan.
+
+```bash
+go run ./services/booking/cmd
+go run ./services/booking/cmd republish orders
+docker build --target service --build-arg SERVICE=booking --build-arg SERVICE_HTTP_PORT=28495 -t bridgecare-booking .
+```
+
 ## 2. Pengujian Otomatis dan Cakupan Kode
 
 ### A. Pengujian Unit & Integrasi via testcontainers-go
@@ -67,12 +79,11 @@ TEST_DATABASE_URL="<dsn_uji>" TEST_REDIS_URL="<redis_uji>" GOMAXPROCS=4 go test 
 ### B. Pengujian pada Paket Domain Spesifik
 ```bash
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/domain/auth/...
-GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/domain/booking/...
+GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./services/booking/...
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./services/ambulance/...
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./services/consultation/...
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./services/payment/...
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/e2e/... ./internal/architecture/... -run TestAdmin
-GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/worker/...
 GOMAXPROCS=4 go test -p 1 -parallel 2 -v -race ./internal/e2e/...
 ```
 
