@@ -15,7 +15,9 @@ import (
 
 	"github.com/bridge-care/backend/internal/domain/admin"
 	"github.com/bridge-care/backend/internal/domain/booking"
+	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/audit"
+	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/token"
@@ -57,6 +59,7 @@ func setupAdminRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, string, st
 	signer, verifier := tokentest.New(t)
 	auditSvc := audit.NewAuditService(env.PGPool)
 	svc := admin.NewService(admin.NewRepository(env.PGPool), auditSvc)
+	svc.SetRefunder(payment.NewService(payment.NewRepository(env.PGPool), &config.Config{}, env.RedisClient))
 	svc.SetTokenRevoker(&stubTokenRevoker{}, 24*time.Hour)
 	r := chi.NewRouter()
 	admin.NewHandler(svc).RegisterRoutes(r, middleware.Authenticate(verifier))
@@ -144,6 +147,15 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 		Data admin.ServiceCatalogItem `json:"data"`
 	}
 	_ = json.NewDecoder(recSvcCreate.Body).Decode(&svcEnv)
+
+	fraction := admin.UpsertServiceRequest{ServiceName: "Tarif Pecahan", Category: "HOME_CARE", BaseRate: decimal.RequireFromString("275000.25")}
+	if rec := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", fraction, adminTok); rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("fractional catalog creation: %d %s", rec.Code, rec.Body)
+	}
+	fraction.ServiceName = "Terapi Infus Rumah"
+	if rec := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/services/"+svcEnv.Data.ID.String(), fraction, adminTok); rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("fractional catalog edit: %d %s", rec.Code, rec.Body)
+	}
 
 	recSvcDup := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", admin.UpsertServiceRequest{
 		ServiceName: "Terapi Infus Rumah",

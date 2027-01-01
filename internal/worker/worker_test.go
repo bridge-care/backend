@@ -15,6 +15,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 )
 
 func goredisZ(at time.Time, member string) goredis.Z {
@@ -97,6 +98,7 @@ collectLoop2:
 
 func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
 		t.Fatalf("seed db error: %v", err)
@@ -130,8 +132,8 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	instantWaitID := uuid.New()
 	instantOrderID := "ORDER-TC-INST-" + instantWaitID.String()[:8]
 	_, err = env.PGPool.Exec(ctx, `
-		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, max_duration_seconds, price, status)
-		VALUES ($1, $2, $3, $4, 1800, 150000, 'PAID_WAITING_DOCTOR')
+		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, max_duration_seconds, price, status, paid_at)
+		VALUES ($1, $2, $3, $4, 1800, 150000, 'PAID_WAITING_DOCTOR', NOW() - INTERVAL '11 minutes')
 	`, instantWaitID, "TC-INST-"+instantWaitID.String()[:8], patientID, doctorProviderID)
 	if err != nil {
 		t.Fatalf("insert instant wait consultation error: %v", err)
@@ -147,8 +149,8 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	futureWaitID := uuid.New()
 	futureOrderID := "ORDER-TC-FUT-" + futureWaitID.String()[:8]
 	_, err = env.PGPool.Exec(ctx, `
-		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, scheduled_start, max_duration_seconds, price, status)
-		VALUES ($1, $2, $3, $4, NOW() + INTERVAL '2 hours', 1800, 150000, 'PAID_WAITING_DOCTOR')
+		INSERT INTO consultations (id, consultation_code, patient_id, doctor_id, scheduled_start, max_duration_seconds, price, status, paid_at)
+		VALUES ($1, $2, $3, $4, NOW() + INTERVAL '2 hours', 1800, 150000, 'PAID_WAITING_DOCTOR', NOW() - INTERVAL '15 minutes')
 	`, futureWaitID, "TC-FUT-"+futureWaitID.String()[:8], patientID, doctorProviderID)
 	if err != nil {
 		t.Fatalf("insert future consultation error: %v", err)
@@ -190,6 +192,11 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	runner := NewRunner(env.PGPool, env.RedisClient, realtime.NewBroker(env.RedisClient))
 	runner.RunReconciliation(ctx)
 
+	sagatest.WaitStatus(t, env, "BOOKING", bID, "EXPIRED")
+	sagatest.WaitStatus(t, env, "BOOKING", orphanBID, "EXPIRED")
+	sagatest.WaitStatus(t, env, "CONSULTATION", expConsID, "EXPIRED")
+	sagatest.WaitStatus(t, env, "CONSULTATION", instantWaitID, "REQUIRES_REFUND")
+
 	var expConsStatus, orphanBStatus string
 	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM consultations WHERE id = $1", expConsID).Scan(&expConsStatus)
 	_ = env.PGPool.QueryRow(ctx, "SELECT status::text FROM home_care_bookings WHERE id = $1", orphanBID).Scan(&orphanBStatus)
@@ -205,9 +212,10 @@ func TestWorkerReconciliationPaymentsAndWaitingRoomSLA(t *testing.T) {
 	if bookingStatus != "EXPIRED" {
 		t.Fatalf("expected expired booking EXPIRED, got %s", bookingStatus)
 	}
-	if exists, _ := env.RedisClient.Exists(ctx, lockKey).Result(); exists != 0 {
-		t.Fatalf("expected expired booking slot lock %s to be deleted", lockKey)
-	}
+	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
+		exists, err := env.RedisClient.Exists(ctx, lockKey).Result()
+		return exists == 0, err
+	})
 	if instantStatus != "REQUIRES_REFUND" {
 		t.Fatalf("expected waiting room SLA timeout REQUIRES_REFUND, got %s", instantStatus)
 	}

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
 	"time"
@@ -95,8 +96,8 @@ func (r *Runner) dispatchSingleWarning(ctx context.Context, idStr string) {
 		return
 	}
 
-	var active bool
-	if err := r.pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM consultations WHERE id = $1 AND status = 'ACTIVE')", parsedID).Scan(&active); err != nil || !active {
+	status, err := consultation.NewRepository(r.pool).GetConsultationStatus(ctx, parsedID)
+	if err != nil || status != "ACTIVE" {
 		return
 	}
 	if r.broker == nil {
@@ -128,19 +129,13 @@ func (r *Runner) terminateConsultation(ctx context.Context, idStr string) {
 	if err != nil {
 		return
 	}
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE consultations
-		SET status = 'CONSULTATION_ENDED',
-		    actual_ended_at = CURRENT_TIMESTAMP,
-		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1 AND status = 'ACTIVE'
-	`, parsedID)
-	if err != nil {
+	_, err = consultation.NewRepository(r.pool).EndConsultationEarly(ctx, parsedID)
+	if err != nil && !errors.Is(err, consultation.ErrInvalidSessionState) {
 		slog.Error("worker_terminate_consultation_failed", slog.String("consultation_id", idStr), slog.String("error", err.Error()))
 		return
 	}
 	_ = r.redis.ZRem(ctx, consultation.WarningScheduleZSetKey, idStr).Err()
-	if tag.RowsAffected() == 0 || r.broker == nil {
+	if err != nil || r.broker == nil {
 		return
 	}
 	channelName := "consultation:channel:" + idStr

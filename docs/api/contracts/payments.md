@@ -1,7 +1,13 @@
 # Kontrak API: Pembayaran & Webhook Midtrans
 
+Tagihan booking dan konsultasi berlaku 15 menit sejak penerbitan Snap; tagihan ambulans berlaku 24 jam. Tagihan ambulans yang sudah terbit tidak diterbitkan ulang setelah kedaluwarsa.
+
 ## 1. POST /api/v1/payments/midtrans-webhook
-Menerima callback asinkron notifikasi transaksi pembayaran dari Midtrans. Titik akhir alias `/api/v1/payments/webhooks/midtrans` juga dilayani oleh handler yang sama. Verifikasi SHA-512 bersifat wajib (`HTTP 401` apabila `signature_key` tidak cocok atau kunci server kosong) serta mengembalikan `HTTP 404` untuk `order_id` yang tidak terdaftar dan `HTTP 422` bila nominal `gross_amount` tidak cocok terhadap baris pembayaran maupun nilai otoritatif target layanan, atau bila mata uang berbeda. Status webhook dinormalisasi ke huruf kecil sebelum pencatatan idempotensi. Peristiwa `capture` hanya dianggap lunas apabila `status_code` bernilai `"200"` dan `fraud_status` bernilai `"accept"`; nilai `"challenge"` menahan status `PENDING` dan nilai `"deny"` membatalkan tagihan tertunda. Status terminal `SETTLEMENT`/`CAPTURE` menolak regresi atau benturan peristiwa ganda (hanya mengizinkan transisi `refund` dan `chargeback`). Pada tagihan pasca-layanan ambulans, notifikasi settlement memutasi `ambulance_requests` dari `ARRIVED_HOSPITAL` menjadi `COMPLETED`.
+Menerima notifikasi Midtrans. Rute alias `/api/v1/payments/webhooks/midtrans` memakai handler yang sama. Tanda tangan SHA-512 wajib (`401` bila tidak cocok atau kunci server kosong). `404` berarti `order_id` tidak terdaftar. `422` berarti nominal berbeda dari `payments.gross_amount` atau mata uang tidak cocok. `capture` dianggap lunas hanya bila `status_code` adalah `200` dan `fraud_status` adalah `accept`.
+
+Webhook settlement mencatat status `SETTLEMENT`, satu `CREDIT PAYMENT_SETTLEMENT`, dan event dalam satu transaksi. Respons tidak menyatakan pesanan sudah dikonfirmasi. Konsumen pesanan membandingkan nominal dan menentukan konfirmasi atau `REQUIRES_REFUND`. Pembayaran untuk pesanan kedaluwarsa atau yang slotnya bentrok tetap dicatat sebagai uang masuk. Alasan refund ada pada pesanan, bukan pada baris kredit baru.
+
+Webhook `refund` dan `chargeback` hanya mengubah status pembayaran seperti sebelumnya. Keduanya tidak membuat entri DEBIT, mengubah status pesanan, atau menerbitkan event refund. Refund manual melalui admin mencatat DEBIT dan menerbitkan event terpisah.
 
 Request Headers:
 ```text
@@ -32,8 +38,8 @@ Response (200 OK - Mutasi Berhasil):
   "message": "Webhook event processed",
   "data": {
     "order_id": "ORDER-HC-20261011-0001",
-    "action": "MUTATION_APPLIED",
-    "status": "CONFIRMED"
+    "action": "SETTLEMENT_RECORDED",
+    "status": "SETTLEMENT"
   },
   "meta": {
     "timestamp": "2026-10-10T08:20:02Z",
@@ -59,28 +65,11 @@ Response (200 OK - Idempotent Duplikat Diabaikan):
 }
 ```
 
-Response (200 OK - Kompensasi Late Webhook):
-```json
-{
-  "success": true,
-  "message": "Webhook event processed",
-  "data": {
-    "order_id": "ORDER-HC-20261011-0001",
-    "action": "MUTATION_REQUIRES_REFUND",
-    "status": "REQUIRES_REFUND",
-    "reason": "SLOT_OVERLAPPED_DURING_LATE_SETTLEMENT"
-  },
-  "meta": {
-    "timestamp": "2026-10-10T08:35:00Z",
-    "request_id": "req-09"
-  }
-}
-```
 
 ---
 
 ## 2. GET /api/v1/payments
-Mengambil daftar pembayaran lintas layanan (`BOOKING`, `CONSULTATION`, `AMBULANCE`). Akun pasien hanya menerima tagihan miliknya sedangkan administrator dapat memantau seluruh transaksi.
+Mengambil daftar pembayaran lintas layanan (`BOOKING`, `CONSULTATION`, `AMBULANCE`). Pasien hanya melihat tagihan miliknya. `target_status` berasal dari salinan `payment_orders` dan dapat tertinggal dari status pesanan.
 
 Request Headers:
 ```text

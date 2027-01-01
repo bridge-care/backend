@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
 
 var (
@@ -90,6 +91,9 @@ func (r *Repository) DispatchAndCreateRequestTx(ctx context.Context, req *Reques
 	}
 
 	if err := insertRequestTx(ctx, tx, req); err != nil {
+		return nil, err
+	}
+	if err := ordersaga.Ambulance.Append(ctx, tx, req.ID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

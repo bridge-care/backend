@@ -49,7 +49,7 @@ Response (201 Created):
 ---
 
 ## 2. POST /api/v1/auth/register/provider
-Mendaftarkan akun tenaga kesehatan baru (`DOCTOR`, `NURSE`, atau `PHYSIOTHERAPIST`) beserta profil kredensial STR/SIP dengan status awal menunggu verifikasi. Permintaan peran `ADMIN` ditolak dengan HTTP `403`.
+Mendaftarkan akun tenaga kesehatan baru (`DOCTOR`, `NURSE`, atau `PHYSIOTHERAPIST`) beserta profil kredensial STR/SIP dengan status awal menunggu verifikasi. Permintaan peran `ADMIN` ditolak dengan HTTP `403`. `hourly_rate` wajib berupa rupiah bulat positif; tarif pecahan ditolak dengan `422`.
 
 Request Headers:
 ```text
@@ -216,6 +216,8 @@ Response Payload (200 OK):
 
 ## 6. PUT /api/v1/auth/profile
 Memperbarui biodata kontak, rekam medis dasar pasien, maupun biografi serta berkas dokumen STR/SIP tenaga kesehatan tanpa mengizinkan perubahan status verifikasi mandiri. URL `str_document_url` dan `sip_document_url` wajib berformat `/api/v1/uploads/{id}` dan dimiliki akun pemanggil. Perubahan pada `str_document_url`, `sip_document_url`, atau `specialization` milik tenaga kesehatan berstatus `VERIFIED` secara atomik mereset status menjadi `PENDING` (`is_verified = false`) dan mencabut sesi token aktif sampai administrator memverifikasi ulang.
+
+Jika dikirim, `hourly_rate` wajib berupa rupiah bulat positif. Tarif pecahan ditolak dengan `422`.
 
 Request Headers:
 ```text

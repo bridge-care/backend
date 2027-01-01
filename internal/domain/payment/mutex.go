@@ -16,16 +16,6 @@ end
 return 0
 `)
 
-var deleteOwnedSlotLocksScript = redis.NewScript(`
-local deleted = 0
-for i = 1, #KEYS do
-	if redis.call("GET", KEYS[i]) == ARGV[1] then
-		deleted = deleted + redis.call("DEL", KEYS[i])
-	end
-end
-return deleted
-`)
-
 func (s *Service) acquireWebhookMutex(ctx context.Context, orderID string) (string, error) {
 	if s.redis == nil {
 		return "", nil
@@ -59,17 +49,4 @@ func (s *Service) releaseWebhookMutex(ctx context.Context, orderID string, token
 	}
 	mutexKey := "lock:webhook:" + orderID
 	_ = releaseTokenMutexScript.Run(ctx, s.redis, []string{mutexKey}, token).Err()
-}
-
-func (s *Service) releaseOwnedBookingSlotLocks(ctx context.Context, providerID uuid.UUID, bookingID uuid.UUID, start time.Time, end time.Time) {
-	if s.redis == nil {
-		return
-	}
-	var keys []string
-	for cur := start.UTC(); cur.Before(end.UTC()); cur = cur.Add(time.Hour) {
-		keys = append(keys, fmt.Sprintf("lock:slot:%s:%d", providerID, cur.Unix()))
-	}
-	if len(keys) > 0 {
-		_ = deleteOwnedSlotLocksScript.Run(ctx, s.redis, keys, bookingID.String()).Err()
-	}
 }

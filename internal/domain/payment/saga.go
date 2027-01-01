@@ -1,0 +1,116 @@
+package payment
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/shopspring/decimal"
+
+	"github.com/bridge-care/backend/internal/platform/events"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
+)
+
+var ErrRefundNotEligible = errors.New("order is not in REQUIRES_REFUND status")
+
+func Subscriptions() []events.Subscription {
+	return []events.Subscription{
+		{Consumer: "payment_booking", Source: "booking", Names: []string{ordersaga.OrderChanged}, Handler: projectOrder(ordersaga.BookingType)},
+		{Consumer: "payment_consultation", Source: "consultation", Names: []string{ordersaga.OrderChanged}, Handler: projectOrder(ordersaga.ConsultationType)},
+		{Consumer: "payment_ambulance", Source: "ambulance", Names: []string{ordersaga.OrderChanged}, Handler: projectOrder(ordersaga.AmbulanceType)},
+	}
+}
+
+func projectOrder(kind string) events.Handler {
+	return func(ctx context.Context, tx pgx.Tx, event events.Event) error {
+		var o ordersaga.Order
+		if err := event.Decode(&o); err != nil {
+			return err
+		}
+		if o.Type != kind || o.Ref.String() != event.AggregateID || event.Version <= 0 {
+			return events.ErrInvalidEvent
+		}
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO payment_orders (order_type, order_ref, patient_id, status, amount, refund_reason, paid_at, version)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (order_type, order_ref) DO UPDATE SET patient_id = EXCLUDED.patient_id, status = EXCLUDED.status,
+			amount = EXCLUDED.amount, refund_reason = EXCLUDED.refund_reason, paid_at = EXCLUDED.paid_at, version = EXCLUDED.version, updated_at = CURRENT_TIMESTAMP
+			WHERE payment_orders.version < EXCLUDED.version
+		`, o.Type, o.Ref, o.PatientID, o.Status, o.Amount, o.RefundReason, o.PaidAt, event.Version)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		if o.Status == "CANCELLED" || o.Status == "EXPIRED" {
+			return closeUnissued(ctx, tx, o)
+		}
+		return nil
+	}
+}
+
+func closeUnissued(ctx context.Context, tx pgx.Tx, o ordersaga.Order) error {
+	status := "CANCEL"
+	if o.Status == "EXPIRED" {
+		status = "EXPIRE"
+	}
+	var orderID string
+	err := tx.QueryRow(ctx, `
+		UPDATE payments SET transaction_status = $3::payment_gateway_status_enum
+		WHERE CASE $1 WHEN 'BOOKING' THEN booking_id WHEN 'CONSULTATION' THEN consultation_id ELSE ambulance_request_id END = $2
+		  AND transaction_status = 'PENDING' AND payment_token IS NULL
+		RETURNING order_id
+	`, o.Type, o.Ref, status).Scan(&orderID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	target := ordersaga.Target{OrderID: orderID, Type: o.Type, Ref: o.Ref}
+	return ordersaga.AppendPayment(ctx, tx, orderID, ordersaga.Closed, ordersaga.Closure{Target: target, Reason: o.Status})
+}
+
+type RefundReceipt struct {
+	OrderID        string          `json:"order_id"`
+	RefundStatus   string          `json:"refund_status"`
+	RefundedAmount decimal.Decimal `json:"refunded_amount"`
+	ProcessedAt    time.Time       `json:"processed_at"`
+}
+
+func (s *Service) Refund(ctx context.Context, orderID, reason string) (*RefundReceipt, error) {
+	var receipt *RefundReceipt
+	err := pgx.BeginFunc(ctx, s.repo.pool, func(tx pgx.Tx) error {
+		p, err := s.repo.LockPaymentByOrderIDTx(ctx, tx, orderID)
+		if err != nil {
+			return err
+		}
+		if p.TransactionStatus != "SETTLEMENT" && p.TransactionStatus != "CAPTURE" {
+			return ErrRefundNotEligible
+		}
+		target := p.target()
+		var status string
+		err = tx.QueryRow(ctx, `SELECT status FROM payment_orders WHERE order_type = $1 AND order_ref = $2 FOR UPDATE`, target.Type, target.Ref).Scan(&status)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && status != "REQUIRES_REFUND" {
+			return ErrRefundNotEligible
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE payments SET transaction_status = 'REFUND' WHERE id = $1`, p.ID); err != nil {
+			return err
+		}
+		if err := s.repo.AppendChainedLedgerTx(ctx, tx, &p.ID, orderID, "DEBIT", p.GrossAmount, "MANUAL_ADMIN_REFUND", reason); err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		if err := ordersaga.AppendPayment(ctx, tx, orderID, ordersaga.Refunded, ordersaga.Refund{Target: target, Amount: p.GrossAmount, At: now}); err != nil {
+			return err
+		}
+		receipt = &RefundReceipt{OrderID: orderID, RefundStatus: "REFUNDED", RefundedAmount: p.GrossAmount, ProcessedAt: now}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return receipt, nil
+}

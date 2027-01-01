@@ -50,11 +50,16 @@ func (g *MidtransSnapGateway) CreateTransaction(_ context.Context, req *CreateSn
 			OrderID:  req.OrderID,
 			GrossAmt: req.GrossAmount.Round(0).IntPart(),
 		},
+		Expiry: &snap.ExpiryDetails{Unit: "minute", Duration: req.expiryMinutes()},
 		CustomerDetail: &midtrans.CustomerDetails{
 			FName: req.Customer.FullName,
 			Email: req.Customer.Email,
 			Phone: req.Customer.Phone,
 		},
+	}
+
+	if !req.snapStartsAt.IsZero() {
+		snapReq.Expiry.StartTime = req.snapStartsAt.Format("2006-01-02 15:04:05 -0700")
 	}
 
 	snapResp, err := snapClient.CreateTransaction(snapReq)

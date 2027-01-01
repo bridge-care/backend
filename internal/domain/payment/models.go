@@ -5,9 +5,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
+
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
 
 type Payment struct {
+	ownerID            *uuid.UUID
 	ID                 uuid.UUID       `json:"id"`
 	OrderID            string          `json:"order_id"`
 	BookingID          *uuid.UUID      `json:"booking_id,omitempty"`
@@ -61,6 +64,8 @@ type WebhookProcessingResult struct {
 }
 
 type CreateSnapTokenRequest struct {
+	snapStartsAt       time.Time
+	PatientID          uuid.UUID       `json:"-"`
 	OrderID            string          `json:"order_id"`
 	BookingID          *uuid.UUID      `json:"booking_id,omitempty"`
 	ConsultationID     *uuid.UUID      `json:"consultation_id,omitempty"`
@@ -77,4 +82,17 @@ type CreateSnapTokenResponse struct {
 	OrderID     string `json:"order_id"`
 	Token       string `json:"token"`
 	RedirectURL string `json:"redirect_url"`
+}
+
+func (p *Payment) target() ordersaga.Target {
+	target := ordersaga.Target{OrderID: p.OrderID}
+	switch {
+	case p.BookingID != nil:
+		target.Type, target.Ref = ordersaga.BookingType, *p.BookingID
+	case p.ConsultationID != nil:
+		target.Type, target.Ref = ordersaga.ConsultationType, *p.ConsultationID
+	case p.AmbulanceRequestID != nil:
+		target.Type, target.Ref = ordersaga.AmbulanceType, *p.AmbulanceRequestID
+	}
+	return target
 }

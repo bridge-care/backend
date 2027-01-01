@@ -112,8 +112,8 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
-    PatientContactUnavailable:
-      description: Kontak pasien belum tersalin. Kode galat `SERVICE_UNAVAILABLE`. Permintaan yang gagal tidak membuat pesanan atau mengubah status. Klien dapat mencoba lagi.
+    OrderTemporarilyUnavailable:
+      description: Kontak pasien belum tersalin atau gateway pembayaran tidak tersedia. Kode galat `SERVICE_UNAVAILABLE`. Jika gateway gagal setelah pesanan dibuat, pesanan dibatalkan.
       content:
         application/json:
           schema:
@@ -329,7 +329,8 @@ components:
         specialization:
           type: string
         hourly_rate:
-          type: number
+          type: integer
+          minimum: 1
         str_document_url:
           type: ['string', 'null']
         sip_document_url:
@@ -516,7 +517,8 @@ components:
         specialization:
           type: ['string', 'null']
         hourly_rate:
-          type: ['number', 'null']
+          type: ['integer', 'null']
+          minimum: 1
         bio:
           type: ['string', 'null']
         str_document_url:
@@ -1079,7 +1081,7 @@ components:
         destination_hospital_name:
           type: ['string', 'null']
         status:
-          type: string
+          $ref: '#/components/schemas/AmbulanceRequestStatus'
         estimated_distance_km:
           type: ['number', 'null']
         total_fare:
@@ -1090,6 +1092,9 @@ components:
         updated_at:
           type: string
           format: date-time
+    AmbulanceRequestStatus:
+      type: string
+      enum: [SEARCHING_FLEET, NO_FLEET_AVAILABLE, FLEET_ASSIGNED, EN_ROUTE_PICKUP, ON_SCENE, EN_ROUTE_HOSPITAL, ARRIVED_HOSPITAL, COMPLETED, CANCELLED, REQUIRES_REFUND, REFUNDED]
     AmbulanceFleetStatus:
       type: object
       required: [id, vehicle_plate_number, model_name, driver_id, operational_status, is_active]
@@ -1145,19 +1150,21 @@ components:
           type: string
     AmbulanceUpdateStatusResponse:
       type: object
-      required: [request_id, previous_status, current_status, total_fare]
+      required: [request_id, previous_status, current_status, total_fare, payment_details]
       properties:
         request_id:
           type: string
           format: uuid
         previous_status:
-          type: string
+          $ref: '#/components/schemas/AmbulanceRequestStatus'
         current_status:
-          type: string
+          $ref: '#/components/schemas/AmbulanceRequestStatus'
         total_fare:
           type: number
         payment_details:
-          $ref: '#/components/schemas/AmbulancePostServicePayment'
+          oneOf:
+            - $ref: '#/components/schemas/AmbulancePostServicePayment'
+            - type: 'null'
     AdminProviderItem:
       type: object
       required: [id, user_id, full_name, email, phone_number, role, str_number, specialization, hourly_rate, rating, total_reviews, is_verified, verification_status, created_at]
@@ -1227,7 +1234,8 @@ components:
         description:
           type: string
         base_rate:
-          type: number
+          type: integer
+          minimum: 1
         is_active:
           type: boolean
     AdminCreateFleetRequest:
@@ -1839,7 +1847,7 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationError'
         '503':
-          $ref: '#/components/responses/PatientContactUnavailable'
+          $ref: '#/components/responses/OrderTemporarilyUnavailable'
   /api/v1/bookings/{id}:
     get:
       tags: [Booking]
@@ -1951,7 +1959,7 @@ paths:
               $ref: '#/components/schemas/MidtransWebhookPayload'
       responses:
         '200':
-          description: Webhook diproses atau diabaikan secara idempoten
+          description: Settlement dicatat dengan action SETTLEMENT_RECORDED dan status SETTLEMENT. Konfirmasi pesanan berjalan melalui event. Notifikasi ganda diabaikan.
           content:
             application/json:
               schema:
@@ -2169,7 +2177,7 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationError'
         '503':
-          $ref: '#/components/responses/PatientContactUnavailable'
+          $ref: '#/components/responses/OrderTemporarilyUnavailable'
   /api/v1/consultations/{id}/ice-servers:
     get:
       tags: [Consultation]
@@ -2492,8 +2500,6 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '422':
           $ref: '#/components/responses/ValidationError'
-        '503':
-          $ref: '#/components/responses/PatientContactUnavailable'
   /api/v1/ambulance/fleets:
     get:
       tags: [Ambulance]
@@ -2905,7 +2911,7 @@ paths:
     post:
       tags: [Admin]
       operationId: adminProcessRefund
-      summary: Menyelesaikan refund manual transaksi REQUIRES_REFUND ke REFUNDED disertai entri DEBIT
+      summary: Mencatat refund manual dan entri DEBIT, lalu mengirim event refund ke domain pesanan
       security:
         - bearerAuth: []
       parameters:

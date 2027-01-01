@@ -139,7 +139,7 @@ Response (200 OK):
 ## 4. PATCH /api/v1/ambulance/requests/{id}/status
 Pengemudi memutasi status tahapan penjemputan darurat.
 
-Jika transisi ke `ARRIVED_HOSPITAL` perlu menghasilkan tagihan dan kontak pasien belum tersalin setelah menunggu paling lama 2 detik, API mengembalikan `503 SERVICE_UNAVAILABLE`. Status permintaan dan armada tidak berubah. Klien dapat mencoba lagi.
+Ketika tarif lebih dari nol, transisi ke `ARRIVED_HOSPITAL` menyimpan penanda tagihan sebelum mencoba menerbitkannya. Jika kontak belum tersedia atau gateway gagal, respons tetap `200` dengan `payment_details: null`. API mencoba kembali dan mengirim pesan WebSocket `STATUS_UPDATED` ketika tagihan terbit. Pasien juga dapat meminta `GET /api/v1/payments/ORDER-<request_code>` untuk mengambil `payment_token` dan `redirect_url`.
 
 Request Headers:
 ```text
@@ -158,9 +158,11 @@ Nilai `status` yang diizinkan untuk transisi:
 - `EN_ROUTE_PICKUP`: Armada meluncur menuju titik penjemputan.
 - `ON_SCENE`: Armada tiba di lokasi penjemputan pasien.
 - `EN_ROUTE_HOSPITAL`: Pasien berada di dalam ambulans menuju rumah sakit.
-- `ARRIVED_HOSPITAL`: Tiba di instalasi gawat darurat; armada beralih kembali ke `AVAILABLE`, jarak aktual dari telemetri dihitung ke `total_fare`, dan tagihan Midtrans pasca-layanan diterbitkan di `payment_details`.
-- `COMPLETED`: Tugas selesai penuh setelah pembayaran pasca-layanan dilunasi melalui webhook Midtrans. Transisi `ARRIVED_HOSPITAL -> COMPLETED` melalui REST API ditolak (`HTTP 403`) bagi `AMBULANCE_DRIVER` dan `DISPATCHER`; khusus `ADMIN` diizinkan hanya bila baris pembayaran terkait berstatus `SETTLEMENT` atau `CAPTURE`.
+- `ARRIVED_HOSPITAL`: Tiba di instalasi gawat darurat; armada beralih kembali ke `AVAILABLE`, jarak aktual dari telemetri dihitung ke `total_fare`, dan tagihan Midtrans pasca-layanan diberikan di `payment_details` jika sudah terbit.
+- `COMPLETED`: Konsumen settlement menyelesaikan perjalanan yang tagihannya lunas. Jika status masih `ARRIVED_HOSPITAL`, `ADMIN` dan driver armada terkait hanya dapat menyelesaikannya setelah `paid_at` tercatat. Dispatcher tidak dapat menyelesaikan transisi ini.
 - `CANCELLED`: Pembatalan tugas darurat (melepaskan armada kembali ke `AVAILABLE`).
+
+`REQUIRES_REFUND` dan `REFUNDED` dihasilkan oleh saga, bukan dikirim sebagai permintaan transisi driver. Tagihan yang kedaluwarsa setelah pasien tiba tidak membatalkan perjalanan.
 
 Response (200 OK - Transisi ARRIVED_HOSPITAL):
 ```json

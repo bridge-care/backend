@@ -16,7 +16,6 @@ import (
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
-	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/testutil"
 )
@@ -226,13 +225,6 @@ func TestTelemetryIsolationAndPostServicePaymentLifecycle(t *testing.T) {
 			t.Fatalf("expected authorization rejection before contact lookup, got %v", err)
 		}
 	}
-	if _, err := svc.UpdateStatus(ctx, driverSub, res.RequestID, "ARRIVED_HOSPITAL"); !errors.Is(err, identitycopy.ErrNotReady) {
-		t.Fatalf("missing projection should prevent final transition, got %v", err)
-	}
-	var statusWhileMissing string
-	if err := env.PGPool.QueryRow(ctx, `SELECT status::text FROM ambulance_requests WHERE id = $1`, res.RequestID).Scan(&statusWhileMissing); err != nil || statusWhileMissing != "EN_ROUTE_HOSPITAL" {
-		t.Fatalf("transition was committed without patient contact: %q %v", statusWhileMissing, err)
-	}
 	testutil.CopyIdentityFixtures(t, env)
 
 	arrivedRes, err := svc.UpdateStatus(ctx, driverSub, res.RequestID, "ARRIVED_HOSPITAL")
@@ -255,8 +247,8 @@ func TestTelemetryIsolationAndPostServicePaymentLifecycle(t *testing.T) {
 		t.Fatalf("expected persisted payment row for post-service billing, count=%d", payCount)
 	}
 
-	if _, err := svc.UpdateStatus(ctx, driverSub, res.RequestID, "COMPLETED"); !errors.Is(err, authz.ErrAccessDenied) {
-		t.Fatalf("expected ErrAccessDenied for driver completing ARRIVED_HOSPITAL, got %v", err)
+	if _, err := svc.UpdateStatus(ctx, driverSub, res.RequestID, "COMPLETED"); !errors.Is(err, ambulance.ErrInvalidTransition) {
+		t.Fatalf("expected driver completion rejected before settlement, got %v", err)
 	}
 	if _, err := svc.UpdateStatus(ctx, authz.Subject{UserID: uuid.New(), Role: "DISPATCHER"}, res.RequestID, "COMPLETED"); !errors.Is(err, authz.ErrAccessDenied) {
 		t.Fatalf("expected ErrAccessDenied for dispatcher completing ARRIVED_HOSPITAL, got %v", err)
@@ -265,7 +257,7 @@ func TestTelemetryIsolationAndPostServicePaymentLifecycle(t *testing.T) {
 	if _, err := svc.UpdateStatus(ctx, adminSub, res.RequestID, "COMPLETED"); !errors.Is(err, ambulance.ErrInvalidTransition) {
 		t.Fatalf("expected admin denied COMPLETED without SETTLEMENT payment, got %v", err)
 	}
-	_, _ = env.PGPool.Exec(ctx, "UPDATE payments SET transaction_status = 'SETTLEMENT' WHERE order_id = $1", arrivedRes.PaymentDetails.OrderID)
+	_, _ = env.PGPool.Exec(ctx, "UPDATE ambulance_requests SET paid_at = CURRENT_TIMESTAMP WHERE id = $1", res.RequestID)
 	if _, err := svc.UpdateStatus(ctx, adminSub, res.RequestID, "COMPLETED"); err != nil {
 		t.Fatalf("expected admin COMPLETED allowed after SETTLEMENT, got %v", err)
 	}

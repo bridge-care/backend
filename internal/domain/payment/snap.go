@@ -1,0 +1,115 @@
+package payment
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+var ErrSnapUnavailable = errors.New("payment gateway is temporarily unavailable")
+
+func (req *CreateSnapTokenRequest) expiryMinutes() int64 {
+	if req.AmbulanceRequestID != nil {
+		return 24 * 60
+	}
+	return 15
+}
+
+func (s *Service) CreateSnapTransaction(ctx context.Context, req *CreateSnapTokenRequest) (*CreateSnapTokenResponse, error) {
+	if err := validateSnapRequest(req); err != nil {
+		return nil, err
+	}
+	wait, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for wait.Err() == nil {
+		claim := uuid.New()
+		p, acquired, err := s.repo.reserveSnap(wait, req, claim)
+		if err != nil {
+			return nil, err
+		}
+		if p.PaymentToken != nil && p.RedirectURL != nil {
+			return &CreateSnapTokenResponse{OrderID: p.OrderID, Token: *p.PaymentToken, RedirectURL: *p.RedirectURL}, nil
+		}
+		if acquired {
+			return s.issueSnap(ctx, req, claim)
+		}
+		select {
+		case <-ticker.C:
+		case <-wait.Done():
+		}
+	}
+	return nil, fmt.Errorf("%w: %w", ErrSnapUnavailable, wait.Err())
+}
+
+func (r *Repository) reserveSnap(ctx context.Context, req *CreateSnapTokenRequest, claim uuid.UUID) (*Payment, bool, error) {
+	requested := Payment{OrderID: req.OrderID, BookingID: req.BookingID, ConsultationID: req.ConsultationID, AmbulanceRequestID: req.AmbulanceRequestID}
+	var p *Payment
+	var acquired bool
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		patient := req.PatientID
+		if patient == uuid.Nil {
+			target := requested.target()
+			if err := tx.QueryRow(ctx, `SELECT patient_id FROM payment_orders WHERE order_type = $1 AND order_ref = $2`, target.Type, target.Ref).Scan(&patient); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrValidation
+				}
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO payments (order_id, booking_id, consultation_id, ambulance_request_id, patient_id, gross_amount, expiry_time)
+			VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp() + $7::bigint * INTERVAL '1 minute')
+			ON CONFLICT (order_id) DO NOTHING
+		`, req.OrderID, req.BookingID, req.ConsultationID, req.AmbulanceRequestID, patient, req.GrossAmount, req.expiryMinutes()); err != nil {
+			return err
+		}
+		var err error
+		p, err = r.LockPaymentByOrderIDTx(ctx, tx, req.OrderID)
+		if err != nil {
+			return err
+		}
+		if p.target() != requested.target() || !p.GrossAmount.Equal(req.GrossAmount) || p.ownerID != nil && *p.ownerID != patient {
+			return ErrValidation
+		}
+		if p.TransactionStatus != "PENDING" {
+			return ErrSnapUnavailable
+		}
+		if p.PaymentToken != nil {
+			return nil
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE payments SET snap_claim_id = $2, snap_claim_until = clock_timestamp() + INTERVAL '2 minutes'
+			WHERE order_id = $1 AND (snap_claim_until IS NULL OR snap_claim_until <= clock_timestamp())
+		`, req.OrderID, claim)
+		acquired = tag.RowsAffected() == 1
+		return err
+	})
+	return p, acquired, err
+}
+
+func (s *Service) issueSnap(ctx context.Context, req *CreateSnapTokenRequest, claim uuid.UUID) (*CreateSnapTokenResponse, error) {
+	issued := *req
+	issued.snapStartsAt = time.Now().UTC().Truncate(time.Second)
+	res, issueErr := s.gateway.CreateTransaction(ctx, &issued)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if issueErr != nil || res == nil || res.Token == "" || res.RedirectURL == "" {
+		_, err := s.repo.pool.Exec(saveCtx, `UPDATE payments SET snap_claim_id = NULL, snap_claim_until = NULL WHERE order_id = $1 AND snap_claim_id = $2`, req.OrderID, claim)
+		return nil, errors.Join(ErrSnapUnavailable, issueErr, err)
+	}
+	tag, err := s.repo.pool.Exec(saveCtx, `
+		UPDATE payments
+		SET payment_token = $3, redirect_url = $4, expiry_time = $5, snap_claim_id = NULL, snap_claim_until = NULL
+		WHERE order_id = $1 AND snap_claim_id = $2 AND payment_token IS NULL AND transaction_status = 'PENDING'
+	`, req.OrderID, claim, res.Token, res.RedirectURL, issued.snapStartsAt.Add(time.Duration(issued.expiryMinutes())*time.Minute))
+	if err != nil || tag.RowsAffected() != 1 {
+		return nil, errors.Join(ErrSnapUnavailable, err)
+	}
+	return &CreateSnapTokenResponse{OrderID: req.OrderID, Token: res.Token, RedirectURL: res.RedirectURL}, nil
+}

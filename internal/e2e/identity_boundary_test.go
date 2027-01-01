@@ -12,9 +12,19 @@ import (
 )
 
 func TestDomainQueriesDoNotReadIdentityTables(t *testing.T) {
-	pattern := regexp.MustCompile(`(?i)\b(?:users|user_profiles|healthcare_providers|uploaded_files)\b`)
+	assertDomainBoundary(t, []string{"booking", "consultation", "ambulance"}, `(?i)\b(?:users|user_profiles|healthcare_providers|uploaded_files)\b`)
+}
+
+func TestPaymentSagaDomainBoundaries(t *testing.T) {
+	assertDomainBoundary(t, []string{"payment"}, `(?i)\b(?:home_care_bookings|consultations|ambulance_requests)\b`)
+	assertDomainBoundary(t, []string{"booking", "consultation", "ambulance"}, `(?i)\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:public\.)?(?:payments|payment_webhook_events|financial_ledger_entries)\b`)
+}
+
+func assertDomainBoundary(t *testing.T, domains []string, forbidden string) {
+	t.Helper()
+	pattern := regexp.MustCompile(forbidden)
 	sources := os.DirFS(testutil.BackendRoot())
-	for _, domain := range []string{"booking", "consultation", "ambulance"} {
+	for _, domain := range domains {
 		files, err := fs.Glob(sources, path.Join("internal", "domain", domain, "*.go"))
 		if err != nil || len(files) == 0 {
 			t.Fatalf("list %s sources: %v", domain, err)

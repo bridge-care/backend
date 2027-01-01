@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/bridge-care/backend/internal/platform/authz"
-	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/response"
 )
@@ -221,8 +220,6 @@ func parsePageLimit(rawPage, rawLimit string) (int, int) {
 
 func handleAmbulanceError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, identitycopy.ErrNotReady):
-		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Patient contact is temporarily unavailable", nil)
 	case errors.Is(err, ErrRequestNotFound), errors.Is(err, ErrFleetNotFound):
 		response.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error(), nil)
 	case errors.Is(err, ErrActiveRequestExists):

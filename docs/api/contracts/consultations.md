@@ -3,7 +3,11 @@
 ## 1. POST /api/v1/consultations
 Menginisiasi pesanan sesi telekonsultasi dokter berbayar dan menerbitkan token Snap pembayaran.
 
+Tarif dokter lama yang pecahan dibulatkan ke rupiah terdekat saat pesanan dibuat. Nominal pesanan dan tagihan sama.
+
 Jika kontak pasien belum tersalin setelah menunggu paling lama 2 detik, API mengembalikan `503 SERVICE_UNAVAILABLE`. Pesanan tidak dibuat dan kuota tidak dikunci. Klien dapat mencoba lagi.
+
+Jika gateway gagal setelah pesanan dibuat, API juga mengembalikan `503` dan membatalkan pesanan. Pesanan menjadi `PAID_WAITING_DOCTOR` setelah event settlement diproses. Batas waktu tunggu dihitung dari waktu pembayaran atau jadwal, mana yang lebih akhir.
 
 Request Headers:
 ```text

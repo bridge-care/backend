@@ -13,12 +13,15 @@ import (
 	"github.com/bridge-care/backend/internal/domain/admin"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 )
 
 func TestAdminRefundsMetricsCursorLedgerAndAuditLogs(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	r, adminTok, _, auditSvc := setupAdminRouter(t, env)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
@@ -81,6 +84,11 @@ func TestAdminRefundsMetricsCursorLedgerAndAuditLogs(t *testing.T) {
 		t.Fatalf("unexpected metrics before refund: %+v", metricsEnv.Data)
 	}
 
+	sagatest.PublishFixture(t, env, ordersaga.Booking, bkgID)
+	sagatest.PublishFixture(t, env, ordersaga.Consultation, consID)
+	sagatest.WaitStatus(t, env, "BOOKING", bkgID, "REQUIRES_REFUND")
+	sagatest.WaitStatus(t, env, "CONSULTATION", consID, "REQUIRES_REFUND")
+
 	recRefCons := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/refunds", admin.ProcessRefundRequest{
 		OrderID: consOrder,
 		Reason:  "Transfer manual BCA dikonfirmasi",
@@ -107,6 +115,9 @@ func TestAdminRefundsMetricsCursorLedgerAndAuditLogs(t *testing.T) {
 	}, adminTok); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 unknown refund order, got %d", rec.Code)
 	}
+
+	sagatest.WaitStatus(t, env, "BOOKING", bkgID, "REFUNDED")
+	sagatest.WaitStatus(t, env, "CONSULTATION", consID, "REFUNDED")
 
 	recLedgerP1 := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/ledger-entries?limit=2", nil, adminTok)
 	if recLedgerP1.Code != http.StatusOK {
