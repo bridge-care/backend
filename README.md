@@ -12,7 +12,7 @@ Layanan backend modular monolith berbasis Go untuk platform layanan kesehatan te
 - `internal/domain/payment`: Inisiasi Midtrans Snap, verifikasi callback SHA-512 idempoten berproteksi kunci mutex Redis, mutasi atomik status target, serta buku besar berantai berbasis penguncian penasihat PostgreSQL.
 - `internal/domain/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket Lua sekali pakai 30 detik, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
 - `internal/domain/ambulance`: Validasi titik jemput poligon PostGIS dengan cadangan ray-casting, pemilihan armada terdekat ber-kunci non-blocking `FOR UPDATE SKIP LOCKED`, isolasi telemetri GPS pada `ambulance_telemetry_locations`, gateway pelacakan pasien dan radar dispatcher, serta tagihan pasca-layanan Midtrans.
-- `internal/domain/admin`: Verifikasi berkas STR/SIP tenaga kesehatan, manajemen katalog layanan dan armada ambulans, paginasi kursor buku besar dan jejak audit naratif, penyelesaian pengembalian dana manual ke entri `DEBIT`, serta metrik operasional.
+- Rute `/api/v1/admin` tetap sama. Verifikasi nakes dimiliki auth, katalog dimiliki booking, armada dimiliki ambulance, dan buku besar serta refund dimiliki payment. Domain reporting menyajikan metrik dan audit dari event. Domain notification mengirim email dan push dari antrean pengiriman.
 - `internal/platform/`: Paket fondasi lintas domain untuk konfigurasi lingkungan, kolam koneksi PostgreSQL, migrator skema, klien Redis, broker Pub/Sub, audit naratif, otorisasi RBAC/ABAC, notifikasi SMTP/FCM, penyimpanan berkas, serta format amplop respons JSON terstandar.
 
 ## Prasyarat Runtime
@@ -58,11 +58,12 @@ Hentikan API versi lama sebelum menerapkan migrasi `000012` agar tidak ada penul
 
 ```bash
 go run ./cmd/republish -only=users,providers,files
+go run ./cmd/republish -only=orders,fleets,ledger
 ```
 
 Tanpa `-only`, perintah menerbitkan seluruh jenis snapshot. Ini tidak menghapus data sumber atau memutar ulang event lama.
 
-Hentikan API dan worker versi lama sebelum menerapkan migrasi `000013`. Setelah dinyalakan kembali, API menjalankan relay saga pembayaran dan mencoba ulang tagihan ambulans yang tertunda. Worker tetap menangani kedaluwarsa, SLA ruang tunggu, dan rekonsiliasi settlement tanpa menjalankan relay.
+Hentikan API dan worker versi lama sebelum menerapkan migrasi `000014`. Setelah dinyalakan kembali, API menjalankan relay untuk saga, audit, dan proyeksi; menjalankan pengirim notifikasi; serta mencoba ulang tagihan ambulans yang tertunda. Worker tetap menangani kedaluwarsa, SLA ruang tunggu, dan rekonsiliasi settlement tanpa menjalankan relay.
 
 Periksa kesehatan server API pada `127.0.0.1:28480`:
 

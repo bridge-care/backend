@@ -1,4 +1,4 @@
-package admin_test
+package e2e_test
 
 import (
 	"bytes"
@@ -13,17 +13,20 @@ import (
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
-	"github.com/bridge-care/backend/internal/domain/admin"
+	"github.com/bridge-care/backend/internal/domain/ambulance"
+	"github.com/bridge-care/backend/internal/domain/auth"
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/domain/payment"
+	"github.com/bridge-care/backend/internal/domain/reporting"
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/response"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
-	"github.com/bridge-care/backend/internal/testutil/identitytest"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 )
 
 func doAdminHTTP(t *testing.T, r http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
@@ -42,27 +45,27 @@ func doAdminHTTP(t *testing.T, r http.Handler, method, path string, body any, be
 	return rec
 }
 
-type stubTokenRevoker struct {
-	revokedUserID string
-}
-
-func (s *stubTokenRevoker) RevokeUserTokensBefore(_ context.Context, userID string, _ time.Duration) error {
-	s.revokedUserID = userID
-	return nil
-}
-
 func setupAdminRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, string, string, *audit.AuditService) {
 	t.Helper()
 	if err := database.SeedAll(context.Background(), env.PGPool); err != nil {
 		t.Fatalf("seed admin test db error: %v", err)
 	}
 	signer, verifier := tokentest.New(t)
-	auditSvc := audit.NewAuditService(env.PGPool)
-	svc := admin.NewService(admin.NewRepository(env.PGPool), auditSvc)
-	svc.SetRefunder(payment.NewService(payment.NewRepository(env.PGPool), &config.Config{}, env.RedisClient))
-	svc.SetTokenRevoker(&stubTokenRevoker{}, 24*time.Hour)
+	auditSvc := audit.NewAuditService(env.PGPool, "reporting")
+	cfg := &config.Config{RefreshTokenExpiryDays: 7}
+	authSvc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, signer)
+	pay := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient)
+	book := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, pay)
+	amb := ambulance.NewService(ambulance.NewRepository(env.PGPool), env.RedisClient, pay, nil, cfg)
+	authSvc.SetAuditLogger(audit.NewAuditService(env.PGPool, "identity"))
 	r := chi.NewRouter()
-	admin.NewHandler(svc).RegisterRoutes(r, middleware.Authenticate(verifier))
+	mw := middleware.Authenticate(verifier)
+	auth.NewHandler(authSvc, false, 7).RegisterAdminRoutes(r, mw)
+	payment.NewHandler(pay).RegisterAdminRoutes(r, mw)
+	ambulance.NewHandler(amb, nil).RegisterAdminRoutes(r, mw)
+	booking.NewHandler(book).RegisterAdminRoutes(r, mw)
+	reporting.NewHandler(reporting.NewService(reporting.NewRepository(env.PGPool))).RegisterAdminRoutes(r, mw)
+
 	adminTok := tokentest.Access(t, signer, token.Claims{UserID: "10000000-0000-0000-0000-000000000001", Email: "admin@bridgecare.id", Role: "ADMIN", IsVerified: true})
 	patientTok := tokentest.Access(t, signer, token.Claims{UserID: "60000000-0000-0000-0000-000000000006", Email: "sarah.santoso@bridgecare.id", Role: "PATIENT", IsVerified: true})
 	return r, adminTok, patientTok, auditSvc
@@ -71,16 +74,16 @@ func setupAdminRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, string, st
 func TestCursorRoundTripAndValidation(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	id := uuid.New()
-	encoded := admin.EncodeCursor(now, id)
-	parsedT, parsedID, err := admin.DecodeCursor(encoded)
+	encoded := response.EncodeCursor(now, id)
+	parsedT, parsedID, err := response.DecodeCursor(encoded)
 	if err != nil || parsedT == nil || parsedID == nil || !parsedT.Equal(now) || *parsedID != id {
 		t.Fatalf("expected clean cursor roundtrip, got t=%v id=%v err=%v", parsedT, parsedID, err)
 	}
-	if _, _, err := admin.DecodeCursor(""); err != nil {
+	if _, _, err := response.DecodeCursor(""); err != nil {
 		t.Fatalf("expected empty cursor to succeed, got %v", err)
 	}
 	for _, bad := range []string{"not-base64!", "bm9fcGlwZQ", "YmFkLXRpbWV8MDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAx", "MjAyNi0xMC0xMFQwMDowMDowMFp8YmFkLXV1aWQ"} {
-		if _, _, err := admin.DecodeCursor(bad); err == nil {
+		if _, _, err := response.DecodeCursor(bad); err == nil {
 			t.Fatalf("expected ErrInvalidCursor for %q", bad)
 		}
 	}
@@ -89,7 +92,7 @@ func TestCursorRoundTripAndValidation(t *testing.T) {
 func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	r, adminTok, patientTok, _ := setupAdminRouter(t, env)
-	identitytest.StartRelay(t, env)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 
 	recDeny := doAdminHTTP(t, r, http.MethodGet, "/api/v1/admin/providers", nil, patientTok)
@@ -104,16 +107,16 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 
 	unverifiedID := "31000000-0000-0000-0000-000000000033"
 	reasonBlank := "  "
-	recBadReject := doAdminHTTP(t, r, http.MethodPatch, "/api/v1/admin/providers/"+unverifiedID+"/verify", admin.VerifyProviderRequest{Status: "REJECTED", RejectionReason: &reasonBlank}, adminTok)
+	recBadReject := doAdminHTTP(t, r, http.MethodPatch, "/api/v1/admin/providers/"+unverifiedID+"/verify", auth.VerifyProviderRequest{Status: "REJECTED", RejectionReason: &reasonBlank}, adminTok)
 	if recBadReject.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 rejecting without reason, got %d", recBadReject.Code)
 	}
 	reasonText := "Berkas STR buram"
-	recReject := doAdminHTTP(t, r, http.MethodPatch, "/api/v1/admin/providers/"+unverifiedID+"/verify", admin.VerifyProviderRequest{Status: "REJECTED", RejectionReason: &reasonText}, adminTok)
+	recReject := doAdminHTTP(t, r, http.MethodPatch, "/api/v1/admin/providers/"+unverifiedID+"/verify", auth.VerifyProviderRequest{Status: "REJECTED", RejectionReason: &reasonText}, adminTok)
 	if recReject.Code != http.StatusOK {
 		t.Fatalf("expected 200 reject provider, got %d body=%s", recReject.Code, recReject.Body.String())
 	}
-	recVerify := doAdminHTTP(t, r, http.MethodPatch, "/api/v1/admin/providers/"+unverifiedID+"/verify", admin.VerifyProviderRequest{Status: "VERIFIED"}, adminTok)
+	recVerify := doAdminHTTP(t, r, http.MethodPatch, "/api/v1/admin/providers/"+unverifiedID+"/verify", auth.VerifyProviderRequest{Status: "VERIFIED"}, adminTok)
 	if recVerify.Code != http.StatusOK {
 		t.Fatalf("expected 200 verify provider, got %d body=%s", recVerify.Code, recVerify.Body.String())
 	}
@@ -134,7 +137,7 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 	if recSvcList.Code != http.StatusOK {
 		t.Fatalf("expected 200 list services, got %d", recSvcList.Code)
 	}
-	recSvcCreate := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", admin.UpsertServiceRequest{
+	recSvcCreate := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", booking.UpsertServiceRequest{
 		ServiceName: "Terapi Infus Rumah",
 		Category:    "HOME_CARE",
 		Description: "Pemasangan infus di rumah",
@@ -144,11 +147,11 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 		t.Fatalf("expected 201 create service, got %d body=%s", recSvcCreate.Code, recSvcCreate.Body.String())
 	}
 	var svcEnv struct {
-		Data admin.ServiceCatalogItem `json:"data"`
+		Data booking.ServiceCatalog `json:"data"`
 	}
 	_ = json.NewDecoder(recSvcCreate.Body).Decode(&svcEnv)
 
-	fraction := admin.UpsertServiceRequest{ServiceName: "Tarif Pecahan", Category: "HOME_CARE", BaseRate: decimal.RequireFromString("275000.25")}
+	fraction := booking.UpsertServiceRequest{ServiceName: "Tarif Pecahan", Category: "HOME_CARE", BaseRate: decimal.RequireFromString("275000.25")}
 	if rec := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", fraction, adminTok); rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("fractional catalog creation: %d %s", rec.Code, rec.Body)
 	}
@@ -157,7 +160,7 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 		t.Errorf("fractional catalog edit: %d %s", rec.Code, rec.Body)
 	}
 
-	recSvcDup := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", admin.UpsertServiceRequest{
+	recSvcDup := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/services", booking.UpsertServiceRequest{
 		ServiceName: "Terapi Infus Rumah",
 		Category:    "HOME_CARE",
 		BaseRate:    decimal.NewFromInt(275000),
@@ -166,7 +169,7 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 		t.Fatalf("expected 409 duplicate service name, got %d", recSvcDup.Code)
 	}
 
-	recSvcUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/services/"+svcEnv.Data.ID.String(), admin.UpsertServiceRequest{
+	recSvcUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/services/"+svcEnv.Data.ID.String(), booking.UpsertServiceRequest{
 		ServiceName: "Terapi Infus Rumah Lanjut",
 		Category:    "HOME_CARE",
 		BaseRate:    decimal.NewFromInt(300000),
@@ -191,7 +194,7 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 	testutil.CopyIdentityFixtures(t, env)
 
 	lat, lon := -6.22, 106.82
-	recFleetCreate := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/fleets", admin.CreateFleetRequest{
+	recFleetCreate := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/fleets", ambulance.CreateFleetRequest{
 		VehiclePlateNumber: "B 9999 BRC",
 		ModelName:          "Hyundai Staria Medic",
 		DriverID:           newDriverID.String(),
@@ -203,11 +206,11 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 		t.Fatalf("expected 201 create fleet, got %d body=%s", recFleetCreate.Code, recFleetCreate.Body.String())
 	}
 	var fleetEnv struct {
-		Data admin.FleetItem `json:"data"`
+		Data ambulance.FleetItem `json:"data"`
 	}
 	_ = json.NewDecoder(recFleetCreate.Body).Decode(&fleetEnv)
 
-	recBadDriver := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/fleets", admin.CreateFleetRequest{
+	recBadDriver := doAdminHTTP(t, r, http.MethodPost, "/api/v1/admin/fleets", ambulance.CreateFleetRequest{
 		VehiclePlateNumber: "B 8888 BRC",
 		ModelName:          "HiAce Medic",
 		DriverID:           "60000000-0000-0000-0000-000000000006",
@@ -222,16 +225,16 @@ func TestAdminProvidersServicesAndFleetsCRUD(t *testing.T) {
 		t.Fatalf("expected 409 refusing deactivate on DISPATCHED fleet, got %d", recBusyDel.Code)
 	}
 	maint := "MAINTENANCE"
-	if recBusyUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), admin.UpdateFleetRequest{OperationalStatus: &maint}, adminTok); recBusyUpd.Code != http.StatusConflict {
+	if recBusyUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), ambulance.UpdateFleetRequest{OperationalStatus: &maint}, adminTok); recBusyUpd.Code != http.StatusConflict {
 		t.Fatalf("expected 409 refusing status change on DISPATCHED fleet, got %d", recBusyUpd.Code)
 	}
 	dupPlate := "B 1122 EM"
 	_, _ = env.PGPool.Exec(ctx, `UPDATE ambulance_fleets SET operational_status = 'AVAILABLE' WHERE id = $1`, fleetEnv.Data.ID)
-	if recDupFleet := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), admin.UpdateFleetRequest{VehiclePlateNumber: &dupPlate}, adminTok); recDupFleet.Code != http.StatusConflict {
+	if recDupFleet := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), ambulance.UpdateFleetRequest{VehiclePlateNumber: &dupPlate}, adminTok); recDupFleet.Code != http.StatusConflict {
 		t.Fatalf("expected 409 duplicate fleet plate, got %d", recDupFleet.Code)
 	}
 	newModel := "Hyundai Staria ICU"
-	recFleetUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), admin.UpdateFleetRequest{ModelName: &newModel}, adminTok)
+	recFleetUpd := doAdminHTTP(t, r, http.MethodPut, "/api/v1/admin/fleets/"+fleetEnv.Data.ID.String(), ambulance.UpdateFleetRequest{ModelName: &newModel}, adminTok)
 	if recFleetUpd.Code != http.StatusOK {
 		t.Fatalf("expected 200 update fleet, got %d body=%s", recFleetUpd.Code, recFleetUpd.Body.String())
 	}

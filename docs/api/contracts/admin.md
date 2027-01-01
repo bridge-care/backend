@@ -94,7 +94,7 @@ Request Payload (`PATCH /providers/{id}/verify`):
 - `DELETE /api/v1/admin/fleets/{id}`: Penonaktifan lunak (`409 Conflict` bila armada sedang bertugas).
 
 ## 6. GET /api/v1/admin/metrics
-Mengembalikan ringkasan agregat operasional: `active_bookings`, `active_consultations`, `active_ambulance_requests`, `pending_provider_verifications`, `requires_refund_count`, `available_fleets`, `dispatched_fleets`, dan `ledger_balance`.
+Mengembalikan ringkasan yang dihitung dari proyeksi reporting. Perubahan terbaru dapat belum terlihat sampai relay memproses event. Field respons tetap: `active_bookings`, `active_consultations`, `active_ambulance_requests`, `pending_provider_verifications`, `requires_refund_count`, `available_fleets`, `dispatched_fleets`, dan `ledger_balance`.
 
 ## 7. GET /api/v1/admin/audit-logs
 Mengambil jejak audit naratif memakai paginasi kursor (`?action=...&entity_type=...&cursor=...&limit=20`) dengan struktur respons `CursorMeta` (`limit`, `next_cursor`, `has_more`, `timestamp`, `request_id`).

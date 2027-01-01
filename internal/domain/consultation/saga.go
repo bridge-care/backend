@@ -8,13 +8,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 )
 
-func PaymentSubscription(logger audit.Logger) events.Subscription {
-	return ordersaga.Consultation.Subscription(ordersaga.AuditChange(logger))
+func PaymentSubscription() events.Subscription {
+	return ordersaga.Consultation.Subscription(ordersaga.AuditChange("consultation"))
 }
 
 func (r *Repository) ExpirePending(ctx context.Context) error {

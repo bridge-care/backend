@@ -27,7 +27,7 @@ func newTestAuthService(t *testing.T, env *testutil.TestEnv) (*auth.Service, tok
 	}
 	repo := auth.NewRepository(env.PGPool)
 	svc := auth.NewService(repo, cfg, env.RedisClient, signer)
-	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool, "identity"))
 	return svc, verifier
 }
 

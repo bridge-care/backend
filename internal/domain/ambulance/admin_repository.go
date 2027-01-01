@@ -1,4 +1,4 @@
-package admin
+package ambulance
 
 import (
 	"context"
@@ -7,9 +7,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/bridge-care/backend/internal/platform/audit"
+	"github.com/bridge-care/backend/internal/platform/database"
 )
 
-func (r *Repository) ListFleets(ctx context.Context) ([]FleetItem, error) {
+func (r *Repository) ListAdminFleets(ctx context.Context) ([]FleetItem, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT f.id, f.vehicle_plate_number, f.model_name, f.driver_id, u.full_name,
 		       f.operational_status::text, f.is_active,
@@ -43,12 +46,17 @@ func (r *Repository) ListFleets(ctx context.Context) ([]FleetItem, error) {
 	return items, rows.Err()
 }
 
-func (r *Repository) CreateFleet(ctx context.Context, driverID uuid.UUID, req *CreateFleetRequest) (*FleetItem, error) {
-	driverName, err := r.verifyActiveDriver(ctx, r.pool, driverID)
+func (r *Repository) CreateFleet(ctx context.Context, actor audit.Actor, driverID uuid.UUID, req *CreateFleetRequest) (*FleetItem, error) {
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	row := r.pool.QueryRow(ctx, `
+	defer func() { _ = tx.Rollback(ctx) }()
+	driverName, err := r.verifyActiveDriver(ctx, tx, driverID)
+	if err != nil {
+		return nil, err
+	}
+	row := tx.QueryRow(ctx, `
 		INSERT INTO ambulance_fleets (
 			vehicle_plate_number, model_name, driver_id, operational_status, is_active,
 			current_location, latitude, longitude
@@ -63,15 +71,21 @@ func (r *Repository) CreateFleet(ctx context.Context, driverID uuid.UUID, req *C
 
 	item, err := scanFleetRow(row)
 	if err != nil {
-		if pgErrCode(err) == "23505" {
+		if database.ErrorCode(err) == "23505" {
 			return nil, ErrFleetConflict
 		}
 		return nil, fmt.Errorf("create fleet error: %w", err)
 	}
+	if err := audit.Append(ctx, tx, "ambulance", actor.Entry("FLEET_CREATED", "AMBULANCE_FLEET", item.ID.String(), map[string]any{"driver_id": item.DriverID})); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
 	return &item, nil
 }
 
-func (r *Repository) UpdateFleet(ctx context.Context, id uuid.UUID, newDriverID *uuid.UUID, req *UpdateFleetRequest) (*FleetItem, error) {
+func (r *Repository) UpdateFleet(ctx context.Context, actor audit.Actor, id uuid.UUID, newDriverID *uuid.UUID, req *UpdateFleetRequest) (*FleetItem, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin update fleet tx error: %w", err)
@@ -95,13 +109,16 @@ func (r *Repository) UpdateFleet(ctx context.Context, id uuid.UUID, newDriverID 
 	if err != nil {
 		return nil, err
 	}
+	if err := audit.Append(ctx, tx, "ambulance", actor.Entry("FLEET_UPDATED", "AMBULANCE_FLEET", id.String(), map[string]any{"status": item.OperationalStatus, "is_active": item.IsActive})); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit update fleet tx error: %w", err)
 	}
 	return item, nil
 }
 
-func (r *Repository) DeactivateFleet(ctx context.Context, id uuid.UUID) (*FleetItem, error) {
+func (r *Repository) DeactivateFleet(ctx context.Context, actor audit.Actor, id uuid.UUID) (*FleetItem, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin deactivate fleet tx error: %w", err)
@@ -131,6 +148,9 @@ func (r *Repository) DeactivateFleet(ctx context.Context, id uuid.UUID) (*FleetI
 	item, err := scanFleetRow(row)
 	if err != nil {
 		return nil, fmt.Errorf("deactivate fleet error: %w", err)
+	}
+	if err := audit.Append(ctx, tx, "ambulance", actor.Entry("FLEET_DEACTIVATED", "AMBULANCE_FLEET", id.String(), map[string]any{"is_active": false})); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit deactivate fleet error: %w", err)
@@ -192,7 +212,7 @@ func execFleetUpdateTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, newDriverID
 
 	item, err := scanFleetRow(row)
 	if err != nil {
-		if pgErrCode(err) == "23505" {
+		if database.ErrorCode(err) == "23505" {
 			return nil, ErrFleetConflict
 		}
 		return nil, fmt.Errorf("update fleet error: %w", err)

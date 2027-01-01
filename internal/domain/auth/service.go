@@ -65,13 +65,13 @@ func (s *Service) SetFileOwnershipChecker(c FileOwnershipChecker) {
 	s.fileChecker = c
 }
 
-func (s *Service) recordAudit(userID *uuid.UUID, actorName, role, action, desc, entityType, entityID string, changes map[string]any) {
+func (s *Service) recordAudit(ctx context.Context, userID *uuid.UUID, role, action, entityType, entityID string, changes map[string]any) {
 	if s.audit == nil {
 		return
 	}
-	s.audit.RecordAsync(audit.Entry{
-		UserID: userID, ActorName: actorName, UserRole: role, Action: action,
-		Description: desc, EntityType: entityType, EntityID: entityID, Changes: changes,
+	s.audit.RecordBestEffort(ctx, audit.Entry{
+		UserID: userID, UserRole: role, Action: action,
+		EntityType: entityType, EntityID: entityID, Changes: changes,
 	})
 }
 
@@ -108,7 +108,6 @@ func (s *Service) RegisterPatient(ctx context.Context, req *RegisterPatientReque
 	if err := s.repo.CreatePatientTx(ctx, user, profile); err != nil {
 		return nil, err
 	}
-	s.recordAudit(&user.ID, user.FullName, user.Role, "USER_REGISTERED", "Pasien baru mendaftar: "+user.FullName, "USER", user.ID.String(), map[string]any{"role": user.Role})
 	return &RegisterResponse{UserID: user.ID, Email: user.Email, FullName: user.FullName, Role: user.Role, CreatedAt: user.CreatedAt}, nil
 }
 
@@ -142,7 +141,6 @@ func (s *Service) RegisterProvider(ctx context.Context, req *RegisterProviderReq
 	if err := s.repo.CreateProviderTx(ctx, user, prov, prof); err != nil {
 		return nil, err
 	}
-	s.recordAudit(&user.ID, user.FullName, user.Role, "PROVIDER_REGISTERED", "Tenaga kesehatan baru mendaftar: "+user.FullName+" ("+user.Role+")", "HEALTHCARE_PROVIDER", prov.ID.String(), map[string]any{"role": user.Role, "str_number": prov.STRNumber})
 	return &RegisterResponse{
 		UserID: user.ID, ProviderID: &prov.ID, Email: user.Email, FullName: user.FullName, Role: user.Role, CreatedAt: user.CreatedAt,
 	}, nil
@@ -152,10 +150,12 @@ func (s *Service) Login(ctx context.Context, req *LoginRequest) (*LoginResponse,
 	user, err := s.repo.GetUserByEmail(ctx, strings.ToLower(strings.TrimSpace(req.Email)))
 	if err != nil {
 		_ = bcrypt.CompareHashAndPassword(getDummyBcryptHash(), []byte(req.Password))
+		s.recordAudit(ctx, nil, "ANONYMOUS", "LOGIN_FAILED", "USER", "", nil)
 		return nil, "", ErrInvalidCredentials
 	}
 	pwdErr := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password))
 	if pwdErr != nil || !user.IsActive {
+		s.recordAudit(ctx, nil, "ANONYMOUS", "LOGIN_FAILED", "USER", "", nil)
 		return nil, "", ErrInvalidCredentials
 	}
 
@@ -286,7 +286,7 @@ func (s *Service) UpdateProfile(ctx context.Context, claims *middleware.UserClai
 		providerID = &parsed
 	}
 	addr := pickNonEmpty(req.AddressLine, req.Address)
-	credentialChanged, err := s.repo.UpdateProfileTx(ctx, userID, providerID, dob, gender, addr, req)
+	credentialChanged, err := s.repo.UpdateProfileTx(ctx, userID, claims.Role, providerID, dob, gender, addr, req)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +299,6 @@ func (s *Service) UpdateProfile(ctx context.Context, claims *middleware.UserClai
 			return nil, err
 		}
 	}
-	s.recordAudit(&userID, claims.Email, claims.Role, "PROFILE_UPDATED", "Pengguna memperbarui profil akun", "USER", userID.String(), map[string]any{"provider_id": providerID, "verification_reset": credentialChanged})
 	return s.repo.GetMe(ctx, userID)
 }
 

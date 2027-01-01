@@ -62,7 +62,7 @@ func TestConcurrentProfileChangesAndRolledBackEvent(t *testing.T) {
 	for _, patch := range []*auth.UpdateProfileRequest{{FullName: &name}, {PhoneNumber: &phone}} {
 		wg.Go(func() {
 			<-start
-			if _, err := repo.UpdateProfileTx(ctx, seededPatient, nil, nil, nil, nil, patch); err != nil {
+			if _, err := repo.UpdateProfileTx(ctx, seededPatient, "PATIENT", nil, nil, nil, nil, patch); err != nil {
 				t.Error(err)
 			}
 		})
@@ -153,7 +153,7 @@ func assertSnapshotFields(t *testing.T, env *testutil.TestEnv) {
 	defer rows.Close()
 	allowed := map[string]map[string]bool{
 		"user_changed":     {"id": true, "role": true, "is_active": true, "full_name": true, "email": true, "phone_number": true},
-		"provider_changed": {"id": true, "user_id": true, "is_verified": true, "specialization": true, "str_number": true, "hourly_rate": true, "bio": true, "rating": true, "total_reviews": true},
+		"provider_changed": {"id": true, "user_id": true, "is_verified": true, "specialization": true, "str_number": true, "hourly_rate": true, "bio": true, "rating": true, "total_reviews": true, "verification_status": true},
 		"file_uploaded":    {"id": true, "uploader_id": true},
 	}
 	seen := make(map[string]int)

@@ -242,6 +242,7 @@ func TestTelemetryIsolationAndPostServicePaymentLifecycle(t *testing.T) {
 	}
 
 	var payCount int
+	assertBillAudit(t, env, res.RequestID, arrivedRes.PaymentDetails.OrderID)
 	_ = env.PGPool.QueryRow(ctx, "SELECT COUNT(*) FROM payments WHERE order_id = $1 AND ambulance_request_id = $2", arrivedRes.PaymentDetails.OrderID, res.RequestID).Scan(&payCount)
 	if payCount != 1 {
 		t.Fatalf("expected persisted payment row for post-service billing, count=%d", payCount)

@@ -25,6 +25,13 @@ func (s Store) ChangeDue(ctx context.Context, tx pgx.Tx, condition, status strin
 		if _, err := s.persist(ctx, tx, id, status, reason, nil); err != nil {
 			return nil, err
 		}
+		o, err := s.Read(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		if err := AuditChange(s.source)(ctx, tx, o); err != nil {
+			return nil, err
+		}
 	}
 	return ids, nil
 }

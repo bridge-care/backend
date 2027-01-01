@@ -1,4 +1,4 @@
-package admin
+package auth
 
 import (
 	"context"
@@ -7,27 +7,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 )
-
-type Repository struct {
-	pool *pgxpool.Pool
-}
-
-func NewRepository(pool *pgxpool.Pool) *Repository {
-	return &Repository{pool: pool}
-}
-
-func pgErrCode(err error) string {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return pgErr.Code
-	}
-	return ""
-}
 
 func (r *Repository) ListProviders(ctx context.Context, f ProviderFilter) ([]ProviderItem, int64, error) {
 	var total int64
@@ -69,7 +52,7 @@ func (r *Repository) ListProviders(ctx context.Context, f ProviderFilter) ([]Pro
 	return items, total, rows.Err()
 }
 
-func (r *Repository) VerifyProvider(ctx context.Context, id uuid.UUID, status string, reason *string) (*ProviderItem, error) {
+func (r *Repository) VerifyProvider(ctx context.Context, id uuid.UUID, status string, reason *string, entry audit.Entry) (*ProviderItem, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin provider verification: %w", err)
@@ -114,6 +97,9 @@ func (r *Repository) VerifyProvider(ctx context.Context, id uuid.UUID, status st
 		return nil, fmt.Errorf("verify provider error: %w", err)
 	}
 	if err := identitycopy.AppendProvider(ctx, tx, id); err != nil {
+		return nil, err
+	}
+	if err := audit.Append(ctx, tx, "identity", entry); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

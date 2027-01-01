@@ -11,11 +11,11 @@ import (
 
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
-	"github.com/bridge-care/backend/internal/platform/identitycopy"
+	"github.com/bridge-care/backend/internal/platform/republish"
 )
 
 func main() {
-	only := flag.String("only", "", "comma-separated identity snapshots: users, providers, files (default: all)")
+	only := flag.String("only", "", "comma-separated snapshots: users, providers, files, orders, fleets, ledger (default: all)")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -33,5 +33,5 @@ func run(ctx context.Context, cfg *config.Config, only string) error {
 		return fmt.Errorf("connect republish to postgres: %w", err)
 	}
 	defer pool.Close()
-	return identitycopy.Republish(ctx, pool, only)
+	return republish.Run(ctx, pool, only)
 }

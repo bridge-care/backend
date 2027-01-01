@@ -17,7 +17,7 @@ func TestPaymentSagaMigrationWithLegacyOrders(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := testutil.MigrationsDir()
-	if err := database.RollbackMigration(ctx, env.PGPool, dir, 1); err != nil {
+	if err := database.RollbackMigration(ctx, env.PGPool, dir, 2); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := env.PGPool.Exec(ctx, `
@@ -63,7 +63,7 @@ func TestPaymentSagaLedgerLegacyTimestampTie(t *testing.T) {
 	env := testutil.SetupIsolatedTestEnv(t)
 	ctx := t.Context()
 	dir := testutil.MigrationsDir()
-	if err := database.RollbackMigration(ctx, env.PGPool, dir, 1); err != nil {
+	if err := database.RollbackMigration(ctx, env.PGPool, dir, 2); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := env.PGPool.Exec(ctx, `

@@ -45,7 +45,7 @@ func TestTimeRangeAndRatePricing(t *testing.T) {
 	}
 
 	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
-	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool, "booking"))
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
 	nurseProviderID := uuid.MustParse("31000000-0000-0000-0000-000000000003")
 	service1ID := uuid.MustParse("70000000-0000-0000-0000-000000000001")
@@ -91,7 +91,7 @@ func TestUnverifiedProviderRejected(t *testing.T) {
 	}
 
 	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
-	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool, "booking"))
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
 	unverifiedNurseID := uuid.MustParse("31000000-0000-0000-0000-000000000033")
 
@@ -142,7 +142,7 @@ func TestMultiBucketOverlapAndConcurrency(t *testing.T) {
 	}
 
 	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
-	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool, "booking"))
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
 	nurseProviderID := uuid.MustParse("31000000-0000-0000-0000-000000000003")
 
@@ -194,7 +194,7 @@ func TestBookingStatusLifecycleAndSummary(t *testing.T) {
 	}
 
 	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
-	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
+	svc.SetAuditLogger(audit.NewAuditService(env.PGPool, "booking"))
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
 	nurseUserID := uuid.MustParse("30000000-0000-0000-0000-000000000003")
 	nurseProviderID := uuid.MustParse("31000000-0000-0000-0000-000000000003")

@@ -74,7 +74,7 @@ func (s Store) consume(ctx context.Context, tx pgx.Tx, event events.Event, after
 
 func (s Store) applySettlement(ctx context.Context, tx pgx.Tx, o Order, event events.Event) (bool, error) {
 	if o.PaidAt != nil {
-		if err := s.closeSettledBilling(ctx, tx, o.Ref); err != nil {
+		if err := s.closeSettledBilling(ctx, tx, o.Ref, event.AggregateID); err != nil {
 			return false, err
 		}
 		return false, s.Append(ctx, tx, o.Ref)
@@ -85,18 +85,27 @@ func (s Store) applySettlement(ctx context.Context, tx pgx.Tx, o Order, event ev
 	}
 	changed, err := s.settle(ctx, tx, o, data)
 	if err == nil {
-		err = s.closeSettledBilling(ctx, tx, o.Ref)
+		err = s.closeSettledBilling(ctx, tx, o.Ref, event.AggregateID)
 	}
 	return changed, err
 }
 
-func (s Store) closeSettledBilling(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+func (s Store) closeSettledBilling(ctx context.Context, tx pgx.Tx, id uuid.UUID, orderID string) error {
 	if s.kind != AmbulanceType {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `UPDATE ambulance_requests SET billing_status = 'ISSUED', billing_next_attempt_at = NULL
-		WHERE id = $1 AND (billing_status <> 'ISSUED' OR billing_next_attempt_at IS NOT NULL)`, id)
-	return err
+	var newlyIssued bool
+	err := tx.QueryRow(ctx, `WITH previous AS (SELECT billing_status FROM ambulance_requests WHERE id = $1)
+		UPDATE ambulance_requests a SET billing_status = 'ISSUED', billing_next_attempt_at = NULL
+		FROM previous WHERE a.id = $1 AND (previous.billing_status <> 'ISSUED' OR a.billing_next_attempt_at IS NOT NULL)
+		RETURNING previous.billing_status <> 'ISSUED'`, id).Scan(&newlyIssued)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil || !newlyIssued {
+		return err
+	}
+	return AuditAmbulanceBilling(ctx, tx, id, orderID)
 }
 
 func (s Store) settle(ctx context.Context, tx pgx.Tx, o Order, data Settlement) (bool, error) {

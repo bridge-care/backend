@@ -33,7 +33,6 @@ type Service struct {
 	config  *config.Config
 	redis   *redis.Client
 	gateway SnapGateway
-	audit   audit.Logger
 }
 
 func NewService(repo *Repository, cfg *config.Config, redisClient *redis.Client, gateways ...SnapGateway) *Service {
@@ -47,20 +46,6 @@ func NewService(repo *Repository, cfg *config.Config, redisClient *redis.Client,
 		redis:   redisClient,
 		gateway: gw,
 	}
-}
-
-func (s *Service) SetAuditLogger(a audit.Logger) {
-	s.audit = a
-}
-
-func (s *Service) recordAudit(action, desc, entityID string, changes map[string]any) {
-	if s.audit == nil {
-		return
-	}
-	s.audit.RecordAsync(audit.Entry{
-		ActorName: "MIDTRANS_WEBHOOK", UserRole: "SYSTEM", Action: action,
-		Description: desc, EntityType: "PAYMENT", EntityID: entityID, Changes: changes,
-	})
 }
 
 func (s *Service) VerifySignature(orderID, statusCode, grossAmount, signatureKey string) bool {
@@ -139,9 +124,7 @@ func (s *Service) applyWebhookTx(ctx context.Context, payload *MidtransWebhookPa
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit webhook tx error: %w", err)
 	}
-	if res.Action == "SETTLEMENT_RECORDED" {
-		s.recordAudit("PAYMENT_SETTLED", audit.FormatPaymentSettled("Pelanggan", amount, p.OrderID), p.OrderID, map[string]any{"amount": amount, "payment_type": payload.PaymentType})
-	}
+
 	return res, nil
 }
 
@@ -216,6 +199,10 @@ func (s *Service) handleSettlementTx(ctx context.Context, tx pgx.Tx, p *Payment,
 	if err := ordersaga.AppendPayment(ctx, tx, p.OrderID, ordersaga.Settled, event); err != nil {
 		return nil, err
 	}
+	if err := audit.Append(ctx, tx, "payment", audit.Entry{UserRole: "SYSTEM", Action: "PAYMENT_SETTLED", EntityType: "PAYMENT", EntityID: p.OrderID, Changes: map[string]any{"amount": amount}}); err != nil {
+		return nil, err
+	}
+
 	return &WebhookProcessingResult{OrderID: p.OrderID, Action: "SETTLEMENT_RECORDED", Status: "SETTLEMENT"}, nil
 }
 

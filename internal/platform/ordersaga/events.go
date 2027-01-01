@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/platform/events"
@@ -24,6 +25,8 @@ const (
 )
 
 type Order struct {
+	Code         string          `json:"order_code"`
+	SnapshotOnly bool            `json:"snapshot_only,omitempty"`
 	Ref          uuid.UUID       `json:"order_ref"`
 	Type         string          `json:"order_type"`
 	PatientID    uuid.UUID       `json:"patient_id"`
@@ -61,19 +64,19 @@ func AppendPayment(ctx context.Context, tx pgx.Tx, orderID, name string, payload
 }
 
 type Store struct {
-	source, kind, table, amount, enum, pending, confirmed string
+	source, kind, table, amount, code, enum, pending, confirmed string
 }
 
 var (
-	Booking      = Store{"booking", BookingType, "home_care_bookings", "total_price", "booking_status_enum", "PENDING_PAYMENT", "CONFIRMED"}
-	Consultation = Store{"consultation", ConsultationType, "consultations", "price", "consultation_status_enum", "PENDING_PAYMENT", "PAID_WAITING_DOCTOR"}
-	Ambulance    = Store{"ambulance", AmbulanceType, "ambulance_requests", "total_fare", "ambulance_request_status_enum", "ARRIVED_HOSPITAL", "COMPLETED"}
+	Booking      = Store{"booking", BookingType, "home_care_bookings", "total_price", "booking_code", "booking_status_enum", "PENDING_PAYMENT", "CONFIRMED"}
+	Consultation = Store{"consultation", ConsultationType, "consultations", "price", "consultation_code", "consultation_status_enum", "PENDING_PAYMENT", "PAID_WAITING_DOCTOR"}
+	Ambulance    = Store{"ambulance", AmbulanceType, "ambulance_requests", "total_fare", "request_code", "ambulance_request_status_enum", "ARRIVED_HOSPITAL", "COMPLETED"}
 )
 
 func (s Store) Read(ctx context.Context, tx pgx.Tx, id uuid.UUID) (Order, error) {
 	o := Order{Ref: id, Type: s.kind}
-	query := "SELECT patient_id, status::text, COALESCE(" + s.amount + ", 0), refund_reason, paid_at FROM " + s.table + " WHERE id = $1 FOR NO KEY UPDATE"
-	err := tx.QueryRow(ctx, query, id).Scan(&o.PatientID, &o.Status, &o.Amount, &o.RefundReason, &o.PaidAt)
+	query := "SELECT patient_id, status::text, COALESCE(" + s.amount + ", 0), refund_reason, paid_at, " + s.code + " FROM " + s.table + " WHERE id = $1 FOR NO KEY UPDATE"
+	err := tx.QueryRow(ctx, query, id).Scan(&o.PatientID, &o.Status, &o.Amount, &o.RefundReason, &o.PaidAt, &o.Code)
 	if err != nil {
 		return o, fmt.Errorf("read %s order snapshot: %w", s.source, err)
 	}
@@ -94,4 +97,15 @@ func (s Store) Exec(ctx context.Context, tx pgx.Tx, id uuid.UUID, query string, 
 		return false, err
 	}
 	return true, s.Append(ctx, tx, id)
+}
+
+func (s Store) Republish(ctx context.Context, pool *pgxpool.Pool) error {
+	return events.RepublishRows(ctx, pool, s.table, func(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+		o, err := s.Read(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		o.SnapshotOnly = true
+		return events.Append(ctx, tx, s.source, OrderChanged, id.String(), o)
+	})
 }

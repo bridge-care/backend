@@ -17,7 +17,6 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/consultation"
-	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
@@ -57,7 +56,6 @@ func setupConsultationRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, *co
 	signer, verifier := tokentest.New(t)
 	broker := realtime.NewBroker(env.RedisClient)
 	svc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{}, broker, cfg)
-	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
 	hub := consultation.NewHub(svc, broker, cfg.AllowedOrigins)
 	go hub.Run()
 	t.Cleanup(hub.Stop)

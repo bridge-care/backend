@@ -54,13 +54,13 @@ func (s *Service) SetAuditLogger(a audit.Logger) {
 	s.audit = a
 }
 
-func (s *Service) recordAudit(userID *uuid.UUID, actorName, role, action, desc, entityType, entityID string, changes map[string]any) {
+func (s *Service) recordAudit(ctx context.Context, userID *uuid.UUID, role, action, entityType, entityID string, changes map[string]any) {
 	if s.audit == nil {
 		return
 	}
-	s.audit.RecordAsync(audit.Entry{
-		UserID: userID, ActorName: actorName, UserRole: role, Action: action,
-		Description: desc, EntityType: entityType, EntityID: entityID, Changes: changes,
+	s.audit.RecordBestEffort(ctx, audit.Entry{
+		UserID: userID, UserRole: role, Action: action,
+		EntityType: entityType, EntityID: entityID, Changes: changes,
 	})
 }
 
@@ -152,11 +152,10 @@ func (s *Service) persistAndInitiatePayment(ctx context.Context, patientID uuid.
 	if err != nil {
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stop()
-		cancelErr := s.repo.UpdateBookingStatusConditional(cleanup, b.ID, "PENDING_PAYMENT", "CANCELLED")
+		cancelErr := s.repo.UpdateBookingStatusConditional(cleanup, b.ID, "PENDING_PAYMENT", "CANCELLED", audit.Actor{Role: "SYSTEM"})
 		ReleaseSlotLocks(cleanup, s.redis, req.HealthcareProviderID, bookingID, req.StartTime, req.EndTime)
 		return nil, errors.Join(payment.ErrSnapUnavailable, err, cancelErr)
 	}
-	s.recordAudit(&patientID, patientID.String(), "PATIENT", "BOOKING_CREATED", audit.FormatBookingCreated(patientID.String(), b.BookingCode, req.HealthcareProviderID.String()), "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"order_id": orderID, "total_price": b.TotalPrice})
 
 	return &CreateBookingResponse{
 		BookingID:     b.ID,
@@ -248,13 +247,12 @@ func (s *Service) MutateBookingStatus(ctx context.Context, sub authz.Subject, bo
 	if b.Status == "CONFIRMED" && nextStatus == "CANCELLED" {
 		effectiveNextStatus = "REQUIRES_REFUND"
 	}
-	if err := s.repo.UpdateBookingStatusConditional(ctx, b.ID, b.Status, effectiveNextStatus); err != nil {
+	if err := s.repo.UpdateBookingStatusConditional(ctx, b.ID, b.Status, effectiveNextStatus, audit.Actor{UserID: sub.UserID, Role: sub.Role}); err != nil {
 		return nil, err
 	}
 	if effectiveNextStatus == "CANCELLED" || effectiveNextStatus == "REQUIRES_REFUND" {
 		ReleaseSlotLocks(ctx, s.redis, b.HealthcareProviderID, b.ID, b.StartTime, b.EndTime)
 	}
-	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "BOOKING_STATUS_MUTATED", fmt.Sprintf("Status reservasi %s berubah dari %s menjadi %s", b.BookingCode, b.Status, effectiveNextStatus), "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"from": b.Status, "to": effectiveNextStatus})
 	return &BookingStatusMutationResponse{
 		BookingID:      b.ID,
 		PreviousStatus: b.Status,
@@ -295,7 +293,7 @@ func (s *Service) CreateActionSummary(ctx context.Context, sub authz.Subject, bo
 	if err := s.repo.CreateActionSummary(ctx, summary); err != nil {
 		return nil, err
 	}
-	s.recordAudit(&sub.UserID, sub.UserID.String(), sub.Role, "BOOKING_SUMMARY_FILED", "Tenaga kesehatan mencatat ringkasan tindakan untuk reservasi "+b.BookingCode, "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"summary_id": summary.ID})
+	s.recordAudit(ctx, &sub.UserID, sub.Role, "BOOKING_SUMMARY_FILED", "HOME_CARE_BOOKING", b.ID.String(), map[string]any{"summary_id": summary.ID})
 	return summary, nil
 }
 

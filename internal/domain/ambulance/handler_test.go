@@ -16,7 +16,6 @@ import (
 
 	"github.com/bridge-care/backend/internal/domain/ambulance"
 	"github.com/bridge-care/backend/internal/domain/payment"
-	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
@@ -57,7 +56,6 @@ func TestAmbulanceHandlerEndpointsIDORAndLiveWebSocket(t *testing.T) {
 	broker := realtime.NewBroker(env.RedisClient)
 	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubAmbulanceSnap{})
 	svc := ambulance.NewService(ambulance.NewRepository(env.PGPool), env.RedisClient, paySvc, broker, cfg)
-	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
 	hub := ambulance.NewHub(svc, broker, cfg.AllowedOrigins)
 	go hub.Run()
 	t.Cleanup(hub.Stop)
