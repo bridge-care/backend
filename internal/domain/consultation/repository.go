@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bridge-care/backend/internal/platform/authz"
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 )
 
 var (
@@ -33,8 +34,8 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 func (r *Repository) GetDoctorProvider(ctx context.Context, doctorID uuid.UUID) (*DoctorProviderInfo, error) {
 	query := `
 		SELECT hp.id, hp.user_id, u.full_name, hp.hourly_rate, hp.is_verified
-		FROM healthcare_providers hp
-		JOIN users u ON u.id = hp.user_id
+		FROM consultation_providers hp
+		JOIN consultation_users u ON u.id = hp.user_id
 		WHERE hp.id = $1 AND u.role = 'DOCTOR' AND u.is_active = TRUE
 	`
 	var info DoctorProviderInfo
@@ -51,9 +52,11 @@ func (r *Repository) GetDoctorProvider(ctx context.Context, doctorID uuid.UUID) 
 }
 
 func (r *Repository) GetCustomerContact(ctx context.Context, userID uuid.UUID) (*CustomerContact, error) {
-	query := `SELECT full_name, email, phone_number FROM users WHERE id = $1`
 	var c CustomerContact
-	if err := r.pool.QueryRow(ctx, query, userID).Scan(&c.FullName, &c.Email, &c.Phone); err != nil {
+	err := identitycopy.WaitForRow(ctx, func(ctx context.Context) error {
+		return r.pool.QueryRow(ctx, `SELECT full_name, email, phone_number FROM consultation_users WHERE id = $1`, userID).Scan(&c.FullName, &c.Email, &c.Phone)
+	})
+	if err != nil {
 		return nil, fmt.Errorf("get customer contact error: %w", err)
 	}
 	return &c, nil
@@ -63,8 +66,8 @@ func (r *Repository) ListDoctorSchedules(ctx context.Context, doctorID uuid.UUID
 	var exists bool
 	err := r.pool.QueryRow(ctx, `
 		SELECT EXISTS(
-			SELECT 1 FROM healthcare_providers hp
-			JOIN users u ON u.id = hp.user_id
+			SELECT 1 FROM consultation_providers hp
+			JOIN consultation_users u ON u.id = hp.user_id
 			WHERE hp.id = $1 AND u.role = 'DOCTOR'
 		)`, doctorID).Scan(&exists)
 	if err != nil {
@@ -254,9 +257,9 @@ func (r *Repository) GetConsultationByID(ctx context.Context, id uuid.UUID) (*Co
 		       c.max_duration_seconds, c.price, c.status::text,
 		       c.medical_summary, c.prescription_data, c.created_at, c.updated_at
 		FROM consultations c
-		LEFT JOIN healthcare_providers hp ON hp.id = c.doctor_id
-		LEFT JOIN users du ON du.id = hp.user_id
-		LEFT JOIN users pu ON pu.id = c.patient_id
+		LEFT JOIN consultation_providers hp ON hp.id = c.doctor_id
+		LEFT JOIN consultation_users du ON du.id = hp.user_id
+		LEFT JOIN consultation_users pu ON pu.id = c.patient_id
 		WHERE c.id = $1
 	`
 	return scanConsultationRow(r.pool.QueryRow(ctx, query, id))
@@ -353,9 +356,9 @@ func (r *Repository) ListConsultationsBySubject(ctx context.Context, sub authz.S
 		       c.max_duration_seconds, c.price, c.status::text,
 		       c.medical_summary, c.prescription_data, c.created_at, c.updated_at
 		FROM consultations c
-		LEFT JOIN healthcare_providers hp ON hp.id = c.doctor_id
-		LEFT JOIN users du ON du.id = hp.user_id
-		LEFT JOIN users pu ON pu.id = c.patient_id
+		LEFT JOIN consultation_providers hp ON hp.id = c.doctor_id
+		LEFT JOIN consultation_users du ON du.id = hp.user_id
+		LEFT JOIN consultation_users pu ON pu.id = c.patient_id
 	`
 	var rows pgx.Rows
 	var err error

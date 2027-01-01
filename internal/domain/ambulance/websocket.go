@@ -15,14 +15,21 @@ import (
 	"github.com/bridge-care/backend/internal/platform/realtime"
 )
 
+type hubRegistration struct {
+	client *Client
+	ctx    context.Context
+}
+
 type Hub struct {
 	mu             sync.RWMutex
 	scopes         map[string]map[*Client]bool
 	subscribers    map[string]*redis.PubSub
-	register       chan *Client
+	register       chan hubRegistration
 	unregister     chan *Client
-	done           chan struct{}
-	stopOnce       sync.Once
+	ctx            context.Context
+	cancel         context.CancelFunc
+	runOnce        sync.Once
+	workers        sync.WaitGroup
 	service        *Service
 	broker         realtime.Broker
 	allowedOrigins []string
@@ -30,12 +37,14 @@ type Hub struct {
 }
 
 func NewHub(service *Service, broker realtime.Broker, allowedOrigins []string) *Hub {
+	ctx, cancel := context.WithCancel(context.Background())
 	h := &Hub{
 		scopes:         make(map[string]map[*Client]bool),
 		subscribers:    make(map[string]*redis.PubSub),
-		register:       make(chan *Client),
+		register:       make(chan hubRegistration),
 		unregister:     make(chan *Client, 64),
-		done:           make(chan struct{}),
+		ctx:            ctx,
+		cancel:         cancel,
 		service:        service,
 		broker:         broker,
 		allowedOrigins: allowedOrigins,
@@ -64,23 +73,38 @@ func isAllowedWSOrigin(origin string, allowed []string) bool {
 }
 
 func (h *Hub) Stop() {
-	h.stopOnce.Do(func() {
-		close(h.done)
-	})
+	h.cancel()
+	h.Run()
 }
 
 func (h *Hub) Run() {
-	for {
+	h.runOnce.Do(h.run)
+}
+
+func (h *Hub) run() {
+	for h.ctx.Err() == nil {
 		select {
-		case <-h.done:
-			h.shutdownScopes()
-			return
-		case client := <-h.register:
-			h.handleRegister(client)
+		case <-h.ctx.Done():
+		case reg := <-h.register:
+			h.handleRegister(reg.client)
+			h.startClient(reg)
 		case client := <-h.unregister:
 			h.handleUnregister(client)
 		}
 	}
+	h.shutdownScopes()
+	h.workers.Wait()
+}
+
+func (h *Hub) startClient(reg hubRegistration) {
+	h.workers.Go(reg.client.WritePump)
+	h.workers.Go(func() {
+		ctx, cancel := context.WithCancel(reg.ctx)
+		defer cancel()
+		stop := context.AfterFunc(h.ctx, cancel)
+		defer stop()
+		reg.client.ReadPump(ctx)
+	})
 }
 
 func (h *Hub) shutdownScopes() {
@@ -93,6 +117,7 @@ func (h *Hub) shutdownScopes() {
 	for scope, clients := range h.scopes {
 		for client := range clients {
 			client.closeSend()
+			_ = client.Conn.Close()
 		}
 		delete(h.scopes, scope)
 	}
@@ -105,7 +130,7 @@ func (h *Hub) handleRegister(client *Client) {
 		pubsub := h.subscribeScopeSync(client.Scope)
 		if pubsub != nil {
 			h.subscribers[client.Scope] = pubsub
-			go h.consumeScopePubSub(client.Scope, pubsub)
+			h.workers.Go(func() { h.consumeScopePubSub(client.Scope, pubsub) })
 		}
 	}
 	h.scopes[client.Scope][client] = true
@@ -118,6 +143,7 @@ func (h *Hub) handleUnregister(client *Client) {
 		if _, ok := clients[client]; ok {
 			delete(clients, client)
 			client.closeSend()
+			_ = client.Conn.Close()
 			if len(clients) == 0 {
 				delete(h.scopes, client.Scope)
 				if pubsub, hasSub := h.subscribers[client.Scope]; hasSub {
@@ -138,11 +164,11 @@ func (h *Hub) subscribeScopeSync(scope string) *redis.PubSub {
 	if channelName == "" {
 		return nil
 	}
-	pubsub := h.broker.Subscribe(context.Background(), channelName)
+	pubsub := h.broker.Subscribe(h.ctx, channelName)
 	if pubsub == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(h.ctx, 2*time.Second)
 	defer cancel()
 	_, _ = pubsub.Receive(ctx)
 	return pubsub
@@ -202,7 +228,7 @@ func (h *Hub) broadcastToScope(scope string, clientMessage []byte) {
 func (h *Hub) requestUnregister(client *Client) {
 	select {
 	case h.unregister <- client:
-	case <-h.done:
+	case <-h.ctx.Done():
 	default:
 	}
 }
@@ -240,12 +266,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	select {
-	case h.register <- client:
-	case <-h.done:
+	case h.register <- hubRegistration{client: client, ctx: context.WithoutCancel(r.Context())}:
+	case <-h.ctx.Done():
 		_ = conn.Close()
 		return
 	}
 
-	go client.WritePump()
-	go client.ReadPump(context.WithoutCancel(r.Context()))
 }

@@ -33,12 +33,16 @@ cp .env.example .env
 Lengkapi variabel sensitif pada berkas `.env` sesuai lingkungan lokal Anda:
 
 - `HTTP_HOST` dan `HTTP_PORT`: Alamat dan port mendengarkan server API lokal (nilai bawaan `127.0.0.1` dan `28480`; di dalam kontainer Docker ditimpa ke `0.0.0.0` dan `8080`).
-- `DATABASE_URL`: String koneksi PostgreSQL 16 PostGIS sasaran (bawaan `postgres://bridgecare_user:bridgecare_password@127.0.0.1:28482/bridgecare_db?sslmode=disable`).
+- `DATABASE_URL`: URL koneksi PostgreSQL wajib untuk API, worker, dan seeder. Ganti `GANTI_PASSWORD` pada templat dengan kata sandi PostgreSQL yang dipakai.
 - `REDIS_URL`: String koneksi Redis sasaran (bawaan `redis://127.0.0.1:28483/0`).
-- `JWT_SECRET` dan `JWT_REFRESH_SECRET`: Kunci penanda token akses serta refresh acak yang kuat.
+- `NATS_URL`: Alamat broker NATS JetStream. Jika kosong, relay API meneruskan event ke konsumen di proses yang sama. Worker tidak menjalankan relay.
+- `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`: URL tujuan ekspor trace API. Kosong berarti trace tidak diekspor.
+- `JWT_SIGNING_KEY`: Seed Ed25519 dalam base64 standar untuk menandatangani token akses dan refresh. Buat dengan `openssl rand -base64 32`. API mewajibkannya di luar `development` dan `test`. Pada kedua lingkungan itu, nilai kosong menghasilkan kunci sementara dan token lama tidak berlaku setelah API dimulai ulang. Worker dan seeder tidak membutuhkannya.
 - `MIDTRANS_SERVER_KEY` dan `MIDTRANS_CLIENT_KEY`: Kredensial sandbox atau produksi Midtrans (kosong memicu respons sandbox simulasi atau penolakan fail-closed pada webhook).
 - `SWAGGER_ENABLED`: Atur `true` untuk menyajikan `/swagger/openapi.yaml` saat pengembangan lokal atau `false` saat `APP_ENV=production` agar mengembalikan HTTP `404`.
 - `TURN_URLS`, `TURN_SECRET`, dan `TURN_TTL_SECONDS`: Konfigurasi server TURN untuk menerbitkan kredensial HMAC-SHA1 sementara pada `GET /api/v1/consultations/ice-servers`.
+
+Kunci publik tersedia di `GET /.well-known/jwks.json`. Setelah perpindahan dari HS256 ke EdDSA, pengguna dengan token lama perlu login ulang.
 
 ## Menjalankan Layanan Secara Lokal
 
@@ -49,6 +53,14 @@ go run cmd/seed/main.go
 go run cmd/api/main.go
 go run cmd/worker/main.go
 ```
+
+Hentikan API versi lama sebelum menerapkan migrasi `000012` agar tidak ada penulisan identity tanpa event saat peralihan. Untuk mengisi ulang salinan, jalankan perintah berikut pada database sumber yang sudah dimigrasikan dan biarkan relay API memproses event baru:
+
+```bash
+go run ./cmd/republish -only=users,providers,files
+```
+
+Tanpa `-only`, perintah menerbitkan seluruh jenis snapshot. Ini tidak menghapus data sumber atau memutar ulang event lama.
 
 Periksa kesehatan server API pada `127.0.0.1:28480`:
 

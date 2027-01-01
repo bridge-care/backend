@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/shopspring/decimal"
@@ -23,28 +22,10 @@ import (
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/platform/token"
+	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 )
-
-func signConsultationTestJWT(t *testing.T, secret, userID string, providerID *string, role string, verified bool) string {
-	t.Helper()
-	claims := &middleware.UserClaims{
-		UserID:     userID,
-		ProviderID: providerID,
-		Role:       role,
-		IsVerified: verified,
-		TokenType:  "access",
-		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        uuid.NewString(),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-		},
-	}
-	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
-	if err != nil {
-		t.Fatalf("sign jwt error: %v", err)
-	}
-	return tok
-}
 
 func doConsultationHTTP(t *testing.T, r http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -62,7 +43,7 @@ func doConsultationHTTP(t *testing.T, r http.Handler, method, path string, body 
 	return rec
 }
 
-func setupConsultationRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, *consultation.Hub, string) {
+func setupConsultationRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, *consultation.Hub, *token.Signer) {
 	t.Helper()
 	if err := database.SeedAll(context.Background(), env.PGPool); err != nil {
 		t.Fatalf("seed db error: %v", err)
@@ -73,7 +54,7 @@ func setupConsultationRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, *co
 		TURNSecret:     "turn-test-secret",
 		TURNTTLSeconds: 600,
 	}
-	secret := "consult-handler-test-secret"
+	signer, verifier := tokentest.New(t)
 	broker := realtime.NewBroker(env.RedisClient)
 	svc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{}, broker, cfg)
 	svc.SetAuditLogger(audit.NewAuditService(env.PGPool))
@@ -83,13 +64,13 @@ func setupConsultationRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, *co
 
 	r := chi.NewRouter()
 	r.Use(middleware.Logger)
-	consultation.NewHandler(svc, hub).RegisterRoutes(r, middleware.Authenticate(secret))
-	return r, hub, secret
+	consultation.NewHandler(svc, hub).RegisterRoutes(r, middleware.Authenticate(verifier))
+	return r, hub, signer
 }
 
 func TestConsultationHandlerSecurityLifecycleAndSummaryGrace(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, _, secret := setupConsultationRouter(t, env)
+	r, _, signer := setupConsultationRouter(t, env)
 	ctx := context.Background()
 
 	patientID := "60000000-0000-0000-0000-000000000006"
@@ -97,9 +78,9 @@ func TestConsultationHandlerSecurityLifecycleAndSummaryGrace(t *testing.T) {
 	doctorUserID := "20000000-0000-0000-0000-000000000002"
 	doctorProviderID := "21000000-0000-0000-0000-000000000002"
 
-	patientTok := signConsultationTestJWT(t, secret, patientID, nil, "PATIENT", false)
-	otherTok := signConsultationTestJWT(t, secret, otherPatientID, nil, "PATIENT", false)
-	doctorTok := signConsultationTestJWT(t, secret, doctorUserID, &doctorProviderID, "DOCTOR", true)
+	patientTok := tokentest.Access(t, signer, token.Claims{UserID: patientID, ProviderID: nil, Role: "PATIENT", IsVerified: false})
+	otherTok := tokentest.Access(t, signer, token.Claims{UserID: otherPatientID, ProviderID: nil, Role: "PATIENT", IsVerified: false})
+	doctorTok := tokentest.Access(t, signer, token.Claims{UserID: doctorUserID, ProviderID: &doctorProviderID, Role: "DOCTOR", IsVerified: true})
 
 	mondayTen := jakartaWeekdayDateTime(time.Monday, 10)
 	createRec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations", consultation.CreateConsultationRequest{
@@ -164,7 +145,7 @@ func TestConsultationHandlerSecurityLifecycleAndSummaryGrace(t *testing.T) {
 
 func TestConsultationWebSocketCheckOriginPureJSONAndEarlyEnd(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, hub, secret := setupConsultationRouter(t, env)
+	r, hub, signer := setupConsultationRouter(t, env)
 	ctx := context.Background()
 
 	patientID := uuid.MustParse("60000000-0000-0000-0000-000000000006")
@@ -181,8 +162,8 @@ func TestConsultationWebSocketCheckOriginPureJSONAndEarlyEnd(t *testing.T) {
 		t.Fatalf("insert consultation error: %v", err)
 	}
 
-	patientTok := signConsultationTestJWT(t, secret, patientID.String(), nil, "PATIENT", false)
-	doctorTok := signConsultationTestJWT(t, secret, doctorUserID.String(), &docProvStr, "DOCTOR", true)
+	patientTok := tokentest.Access(t, signer, token.Claims{UserID: patientID.String(), ProviderID: nil, Role: "PATIENT", IsVerified: false})
+	doctorTok := tokentest.Access(t, signer, token.Claims{UserID: doctorUserID.String(), ProviderID: &docProvStr, Role: "DOCTOR", IsVerified: true})
 
 	srv := httptest.NewServer(r)
 	defer srv.Close()
@@ -321,6 +302,7 @@ func TestConsultationWebSocketCheckOriginPureJSONAndEarlyEnd(t *testing.T) {
 	unverifiedDocProvID := uuid.New()
 	_, _ = env.PGPool.Exec(ctx, `INSERT INTO users (id, email, password_hash, full_name, phone_number, role, is_active) VALUES ($1, $2, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'Dr. Pending', $3, 'DOCTOR', TRUE)`, unverifiedDocUserID, "doc.pending."+unverifiedDocUserID.String()[:8]+"@bridgecare.id", "+62819"+unverifiedDocUserID.String()[:7])
 	_, _ = env.PGPool.Exec(ctx, `INSERT INTO healthcare_providers (id, user_id, str_number, sip_number, specialization, hourly_rate, is_verified, verification_status) VALUES ($1, $2, $3, $4, 'Umum', 120000, FALSE, 'PENDING')`, unverifiedDocProvID, unverifiedDocUserID, "STR-PEND-"+unverifiedDocProvID.String()[:8], "SIP-PEND-"+unverifiedDocProvID.String()[:8])
+	testutil.CopyIdentityFixtures(t, env)
 	if rec := doConsultationHTTP(t, r, http.MethodPost, "/api/v1/consultations", consultation.CreateConsultationRequest{DoctorID: unverifiedDocProvID}, patientTok); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 unverified provider, got %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -336,7 +318,7 @@ func TestConsultationWebSocketCheckOriginPureJSONAndEarlyEnd(t *testing.T) {
 	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations", nil, patientTok); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 patient list consultations, got %d", rec.Code)
 	}
-	unmappedTok := signConsultationTestJWT(t, secret, uuid.NewString(), nil, "UNKNOWN_ROLE", false)
+	unmappedTok := tokentest.Access(t, signer, token.Claims{UserID: uuid.NewString(), ProviderID: nil, Role: "UNKNOWN_ROLE", IsVerified: false})
 	if rec := doConsultationHTTP(t, r, http.MethodGet, "/api/v1/consultations", nil, unmappedTok); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 empty list for unmapped role consultations, got %d", rec.Code)
 	}

@@ -276,18 +276,14 @@ func (s *Service) issuePostServicePayment(ctx context.Context, res *TransitionRe
 			RedirectURL: "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + res.RequestID.String()[:8],
 		}, nil
 	}
-	contact, err := s.repo.GetCustomerContact(ctx, res.PatientID)
-	if err != nil {
-		return nil, err
-	}
 	snapReq := &payment.CreateSnapTokenRequest{
 		OrderID:            orderID,
 		AmbulanceRequestID: &res.RequestID,
 		GrossAmount:        res.TotalFare,
 	}
-	snapReq.Customer.FullName = contact.FullName
-	snapReq.Customer.Email = contact.Email
-	snapReq.Customer.Phone = contact.Phone
+	snapReq.Customer.FullName = res.contact.FullName
+	snapReq.Customer.Email = res.contact.Email
+	snapReq.Customer.Phone = res.contact.Phone
 	resp, err := s.paymentInitiator.CreateSnapTransaction(ctx, snapReq)
 	if err != nil {
 		return nil, fmt.Errorf("create ambulance post-service invoice error: %w", err)

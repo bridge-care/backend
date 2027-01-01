@@ -16,6 +16,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/testutil"
 )
@@ -109,6 +110,7 @@ func TestPostGISCoverageValidationAndConcurrentSkipLockedDispatch(t *testing.T) 
 		}
 	}
 
+	testutil.CopyIdentityFixtures(t, env)
 	var assignedPatientID uuid.UUID
 	for i := 0; i < 5; i++ {
 		wg.Add(1)
@@ -214,6 +216,24 @@ func TestTelemetryIsolationAndPostServicePaymentLifecycle(t *testing.T) {
 	if !fleetUpdatedAfter.Equal(fleetUpdatedBefore) || fleetLatAfter != fleetLatBefore || opStatusDuring != "DISPATCHED" {
 		t.Fatalf("expected ambulance_fleets untouched and DISPATCHED during active telemetry (ISSUE-B03), before=%v after=%v status=%s", fleetUpdatedBefore, fleetUpdatedAfter, opStatusDuring)
 	}
+
+	if _, err := env.PGPool.Exec(ctx, `DELETE FROM ambulance_users WHERE id = $1`, patientID); err != nil {
+		t.Fatal(err)
+	}
+	outsider := authz.Subject{UserID: uuid.New(), Role: "AMBULANCE_DRIVER"}
+	for _, requestID := range []uuid.UUID{res.RequestID, uuid.New()} {
+		if _, err := svc.UpdateStatus(ctx, outsider, requestID, "ARRIVED_HOSPITAL"); !errors.Is(err, authz.ErrAccessDenied) {
+			t.Fatalf("expected authorization rejection before contact lookup, got %v", err)
+		}
+	}
+	if _, err := svc.UpdateStatus(ctx, driverSub, res.RequestID, "ARRIVED_HOSPITAL"); !errors.Is(err, identitycopy.ErrNotReady) {
+		t.Fatalf("missing projection should prevent final transition, got %v", err)
+	}
+	var statusWhileMissing string
+	if err := env.PGPool.QueryRow(ctx, `SELECT status::text FROM ambulance_requests WHERE id = $1`, res.RequestID).Scan(&statusWhileMissing); err != nil || statusWhileMissing != "EN_ROUTE_HOSPITAL" {
+		t.Fatalf("transition was committed without patient contact: %q %v", statusWhileMissing, err)
+	}
+	testutil.CopyIdentityFixtures(t, env)
 
 	arrivedRes, err := svc.UpdateStatus(ctx, driverSub, res.RequestID, "ARRIVED_HOSPITAL")
 	if err != nil {

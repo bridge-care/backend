@@ -10,47 +10,28 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/booking"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/token"
+	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 )
 
-func signBookingTestJWT(t *testing.T, secret string, userID string, providerID *string, role string, verified bool) string {
-	t.Helper()
-	claims := &middleware.UserClaims{
-		UserID:     userID,
-		ProviderID: providerID,
-		Role:       role,
-		IsVerified: verified,
-		TokenType:  "access",
-		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        uuid.NewString(),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-		},
-	}
-	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
-	if err != nil {
-		t.Fatalf("sign jwt error: %v", err)
-	}
-	return tok
-}
-
-func setupBookingTestRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, string) {
+func setupBookingTestRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, *token.Signer) {
 	t.Helper()
 	if err := database.SeedAll(context.Background(), env.PGPool); err != nil {
 		t.Fatalf("seed db error: %v", err)
 	}
-	secret := "booking-handler-test-secret"
+	signer, verifier := tokentest.New(t)
 	svc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, &stubPaymentInitiator{})
 	h := booking.NewHandler(svc)
 	r := chi.NewRouter()
-	h.RegisterRoutes(r, middleware.Authenticate(secret))
-	return r, secret
+	h.RegisterRoutes(r, middleware.Authenticate(verifier))
+	return r, signer
 }
 
 func doBookingHTTP(t *testing.T, r http.Handler, method string, path string, body any, bearer string) *httptest.ResponseRecorder {
@@ -84,7 +65,7 @@ func decodeBookingIDFromCreate(t *testing.T, rec *httptest.ResponseRecorder) str
 
 func TestBookingHandlerProvidersSlotsAndCancel(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, secret := setupBookingTestRouter(t, env)
+	r, signer := setupBookingTestRouter(t, env)
 
 	if rec := doBookingHTTP(t, r, http.MethodGet, "/api/v1/providers?role=NURSE", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on GET /providers, got %d", rec.Code)
@@ -99,7 +80,7 @@ func TestBookingHandlerProvidersSlotsAndCancel(t *testing.T) {
 		t.Fatalf("expected 200 on GET /slots, got %d", rec.Code)
 	}
 
-	patientToken := signBookingTestJWT(t, secret, patientID, nil, "PATIENT", false)
+	patientToken := tokentest.Access(t, signer, token.Claims{UserID: patientID, ProviderID: nil, Role: "PATIENT", IsVerified: false})
 	payload := booking.CreateBookingRequest{
 		HealthcareProviderID: uuid.MustParse(nurseProviderID), StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta",
 	}
@@ -109,7 +90,7 @@ func TestBookingHandlerProvidersSlotsAndCancel(t *testing.T) {
 	}
 	bookingID := decodeBookingIDFromCreate(t, createRec)
 
-	nurseToken := signBookingTestJWT(t, secret, nurseUserID, &nurseProviderID, "NURSE", true)
+	nurseToken := tokentest.Access(t, signer, token.Claims{UserID: nurseUserID, ProviderID: &nurseProviderID, Role: "NURSE", IsVerified: true})
 	if rec := doBookingHTTP(t, r, http.MethodGet, "/api/v1/bookings", nil, nurseToken); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on nurse GET /bookings, got %d", rec.Code)
 	}
@@ -123,13 +104,13 @@ func TestBookingHandlerProvidersSlotsAndCancel(t *testing.T) {
 
 func TestBookingHandlerStatusAndSummaryEndpoints(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, secret := setupBookingTestRouter(t, env)
+	r, signer := setupBookingTestRouter(t, env)
 
 	nurseProviderID := "31000000-0000-0000-0000-000000000003"
 	nurseUserID := "30000000-0000-0000-0000-000000000003"
 	patientID := "60000000-0000-0000-0000-000000000006"
-	patientToken := signBookingTestJWT(t, secret, patientID, nil, "PATIENT", false)
-	nurseToken := signBookingTestJWT(t, secret, nurseUserID, &nurseProviderID, "NURSE", true)
+	patientToken := tokentest.Access(t, signer, token.Claims{UserID: patientID, ProviderID: nil, Role: "PATIENT", IsVerified: false})
+	nurseToken := tokentest.Access(t, signer, token.Claims{UserID: nurseUserID, ProviderID: &nurseProviderID, Role: "NURSE", IsVerified: true})
 
 	start := jakartaTomorrowHour(15)
 	createRec := doBookingHTTP(t, r, http.MethodPost, "/api/v1/bookings", booking.CreateBookingRequest{
@@ -163,10 +144,10 @@ func TestBookingHandlerStatusAndSummaryEndpoints(t *testing.T) {
 
 func TestBookingHandlerServicesAndErrorBranches(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, secret := setupBookingTestRouter(t, env)
+	r, signer := setupBookingTestRouter(t, env)
 	patientID := "60000000-0000-0000-0000-000000000006"
-	patientToken := signBookingTestJWT(t, secret, patientID, nil, "PATIENT", false)
-	driverToken := signBookingTestJWT(t, secret, "40000000-0000-0000-0000-000000000004", nil, "AMBULANCE_DRIVER", false)
+	patientToken := tokentest.Access(t, signer, token.Claims{UserID: patientID, ProviderID: nil, Role: "PATIENT", IsVerified: false})
+	driverToken := tokentest.Access(t, signer, token.Claims{UserID: "40000000-0000-0000-0000-000000000004", ProviderID: nil, Role: "AMBULANCE_DRIVER", IsVerified: false})
 
 	if rec := doBookingHTTP(t, r, http.MethodGet, "/api/v1/services", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on GET /services, got %d", rec.Code)
@@ -195,12 +176,12 @@ func TestBookingHandlerServicesAndErrorBranches(t *testing.T) {
 
 func TestBookingHandlerMalformedAndTransitionErrors(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, secret := setupBookingTestRouter(t, env)
+	r, signer := setupBookingTestRouter(t, env)
 	patientID := "60000000-0000-0000-0000-000000000006"
 	nurseProvID := "31000000-0000-0000-0000-000000000003"
 	nurseUserID := "30000000-0000-0000-0000-000000000003"
-	patientToken := signBookingTestJWT(t, secret, patientID, nil, "PATIENT", false)
-	nurseToken := signBookingTestJWT(t, secret, nurseUserID, &nurseProvID, "NURSE", true)
+	patientToken := tokentest.Access(t, signer, token.Claims{UserID: patientID, ProviderID: nil, Role: "PATIENT", IsVerified: false})
+	nurseToken := tokentest.Access(t, signer, token.Claims{UserID: nurseUserID, ProviderID: &nurseProvID, Role: "NURSE", IsVerified: true})
 
 	if rec := doBookingHTTP(t, r, http.MethodPost, "/api/v1/bookings", booking.CreateBookingRequest{
 		HealthcareProviderID: uuid.New(), StartTime: jakartaTomorrowHour(9), EndTime: jakartaTomorrowHour(10), ServiceAddress: "Jakarta",
@@ -232,12 +213,12 @@ func TestBookingHandlerMalformedAndTransitionErrors(t *testing.T) {
 
 func TestBookingHandlerBadIDsVitalsAdminAndSnapFailure(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, secret := setupBookingTestRouter(t, env)
-	adminToken := signBookingTestJWT(t, secret, "10000000-0000-0000-0000-000000000001", nil, "ADMIN", false)
+	r, signer := setupBookingTestRouter(t, env)
+	adminToken := tokentest.Access(t, signer, token.Claims{UserID: "10000000-0000-0000-0000-000000000001", ProviderID: nil, Role: "ADMIN", IsVerified: false})
 	nurseProvID := "31000000-0000-0000-0000-000000000003"
-	nurseToken := signBookingTestJWT(t, secret, "30000000-0000-0000-0000-000000000003", &nurseProvID, "NURSE", true)
+	nurseToken := tokentest.Access(t, signer, token.Claims{UserID: "30000000-0000-0000-0000-000000000003", ProviderID: &nurseProvID, Role: "NURSE", IsVerified: true})
 	unverifiedProvID := "31000000-0000-0000-0000-000000000033"
-	unverifiedToken := signBookingTestJWT(t, secret, "30000000-0000-0000-0000-000000000033", &unverifiedProvID, "NURSE", false)
+	unverifiedToken := tokentest.Access(t, signer, token.Claims{UserID: "30000000-0000-0000-0000-000000000033", ProviderID: &unverifiedProvID, Role: "NURSE", IsVerified: false})
 
 	if rec := doBookingHTTP(t, r, http.MethodGet, "/api/v1/bookings/bad-uuid", nil, adminToken); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 bad booking UUID, got %d", rec.Code)
@@ -296,8 +277,8 @@ func TestBookingHandlerDirectMissingClaimsBadJSONAndDBOverlap(t *testing.T) {
 		}
 	}
 
-	r, secret := setupBookingTestRouter(t, env)
-	patientToken := signBookingTestJWT(t, secret, patientID.String(), nil, "PATIENT", false)
+	r, signer := setupBookingTestRouter(t, env)
+	patientToken := tokentest.Access(t, signer, token.Claims{UserID: patientID.String(), ProviderID: nil, Role: "PATIENT", IsVerified: false})
 	badJSON := httptest.NewRequest(http.MethodPost, "/api/v1/bookings", bytes.NewBufferString("{bad"))
 	badJSON.Header.Set("Authorization", "Bearer "+patientToken)
 	rec := httptest.NewRecorder()
@@ -309,12 +290,12 @@ func TestBookingHandlerDirectMissingClaimsBadJSONAndDBOverlap(t *testing.T) {
 
 func TestBookingHandlerDuplicateSummaryForbiddenRoleAndBadBodies(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, secret := setupBookingTestRouter(t, env)
+	r, signer := setupBookingTestRouter(t, env)
 	patientID := "60000000-0000-0000-0000-000000000006"
 	nurseProvID := "31000000-0000-0000-0000-000000000003"
 	nurseUserID := "30000000-0000-0000-0000-000000000003"
-	patientToken := signBookingTestJWT(t, secret, patientID, nil, "PATIENT", false)
-	nurseToken := signBookingTestJWT(t, secret, nurseUserID, &nurseProvID, "NURSE", true)
+	patientToken := tokentest.Access(t, signer, token.Claims{UserID: patientID, ProviderID: nil, Role: "PATIENT", IsVerified: false})
+	nurseToken := tokentest.Access(t, signer, token.Claims{UserID: nurseUserID, ProviderID: &nurseProvID, Role: "NURSE", IsVerified: true})
 
 	bID := uuid.New()
 	_, _ = env.PGPool.Exec(context.Background(), `
@@ -344,10 +325,10 @@ func TestBookingHandlerDuplicateSummaryForbiddenRoleAndBadBodies(t *testing.T) {
 
 func TestBookingHandlerBadSummaryInputsAndAdminSummary(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	r, secret := setupBookingTestRouter(t, env)
-	adminToken := signBookingTestJWT(t, secret, "10000000-0000-0000-0000-000000000001", nil, "ADMIN", false)
+	r, signer := setupBookingTestRouter(t, env)
+	adminToken := tokentest.Access(t, signer, token.Claims{UserID: "10000000-0000-0000-0000-000000000001", ProviderID: nil, Role: "ADMIN", IsVerified: false})
 	nurseProvID := "31000000-0000-0000-0000-000000000003"
-	docUserNoProv := signBookingTestJWT(t, secret, "20000000-0000-0000-0000-000000000002", nil, "DOCTOR", true)
+	docUserNoProv := tokentest.Access(t, signer, token.Claims{UserID: "20000000-0000-0000-0000-000000000002", ProviderID: nil, Role: "DOCTOR", IsVerified: true})
 
 	if rec := doBookingHTTP(t, r, http.MethodGet, "/api/v1/bookings", nil, docUserNoProv); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 empty list for doctor claim missing provider_id, got %d", rec.Code)

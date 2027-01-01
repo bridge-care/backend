@@ -17,6 +17,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/token"
 )
 
 var (
@@ -32,6 +33,8 @@ type FileOwnershipChecker interface {
 type Service struct {
 	repo        *Repository
 	config      *config.Config
+	signer      *token.Signer
+	verifier    token.Verifier
 	redis       *goredis.Client
 	audit       audit.Logger
 	fileChecker FileOwnershipChecker
@@ -45,11 +48,13 @@ func getDummyBcryptHash() []byte {
 	return dummyHashBytes
 }
 
-func NewService(repo *Repository, cfg *config.Config, redisClient *goredis.Client) *Service {
+func NewService(repo *Repository, cfg *config.Config, redisClient *goredis.Client, signer *token.Signer) *Service {
 	return &Service{
-		repo:   repo,
-		config: cfg,
-		redis:  redisClient,
+		repo:     repo,
+		config:   cfg,
+		signer:   signer,
+		verifier: token.NewLocalVerifier(signer.PublicKey()),
+		redis:    redisClient,
 	}
 }
 
@@ -181,9 +186,9 @@ func (s *Service) Login(ctx context.Context, req *LoginRequest) (*LoginResponse,
 }
 
 func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*RefreshResponse, string, error) {
-	claims, err := parseJWTWithSecret(refreshToken, s.config.JWTRefreshSecret, "refresh")
+	claims, err := s.verifier.Verify(ctx, refreshToken, token.Refresh)
 	if err != nil {
-		return nil, "", err
+		return nil, "", ErrInvalidToken
 	}
 	consumed, err := s.ConsumeRefreshJTI(ctx, claims.ID, claims.ExpiresAt)
 	if err != nil || !consumed {
@@ -219,14 +224,14 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*Refre
 
 func (s *Service) Logout(ctx context.Context, accessToken string, refreshToken string) error {
 	if accessToken != "" {
-		if claims, err := parseJWTWithSecret(accessToken, s.config.JWTSecret, "access"); err == nil {
+		if claims, err := s.verifier.Verify(ctx, accessToken, token.Access); err == nil {
 			if err := s.revokeTokenJTI(ctx, claims.ID, claims.ExpiresAt); err != nil {
 				return err
 			}
 		}
 	}
 	if refreshToken != "" {
-		if claims, err := parseJWTWithSecret(refreshToken, s.config.JWTRefreshSecret, "refresh"); err == nil {
+		if claims, err := s.verifier.Verify(ctx, refreshToken, token.Refresh); err == nil {
 			if err := s.revokeTokenJTI(ctx, claims.ID, claims.ExpiresAt); err != nil {
 				return err
 			}

@@ -323,4 +323,5 @@ func createExtraPatient(ctx context.Context, t *testing.T, env *testutil.TestEnv
 	if err != nil {
 		t.Fatalf("insert extra patient error: %v", err)
 	}
+	testutil.CopyIdentityFixtures(t, env)
 }

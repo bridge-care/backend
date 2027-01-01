@@ -31,6 +31,7 @@ COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /bin/api ./cmd/api
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /bin/worker ./cmd/worker
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /bin/republish ./cmd/republish
 
 FROM alpine:3.20 AS production
 
@@ -44,6 +45,7 @@ RUN apk add --no-cache ca-certificates tzdata \
 
 COPY --from=builder --chown=app:app /bin/api /bin/api
 COPY --from=builder --chown=app:app /bin/worker /bin/worker
+COPY --from=builder --chown=app:app /bin/republish /bin/republish
 COPY --from=builder --chown=app:app /src/migrations /app/migrations
 
 USER app

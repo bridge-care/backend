@@ -6,6 +6,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,7 +29,10 @@ import (
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/platform/storage"
+	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/identitytest"
 	"github.com/bridge-care/backend/internal/worker"
 )
 
@@ -50,6 +54,13 @@ func (s *stubE2ESnapGateway) CreateTransaction(_ context.Context, req *payment.C
 
 func setupE2ESuite(t *testing.T) *e2eSuite {
 	t.Helper()
+	s := setupE2EOrders(t)
+	identitytest.StartRelay(t, s.env)
+	return s
+}
+
+func setupE2EOrders(t *testing.T) *e2eSuite {
+	t.Helper()
 	t.Setenv("USER_DEFAULT_PASSWORD", "E2ETestPass123!")
 	env := testutil.SetupTestEnv(t)
 	if err := database.SeedAll(context.Background(), env.PGPool); err != nil {
@@ -57,20 +68,21 @@ func setupE2ESuite(t *testing.T) *e2eSuite {
 	}
 	cfg := &config.Config{
 		AppEnv:                 "test",
-		JWTSecret:              "e2e-access-secret-32-characters-min",
-		JWTRefreshSecret:       "e2e-refresh-secret-32-characters-min",
 		JWTExpiryMinutes:       15,
 		RefreshTokenExpiryDays: 7,
 		MidtransServerKey:      "e2e-midtrans-server-key",
 	}
-	authSvc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
+	signer, verifier := tokentest.New(t)
+	authSvc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, signer)
 	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubE2ESnapGateway{})
 	bkgSvc := booking.NewService(booking.NewRepository(env.PGPool), env.RedisClient, paySvc)
 
 	r := chi.NewRouter()
-	authMW := middleware.Authenticate(cfg.JWTSecret, authSvc)
+	authMW := middleware.Authenticate(verifier, authSvc)
 	auth.NewHandler(authSvc, false, cfg.RefreshTokenExpiryDays).RegisterRoutes(r, authMW)
 	booking.NewHandler(bkgSvc).RegisterRoutes(r, authMW)
+	consSvc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, paySvc, nil, cfg)
+	consultation.NewHandler(consSvc, nil).RegisterRoutes(r, authMW)
 	payment.NewHandler(paySvc).RegisterRoutes(r, authMW)
 
 	return &e2eSuite{env: env, router: r, serverKey: cfg.MidtransServerKey}
@@ -328,21 +340,21 @@ func buildSignedHook(orderID string, amount decimal.Decimal, key string) payment
 func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 	t.Setenv("USER_DEFAULT_PASSWORD", "E2ETestPass123!")
 	env := testutil.SetupTestEnv(t)
+	identitytest.StartRelay(t, env)
 	ctx := context.Background()
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
 		t.Fatalf("seed e2e db error: %v", err)
 	}
 	cfg := &config.Config{
 		AppEnv:                 "test",
-		JWTSecret:              "e2e-ws-access-secret-32-chars-min",
-		JWTRefreshSecret:       "e2e-ws-refresh-secret-32-chars-min",
 		JWTExpiryMinutes:       15,
 		RefreshTokenExpiryDays: 7,
 		MidtransServerKey:      "e2e-ws-midtrans-server-key",
 		AllowedOrigins:         []string{"http://localhost:5173"},
 	}
 
-	authSvc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient)
+	signer, verifier := tokentest.New(t)
+	authSvc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, signer)
 	paySvc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient, &stubE2ESnapGateway{})
 	broker := realtime.NewBroker(env.RedisClient)
 	consSvc := consultation.NewService(consultation.NewRepository(env.PGPool), env.RedisClient, paySvc, broker, cfg)
@@ -351,10 +363,12 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 	t.Cleanup(hub.Stop)
 
 	r := chi.NewRouter()
-	authMW := middleware.Authenticate(cfg.JWTSecret, authSvc)
+	authMW := middleware.Authenticate(verifier, authSvc)
 	auth.NewHandler(authSvc, false, cfg.RefreshTokenExpiryDays).RegisterRoutes(r, authMW)
 	payment.NewHandler(paySvc).RegisterRoutes(r, authMW)
 	consultation.NewHandler(consSvc, hub).RegisterRoutes(r, authMW)
+
+	storage.NewHandler(storage.NewFileStorage(t.TempDir(), "/api/v1/uploads", 1<<20), storage.NewRepository(env.PGPool)).RegisterRoutes(r, authMW)
 
 	s := &e2eSuite{env: env, router: r, serverKey: cfg.MidtransServerKey}
 	patientTok := s.loginE2EUser(t, "sarah.santoso@bridgecare.id", "E2ETestPass123!")
@@ -423,9 +437,11 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 		t.Fatalf("expected SESSION_ENGAGED, got %s", engaged.Event)
 	}
 
+	fileURL := uploadE2EAttachment(t, r, patientTok)
+
 	if err := pConn.WriteJSON(consultation.WSMessage{
 		Event: "SEND_MESSAGE",
-		Data:  map[string]any{"content": "Halo Dokter, demam 2 hari"},
+		Data:  map[string]any{"content": "Halo Dokter, demam 2 hari", "message_type": "DOCUMENT", "file_url": fileURL},
 	}); err != nil {
 		t.Fatalf("write chat json error: %v", err)
 	}
@@ -436,6 +452,10 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 	}
 	if !strings.Contains(string(chatFrame.Data), "Halo Dokter, demam 2 hari") {
 		t.Fatalf("expected chat data content on peer, got %s", string(chatFrame.Data))
+	}
+
+	if !bytes.Contains(chatFrame.Data, []byte(fileURL)) {
+		t.Fatalf("expected uploaded file in chat: %s", chatFrame.Data)
 	}
 
 	var savedMsgs int
@@ -480,6 +500,35 @@ func TestE2EConsultationWebSocketFullLifespan(t *testing.T) {
 	if finalStatus != "SUMMARY_FILED" {
 		t.Fatalf("expected SUMMARY_FILED, got %s", finalStatus)
 	}
+}
+
+func uploadE2EAttachment(t *testing.T, router http.Handler, bearer string) string {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "attachment.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte("%PDF-1.4\n%%EOF\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/uploads/documents", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.Header.Set("Authorization", "Bearer "+bearer)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, request)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload attachment: %d %s", rec.Code, rec.Body.String())
+	}
+	var result struct{ Data storage.UploadedFile }
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	return result.Data.URL
 }
 
 func issueE2EWSTicket(t *testing.T, s *e2eSuite, consID uuid.UUID, tok string) string {

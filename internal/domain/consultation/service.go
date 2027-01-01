@@ -37,10 +37,6 @@ var (
 	ErrProviderUnverified = errors.New("doctor provider is not verified")
 )
 
-type FileOwnershipChecker interface {
-	IsOwnedByUser(ctx context.Context, fileID uuid.UUID, userID uuid.UUID) (bool, error)
-}
-
 type PaymentInitiator interface {
 	CreateSnapTransaction(ctx context.Context, req *payment.CreateSnapTokenRequest) (*payment.CreateSnapTokenResponse, error)
 }
@@ -52,7 +48,6 @@ type Service struct {
 	broker           realtime.Broker
 	cfg              *config.Config
 	audit            audit.Logger
-	fileChecker      FileOwnershipChecker
 }
 
 func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator PaymentInitiator, broker realtime.Broker, cfg *config.Config) *Service {
@@ -70,10 +65,6 @@ func NewService(repo *Repository, redisClient *redis.Client, paymentInitiator Pa
 
 func (s *Service) SetAuditLogger(a audit.Logger) {
 	s.audit = a
-}
-
-func (s *Service) SetFileOwnershipChecker(c FileOwnershipChecker) {
-	s.fileChecker = c
 }
 
 func (s *Service) recordAudit(userID *uuid.UUID, actorName, role, action, desc, entityType, entityID string, changes map[string]any) {
@@ -110,6 +101,10 @@ func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, r
 		targetTime = req.ScheduledStart.UTC()
 	}
 
+	contact, err := s.repo.GetCustomerContact(ctx, patientID)
+	if err != nil {
+		return nil, err
+	}
 	targetJakarta := targetTime.In(jakartaZone)
 	consultationID := uuid.New()
 	code := fmt.Sprintf("TC-%s-%s", now.Format("20060102"), consultationID.String()[:8])
@@ -132,7 +127,7 @@ func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, r
 	}
 
 	orderID := "ORDER-" + code
-	snapToken, redirectURL, err := s.initiateSnap(ctx, patientID, consultationID, orderID, c.Price)
+	snapToken, redirectURL, err := s.initiateSnap(ctx, contact, consultationID, orderID, c.Price)
 	if err != nil {
 		_ = s.repo.CancelPendingConsultation(ctx, consultationID)
 		return nil, err
@@ -152,13 +147,9 @@ func (s *Service) CreateConsultation(ctx context.Context, patientID uuid.UUID, r
 	}, nil
 }
 
-func (s *Service) initiateSnap(ctx context.Context, patientID, consultationID uuid.UUID, orderID string, amount decimal.Decimal) (string, string, error) {
+func (s *Service) initiateSnap(ctx context.Context, contact *CustomerContact, consultationID uuid.UUID, orderID string, amount decimal.Decimal) (string, string, error) {
 	if s.paymentInitiator == nil {
 		return "snap-token-" + consultationID.String()[:8], "https://app.sandbox.midtrans.com/snap/v2/vtweb/" + consultationID.String()[:8], nil
-	}
-	contact, err := s.repo.GetCustomerContact(ctx, patientID)
-	if err != nil {
-		return "", "", err
 	}
 	snapReq := &payment.CreateSnapTokenRequest{
 		OrderID:        orderID,
@@ -239,14 +230,14 @@ func (s *Service) GetConsultationStatus(ctx context.Context, id uuid.UUID) (stri
 
 func (s *Service) ValidateUploadedAttachment(ctx context.Context, userID uuid.UUID, fileURL string) bool {
 	matches := attachmentURLRegex.FindStringSubmatch(strings.TrimSpace(fileURL))
-	if len(matches) != 2 || s.fileChecker == nil {
+	if len(matches) != 2 {
 		return false
 	}
 	fileID, err := uuid.Parse(matches[1])
 	if err != nil {
 		return false
 	}
-	owned, err := s.fileChecker.IsOwnedByUser(ctx, fileID, userID)
+	owned, err := s.repo.IsOwnedByUser(ctx, fileID, userID)
 	return err == nil && owned
 }
 

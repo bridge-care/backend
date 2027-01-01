@@ -2,14 +2,13 @@ package middleware
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
-
 	"github.com/bridge-care/backend/internal/platform/response"
+	"github.com/bridge-care/backend/internal/platform/token"
 )
 
 type contextKey string
@@ -21,17 +20,9 @@ type TokenRevocationChecker interface {
 	IsUserTokenRevoked(ctx context.Context, userID string, issuedAt time.Time) (bool, error)
 }
 
-type UserClaims struct {
-	UserID     string  `json:"user_id"`
-	ProviderID *string `json:"provider_id,omitempty"`
-	Email      string  `json:"email"`
-	Role       string  `json:"role"`
-	IsVerified bool    `json:"is_verified"`
-	TokenType  string  `json:"token_type,omitempty"`
-	jwt.RegisteredClaims
-}
+type UserClaims = token.Claims
 
-func Authenticate(jwtSecret string, revokers ...TokenRevocationChecker) func(http.Handler) http.Handler {
+func Authenticate(verifier token.Verifier, revokers ...TokenRevocationChecker) func(http.Handler) http.Handler {
 	var revoker TokenRevocationChecker
 	if len(revokers) > 0 {
 		revoker = revokers[0]
@@ -45,7 +36,7 @@ func Authenticate(jwtSecret string, revokers ...TokenRevocationChecker) func(htt
 				return
 			}
 
-			claims, code, msg := validateAccessToken(r.Context(), tokenStr, jwtSecret, revoker)
+			claims, code, msg := validateAccessToken(r.Context(), tokenStr, verifier, revoker)
 			if code != "" {
 				response.Error(w, http.StatusUnauthorized, code, msg, nil)
 				return
@@ -68,22 +59,16 @@ func extractBearerToken(authHeader string) (string, string, string) {
 	return strings.TrimSpace(parts[1]), "", ""
 }
 
-func validateAccessToken(ctx context.Context, tokenStr string, jwtSecret string, revoker TokenRevocationChecker) (*UserClaims, string, string) {
-	claims := &UserClaims{}
-	token, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-		}
-		return []byte(jwtSecret), nil
-	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
-	if err != nil || !token.Valid {
-		return nil, "INVALID_TOKEN", "Token is invalid or expired"
-	}
-	if claims.TokenType != "access" {
+func validateAccessToken(ctx context.Context, tokenStr string, verifier token.Verifier, revoker TokenRevocationChecker) (*UserClaims, string, string) {
+	claims, err := verifier.Verify(ctx, tokenStr, token.Access)
+	if errors.Is(err, token.ErrTokenType) {
 		return nil, "INVALID_TOKEN", "Invalid access token type"
 	}
-	if strings.TrimSpace(claims.ID) == "" {
+	if errors.Is(err, token.ErrMissingID) {
 		return nil, "INVALID_TOKEN", "Missing access token identifier"
+	}
+	if err != nil {
+		return nil, "INVALID_TOKEN", "Token is invalid or expired"
 	}
 	if revoker != nil {
 		revoked, checkErr := revoker.IsTokenRevoked(ctx, claims.ID)

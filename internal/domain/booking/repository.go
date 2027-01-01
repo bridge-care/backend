@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
+
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 )
 
 var (
@@ -68,8 +70,8 @@ func (r *Repository) ListProviders(ctx context.Context, role string, specializat
 	var total int
 	countQuery := `
 		SELECT COUNT(*)
-		FROM healthcare_providers hp
-		JOIN users u ON u.id = hp.user_id
+		FROM booking_providers hp
+		JOIN booking_users u ON u.id = hp.user_id
 		WHERE hp.is_verified = true AND u.is_active = true
 		  AND ($1 = '' OR u.role::text = $1)
 		  AND ($2 = '' OR hp.specialization ILIKE '%' || $2 || '%')
@@ -81,8 +83,8 @@ func (r *Repository) ListProviders(ctx context.Context, role string, specializat
 	query := `
 		SELECT hp.id, u.role::text, u.full_name, hp.specialization, hp.str_number,
 		       hp.hourly_rate, hp.bio, hp.rating, hp.total_reviews, hp.is_verified
-		FROM healthcare_providers hp
-		JOIN users u ON u.id = hp.user_id
+		FROM booking_providers hp
+		JOIN booking_users u ON u.id = hp.user_id
 		WHERE hp.is_verified = true AND u.is_active = true
 		  AND ($1 = '' OR u.role::text = $1)
 		  AND ($2 = '' OR hp.specialization ILIKE '%' || $2 || '%')
@@ -113,8 +115,8 @@ func (r *Repository) GetProviderByID(ctx context.Context, providerID uuid.UUID) 
 	query := `
 		SELECT hp.id, u.role::text, u.full_name, hp.specialization, hp.str_number,
 		       hp.hourly_rate, hp.bio, hp.rating, hp.total_reviews, hp.is_verified
-		FROM healthcare_providers hp
-		JOIN users u ON u.id = hp.user_id
+		FROM booking_providers hp
+		JOIN booking_users u ON u.id = hp.user_id
 		WHERE hp.id = $1 AND u.is_active = true
 	`
 	var p ProviderSummary
@@ -173,9 +175,11 @@ func (r *Repository) CountPendingBookingsByPatient(ctx context.Context, patientI
 
 func (r *Repository) GetCustomerContact(ctx context.Context, userID uuid.UUID) (CustomerContact, error) {
 	var c CustomerContact
-	err := r.pool.QueryRow(ctx, "SELECT full_name, email, phone_number FROM users WHERE id = $1", userID).Scan(&c.FullName, &c.Email, &c.Phone)
+	err := identitycopy.WaitForRow(ctx, func(ctx context.Context) error {
+		return r.pool.QueryRow(ctx, `SELECT full_name, email, phone_number FROM booking_users WHERE id = $1`, userID).Scan(&c.FullName, &c.Email, &c.Phone)
+	})
 	if err != nil {
-		return CustomerContact{}, fmt.Errorf("get patient customer contact error: %w", err)
+		return CustomerContact{}, fmt.Errorf("get customer contact error: %w", err)
 	}
 	return c, nil
 }
@@ -264,8 +268,8 @@ func (r *Repository) GetBookingByID(ctx context.Context, id uuid.UUID) (*HomeCar
 		       b.base_price, b.total_price, b.status::text, b.created_at, b.updated_at,
 		       hp.id, u.full_name, u.phone_number
 		FROM home_care_bookings b
-		JOIN healthcare_providers hp ON hp.id = b.healthcare_provider_id
-		JOIN users u ON u.id = hp.user_id
+		JOIN booking_providers hp ON hp.id = b.healthcare_provider_id
+		JOIN booking_users u ON u.id = hp.user_id
 		WHERE b.id = $1
 	`
 	var b HomeCareBooking

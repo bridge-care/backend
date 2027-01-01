@@ -22,7 +22,17 @@ Setel `USER_DEFAULT_PASSWORD` (8-72 byte) sebelum menjalankan seeder; ditolak sa
 USER_DEFAULT_PASSWORD="<kata_sandi_uji>" go run cmd/seed/main.go
 ```
 
-### D. Menjalankan dengan Live Reload (Air)
+### D. Mengisi Ulang Salinan Identity
+
+Jalankan pada database sumber yang sudah dimigrasikan. Relay API akan memproses event baru, baik lewat broker di `NATS_URL` maupun di proses API yang sama jika nilainya kosong.
+
+```bash
+go run ./cmd/republish -only=users,providers,files
+```
+
+Tanpa `-only`, semua jenis snapshot diterbitkan. Di image produksi, biner tersedia di `/bin/republish`.
+
+### E. Menjalankan dengan Live Reload (Air)
 ```bash
 go install github.com/air-verse/air@latest
 air
@@ -61,6 +71,7 @@ go build ./...
 go build -o bin/api cmd/api/main.go
 go build -o bin/worker cmd/worker/main.go
 go build -o bin/seed cmd/seed/main.go
+go build -o bin/republish ./cmd/republish
 ```
 
 ## 4. Manajemen Dependensi Modul Go

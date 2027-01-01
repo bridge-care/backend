@@ -3,6 +3,8 @@
 ## 1. POST /api/v1/consultations
 Menginisiasi pesanan sesi telekonsultasi dokter berbayar dan menerbitkan token Snap pembayaran.
 
+Jika kontak pasien belum tersalin setelah menunggu paling lama 2 detik, API mengembalikan `503 SERVICE_UNAVAILABLE`. Pesanan tidak dibuat dan kuota tidak dikunci. Klien dapat mencoba lagi.
+
 Request Headers:
 ```text
 Content-Type: application/json

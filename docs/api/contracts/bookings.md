@@ -80,6 +80,8 @@ Response (200 OK):
 ## 3. POST /api/v1/bookings
 Menginisiasi pemesanan home care khusus peran `PATIENT` atau `ADMIN` untuk slot 1 atau 2 jam di masa mendatang tepat pada pergantian jam dalam rentang operasional `08:00` hingga `18:00` `Asia/Jakarta` (maksimal 3 pesanan `PENDING_PAYMENT` aktif per pasien). Apabila `service_id` diisi, layanan wajib aktif dan terhubung dengan penyedia pada `provider_services` (`HTTP 422` bila tidak terhubung, `HTTP 404` bila tidak ada). Apabila `service_id` bernilai `null`, tarif dihitung memakai `hourly_rate` penyedia.
 
+Jika kontak pasien belum tersalin setelah menunggu paling lama 2 detik, API mengembalikan `503 SERVICE_UNAVAILABLE`. Pesanan tidak dibuat dan slot tidak dikunci. Klien dapat mencoba lagi.
+
 Request Headers:
 ```text
 Content-Type: application/json

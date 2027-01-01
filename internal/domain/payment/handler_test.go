@@ -10,45 +10,30 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/domain/payment"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/token"
+	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 )
 
-func buildPaymentRouter(env *testutil.TestEnv) (*chi.Mux, string, string) {
+func buildPaymentRouter(t *testing.T, env *testutil.TestEnv) (*chi.Mux, *token.Signer, string) {
+	t.Helper()
+	signer, verifier := tokentest.New(t)
 	cfg := &config.Config{
-		AppEnv:            "test",
-		JWTSecret:         "payment-handler-jwt-secret",
+		AppEnv: "test",
+
 		MidtransServerKey: "payment-handler-midtrans-key",
 	}
 	svc := payment.NewService(payment.NewRepository(env.PGPool), cfg, env.RedisClient)
 	h := payment.NewHandler(svc)
 	r := chi.NewRouter()
-	h.RegisterRoutes(r, middleware.Authenticate(cfg.JWTSecret))
-	return r, cfg.JWTSecret, cfg.MidtransServerKey
-}
-
-func signPaymentJWT(t *testing.T, secret string, userID string, role string) string {
-	t.Helper()
-	claims := &middleware.UserClaims{
-		UserID:    userID,
-		Role:      role,
-		TokenType: "access",
-		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        uuid.NewString(),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-		},
-	}
-	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
-	if err != nil {
-		t.Fatalf("sign jwt error: %v", err)
-	}
-	return tok
+	h.RegisterRoutes(r, middleware.Authenticate(verifier))
+	return r, signer, cfg.MidtransServerKey
 }
 
 func doPaymentHTTP(t *testing.T, r http.Handler, method string, path string, body any, bearer string) *httptest.ResponseRecorder {
@@ -73,7 +58,7 @@ func TestPaymentHandlerWebhookListAndABAC(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	ctx := context.Background()
 	_, orderID := seedPendingBookingPayment(ctx, t, env, 14, decimal.NewFromInt(200000), "PENDING_PAYMENT")
-	r, jwtSecret, serverKey := buildPaymentRouter(env)
+	r, signer, serverKey := buildPaymentRouter(t, env)
 
 	badHook := payment.MidtransWebhookPayload{
 		OrderID: orderID, StatusCode: "200", GrossAmount: "200000.00", TransactionStatus: "settlement", SignatureKey: "wrong",
@@ -88,9 +73,9 @@ func TestPaymentHandlerWebhookListAndABAC(t *testing.T) {
 		t.Fatalf("expected 200 on signed webhook, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	ownerToken := signPaymentJWT(t, jwtSecret, "60000000-0000-0000-0000-000000000006", "PATIENT")
-	otherToken := signPaymentJWT(t, jwtSecret, uuid.NewString(), "PATIENT")
-	adminToken := signPaymentJWT(t, jwtSecret, "10000000-0000-0000-0000-000000000001", "ADMIN")
+	ownerToken := tokentest.Access(t, signer, token.Claims{UserID: "60000000-0000-0000-0000-000000000006", Role: "PATIENT"})
+	otherToken := tokentest.Access(t, signer, token.Claims{UserID: uuid.NewString(), Role: "PATIENT"})
+	adminToken := tokentest.Access(t, signer, token.Claims{UserID: "10000000-0000-0000-0000-000000000001", Role: "ADMIN"})
 
 	if rec := doPaymentHTTP(t, r, http.MethodGet, "/api/v1/payments/"+orderID, nil, otherToken); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 IDOR on other patient payment get, got %d", rec.Code)
@@ -107,14 +92,14 @@ func TestPaymentHandlerSnapAndErrorBranches(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	ctx := context.Background()
 	bID, _ := seedPendingBookingPayment(ctx, t, env, 17, decimal.NewFromInt(200000), "PENDING_PAYMENT")
-	r, jwtSecret, serverKey := buildPaymentRouter(env)
-	patientToken := signPaymentJWT(t, jwtSecret, "60000000-0000-0000-0000-000000000006", "PATIENT")
-	driverToken := signPaymentJWT(t, jwtSecret, "40000000-0000-0000-0000-000000000004", "AMBULANCE_DRIVER")
+	r, signer, serverKey := buildPaymentRouter(t, env)
+	patientToken := tokentest.Access(t, signer, token.Claims{UserID: "60000000-0000-0000-0000-000000000006", Role: "PATIENT"})
+	driverToken := tokentest.Access(t, signer, token.Claims{UserID: "40000000-0000-0000-0000-000000000004", Role: "AMBULANCE_DRIVER"})
 
 	snapSvc := payment.NewService(payment.NewRepository(env.PGPool), &config.Config{AppEnv: "development"}, env.RedisClient)
 	snapHandler := payment.NewHandler(snapSvc)
 	snapRouter := chi.NewRouter()
-	snapHandler.RegisterRoutes(snapRouter, middleware.Authenticate(jwtSecret))
+	snapHandler.RegisterRoutes(snapRouter, middleware.Authenticate(token.NewLocalVerifier(signer.PublicKey())))
 	if rec := doPaymentHTTP(t, snapRouter, http.MethodPost, "/api/v1/payments/snap-token", payment.CreateSnapTokenRequest{
 		OrderID: "ORDER-SNAP-NEW", BookingID: &bID, GrossAmount: decimal.NewFromInt(200000),
 	}, patientToken); rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
@@ -140,8 +125,8 @@ func TestPaymentHandlerBadJSONAndAmountMismatch(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	ctx := context.Background()
 	_, orderID := seedPendingBookingPayment(ctx, t, env, 16, decimal.NewFromInt(200000), "PENDING_PAYMENT")
-	r, jwtSecret, serverKey := buildPaymentRouter(env)
-	adminToken := signPaymentJWT(t, jwtSecret, "10000000-0000-0000-0000-000000000001", "ADMIN")
+	r, signer, serverKey := buildPaymentRouter(t, env)
+	adminToken := tokentest.Access(t, signer, token.Claims{UserID: "10000000-0000-0000-0000-000000000001", Role: "ADMIN"})
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/payments/midtrans-webhook", bytes.NewBufferString("{bad"))
 	rec := httptest.NewRecorder()
@@ -166,7 +151,7 @@ func TestPaymentHandlerWebhookMutexConflictAndMissingClaims(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	ctx := context.Background()
 	_, orderID := seedPendingBookingPayment(ctx, t, env, 17, decimal.NewFromInt(200000), "PENDING_PAYMENT")
-	r, _, serverKey := buildPaymentRouter(env)
+	r, _, serverKey := buildPaymentRouter(t, env)
 
 	h := payment.NewHandler(payment.NewService(payment.NewRepository(env.PGPool), &config.Config{MidtransServerKey: serverKey}, env.RedisClient))
 	rec := httptest.NewRecorder()

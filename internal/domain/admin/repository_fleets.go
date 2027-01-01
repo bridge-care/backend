@@ -17,7 +17,7 @@ func (r *Repository) ListFleets(ctx context.Context) ([]FleetItem, error) {
 		       COALESCE(lt.longitude, f.longitude),
 		       COALESCE(lt.recorded_at, f.last_location_updated_at)
 		FROM ambulance_fleets f
-		JOIN users u ON u.id = f.driver_id
+		JOIN ambulance_users u ON u.id = f.driver_id
 		LEFT JOIN LATERAL (
 			SELECT latitude, longitude, recorded_at
 			FROM ambulance_telemetry_locations t
@@ -126,7 +126,7 @@ func (r *Repository) DeactivateFleet(ctx context.Context, id uuid.UUID) (*FleetI
 		SELECT f.id, f.vehicle_plate_number, f.model_name, f.driver_id, u.full_name,
 		       f.operational_status::text, f.is_active, f.latitude, f.longitude, f.last_location_updated_at
 		FROM updated f
-		JOIN users u ON u.id = f.driver_id
+		JOIN ambulance_users u ON u.id = f.driver_id
 	`, id)
 	item, err := scanFleetRow(row)
 	if err != nil {
@@ -142,7 +142,7 @@ func (r *Repository) verifyActiveDriver(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, driverID uuid.UUID) (string, error) {
 	var role, fullName string
-	err := q.QueryRow(ctx, `SELECT role::text, full_name FROM users WHERE id = $1 AND is_active = TRUE`, driverID).Scan(&role, &fullName)
+	err := q.QueryRow(ctx, `SELECT role::text, full_name FROM ambulance_users WHERE id = $1 AND is_active = TRUE`, driverID).Scan(&role, &fullName)
 	if err != nil || role != "AMBULANCE_DRIVER" {
 		return "", ErrDriverInvalid
 	}
@@ -187,7 +187,7 @@ func execFleetUpdateTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, newDriverID
 		SELECT f.id, f.vehicle_plate_number, f.model_name, f.driver_id, u.full_name,
 		       f.operational_status::text, f.is_active, f.latitude, f.longitude, f.last_location_updated_at
 		FROM updated f
-		JOIN users u ON u.id = f.driver_id
+		JOIN ambulance_users u ON u.id = f.driver_id
 	`, id, req.VehiclePlateNumber, req.ModelName, newDriverID, req.OperationalStatus, req.IsActive)
 
 	item, err := scanFleetRow(row)
