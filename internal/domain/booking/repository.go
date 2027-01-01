@@ -177,9 +177,7 @@ func (r *Repository) CountPendingBookingsByPatient(ctx context.Context, patientI
 
 func (r *Repository) GetCustomerContact(ctx context.Context, userID uuid.UUID) (CustomerContact, error) {
 	var c CustomerContact
-	err := identitycopy.WaitForRow(ctx, func(ctx context.Context) error {
-		return r.pool.QueryRow(ctx, `SELECT full_name, email, phone_number FROM booking_users WHERE id = $1`, userID).Scan(&c.FullName, &c.Email, &c.Phone)
-	})
+	err := identitycopy.WaitForRow(ctx, r.pool, `SELECT full_name, email, phone_number FROM booking_users WHERE id = $1`, []any{userID}, &c.FullName, &c.Email, &c.Phone)
 	if err != nil {
 		return CustomerContact{}, fmt.Errorf("get customer contact error: %w", err)
 	}
@@ -187,6 +185,10 @@ func (r *Repository) GetCustomerContact(ctx context.Context, userID uuid.UUID) (
 }
 
 func (r *Repository) CreateBookingTx(ctx context.Context, b *HomeCareBooking) error {
+	const identityQuery = `SELECT 1 FROM booking_users u CROSS JOIN booking_providers p WHERE u.id=$1 AND p.id=$2`
+	if err := identitycopy.WaitForMatch(ctx, r.pool, identityQuery, b.PatientID, b.HealthcareProviderID); err != nil {
+		return err
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin booking tx error: %w", err)
@@ -194,6 +196,10 @@ func (r *Repository) CreateBookingTx(ctx context.Context, b *HomeCareBooking) er
 	defer func() {
 		_ = tx.Rollback(ctx)
 	}()
+
+	if err := identitycopy.RequireRow(ctx, tx, identityQuery+` FOR KEY SHARE OF u,p`, b.PatientID, b.HealthcareProviderID); err != nil {
+		return err
+	}
 
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1::text))", b.HealthcareProviderID.String()); err != nil {
 		return fmt.Errorf("acquire provider booking lock error: %w", err)
@@ -388,25 +394,34 @@ func (r *Repository) UpdateBookingStatusConditional(ctx context.Context, id uuid
 }
 
 func (r *Repository) CreateActionSummary(ctx context.Context, s *ActionSummary) error {
-	query := `
+	const identityQuery = `SELECT 1 FROM booking_providers WHERE id=$1`
+	if err := identitycopy.WaitForMatch(ctx, r.pool, identityQuery, s.HealthcareProviderID); err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := identitycopy.RequireRow(ctx, tx, identityQuery+` FOR KEY SHARE`, s.HealthcareProviderID); err != nil {
+			return err
+		}
+		query := `
 		INSERT INTO home_care_action_summaries (
 			id, booking_id, healthcare_provider_id, blood_pressure, heart_rate_bpm,
 			temperature_celsius, oxygen_saturation, clinical_notes, recommendations,
 			recorded_at, created_at, updated_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
 	`
-	_, err := r.pool.Exec(
-		ctx, query,
-		s.ID, s.BookingID, s.HealthcareProviderID, s.BloodPressure, s.HeartRateBPM,
-		s.TemperatureCelsius, s.OxygenSaturation, s.ClinicalNotes, s.Recommendations,
-		s.RecordedAt, s.CreatedAt,
-	)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return ErrSummaryAlreadyExists
+		_, err := tx.Exec(
+			ctx, query,
+			s.ID, s.BookingID, s.HealthcareProviderID, s.BloodPressure, s.HeartRateBPM,
+			s.TemperatureCelsius, s.OxygenSaturation, s.ClinicalNotes, s.Recommendations,
+			s.RecordedAt, s.CreatedAt,
+		)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return ErrSummaryAlreadyExists
+			}
+			return fmt.Errorf("insert action summary error: %w", err)
 		}
-		return fmt.Errorf("insert action summary error: %w", err)
-	}
-	return nil
+		return nil
+	})
 }

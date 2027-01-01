@@ -16,6 +16,7 @@ import (
 
 	firebase "firebase.google.com/go/v4"
 	"firebase.google.com/go/v4/messaging"
+	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -88,8 +89,17 @@ func (s *NotificationService) RegisterDeviceToken(ctx context.Context, userID uu
 		ON CONFLICT (user_id, fcm_token)
 		DO UPDATE SET is_active = TRUE, updated_at = CURRENT_TIMESTAMP
 	`
-	_, err := s.db.Exec(ctx, query, userID, fcmToken, deviceType)
-	return err
+	const identityQuery = `SELECT 1 FROM notification_users WHERE id=$1`
+	if err := identitycopy.WaitForMatch(ctx, s.db, identityQuery, userID); err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if err := identitycopy.RequireRow(ctx, tx, identityQuery+` FOR KEY SHARE`, userID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, query, userID, fcmToken, deviceType)
+		return err
+	})
 }
 
 func (s *NotificationService) UnregisterDeviceToken(ctx context.Context, userID uuid.UUID, fcmToken string) error {

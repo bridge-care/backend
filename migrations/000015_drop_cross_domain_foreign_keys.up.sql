@@ -1,0 +1,28 @@
+ALTER TABLE provider_services
+    DROP CONSTRAINT fk_provider_services_provider;
+ALTER TABLE home_care_bookings
+    DROP CONSTRAINT fk_bookings_patient,
+    DROP CONSTRAINT fk_bookings_provider;
+ALTER TABLE home_care_action_summaries
+    DROP CONSTRAINT fk_action_summaries_provider;
+ALTER TABLE consultations
+    DROP CONSTRAINT fk_consultations_patient,
+    DROP CONSTRAINT fk_consultations_doctor;
+ALTER TABLE consultation_messages
+    DROP CONSTRAINT fk_messages_sender;
+ALTER TABLE doctor_schedules
+    DROP CONSTRAINT fk_doctor_schedules_doctor;
+ALTER TABLE ambulance_fleets
+    DROP CONSTRAINT fk_ambulance_driver;
+ALTER TABLE ambulance_requests
+    DROP CONSTRAINT fk_requests_patient;
+ALTER TABLE payments
+    DROP CONSTRAINT fk_payments_booking,
+    DROP CONSTRAINT fk_payments_consultation,
+    DROP CONSTRAINT fk_payments_ambulance;
+ALTER TABLE audit_logs
+    DROP CONSTRAINT audit_logs_user_id_fkey;
+ALTER TABLE device_tokens
+    DROP CONSTRAINT device_tokens_user_id_fkey;
+ALTER TABLE notification_logs
+    DROP CONSTRAINT notification_logs_user_id_fkey;

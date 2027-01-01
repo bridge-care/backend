@@ -18,6 +18,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/realtime"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 )
 
 type stubPaymentInitiator struct{}
@@ -80,6 +81,7 @@ func TestScheduleValidationHelpers(t *testing.T) {
 
 func TestConsultationHybridScheduleQuotaAndPayment(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx := context.Background()
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
 		t.Fatalf("seed db error: %v", err)

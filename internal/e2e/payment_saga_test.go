@@ -339,3 +339,60 @@ func TestSagaSettlementRetryBackoff(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelledCheckoutHidesTokenAndRecordsLateSettlement(t *testing.T) {
+	s := setupE2ESuite(t)
+	patient := s.loginSeededPatient(t)
+	start := tomorrowJakartaHour(10)
+	rec := s.doRequest(http.MethodPost, "/api/v1/bookings", booking.CreateBookingRequest{
+		HealthcareProviderID: sagaProvider, StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta",
+	}, patient)
+	var created struct{ Data booking.CreateBookingResponse }
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated || created.Data.PaymentDetails.SnapToken == "" {
+		t.Fatalf("checkout: %d %s: %v", rec.Code, rec.Body.String(), err)
+	}
+	id, order := created.Data.BookingID, created.Data.PaymentDetails.OrderID
+	check := func(status string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/payments/" + order, "/api/v1/payments"} {
+			rec := s.doRequest(http.MethodGet, path, nil, patient)
+			var envelope struct{ Data json.RawMessage }
+			if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil || rec.Code != http.StatusOK {
+				t.Fatalf("read %s: %d %s: %v", path, rec.Code, rec.Body.String(), err)
+			}
+			var items []payment.PaymentOwnerInfo
+			if path == "/api/v1/payments" {
+				if err := json.Unmarshal(envelope.Data, &items); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				items = make([]payment.PaymentOwnerInfo, 1)
+				if err := json.Unmarshal(envelope.Data, &items[0]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(items) != 1 || items[0].OrderID != order || items[0].TransactionStatus != status {
+				t.Fatalf("%s: expected %s for %s: %s", path, status, order, envelope.Data)
+			}
+			item := items[0]
+			if status == "PENDING" {
+				if item.PaymentToken == nil || item.RedirectURL == nil {
+					t.Errorf("%s: pending checkout lost token or redirect", path)
+				}
+			} else if item.PaymentToken != nil || item.RedirectURL != nil ||
+				!strings.Contains(string(envelope.Data), `"payment_token":null`) || !strings.Contains(string(envelope.Data), `"redirect_url":null`) {
+				t.Errorf("%s: %s response must return null token and redirect", path, status)
+			}
+		}
+	}
+	check("PENDING")
+	if rec := s.doRequest(http.MethodPatch, "/api/v1/bookings/"+id.String()+"/status", booking.UpdateBookingStatusRequest{Status: "CANCELLED"}, patient); rec.Code != http.StatusOK {
+		t.Fatalf("cancel: %d %s", rec.Code, rec.Body.String())
+	}
+	sagatest.WaitStatus(t, s.env, "BOOKING", id, "CANCELLED")
+	check("CANCEL")
+	deliverSettlement(t, s, order, created.Data.TotalPrice)
+	sagatest.WaitStatus(t, s.env, "BOOKING", id, "REQUIRES_REFUND")
+	check("SETTLEMENT")
+	assertLedger(t, s.env, 1, created.Data.TotalPrice)
+}

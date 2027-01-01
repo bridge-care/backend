@@ -17,7 +17,7 @@ func TestReportingMigrationPreservesLegacyRows(t *testing.T) {
 	if err := database.SeedAll(ctx, env.PGPool); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RollbackMigration(ctx, env.PGPool, dir, 1); err != nil {
+	if err := database.RollbackMigration(ctx, env.PGPool, dir, countMigrationFiles(t)-13); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := env.PGPool.Exec(ctx, `INSERT INTO audit_logs (actor_name,user_role,action,description,entity_type,entity_id) VALUES ('legacy','SYSTEM','LEGACY','legacy audit','SYSTEM','old');

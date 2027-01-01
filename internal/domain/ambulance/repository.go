@@ -55,11 +55,19 @@ func (r *Repository) FindCoverageArea(ctx context.Context, lon, lat float64) (*C
 }
 
 func (r *Repository) DispatchAndCreateRequestTx(ctx context.Context, req *Request) (*AssignedFleetDetails, error) {
+	const identityQuery = `SELECT 1 FROM ambulance_users WHERE id=$1`
+	if err := identitycopy.WaitForMatch(ctx, r.pool, identityQuery, req.PatientID); err != nil {
+		return nil, err
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin dispatch tx error: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := identitycopy.RequireRow(ctx, tx, identityQuery+` FOR KEY SHARE`, req.PatientID); err != nil {
+		return nil, err
+	}
 
 	var hasActive bool
 	if err := tx.QueryRow(ctx, `
@@ -272,9 +280,7 @@ func (r *Repository) GetActiveRequestByFleetID(ctx context.Context, fleetID uuid
 
 func (r *Repository) readCustomerContact(ctx context.Context, userID uuid.UUID) (*CustomerContact, error) {
 	var c CustomerContact
-	err := identitycopy.WaitForRow(ctx, func(ctx context.Context) error {
-		return r.pool.QueryRow(ctx, `SELECT full_name, email, phone_number FROM ambulance_users WHERE id = $1`, userID).Scan(&c.FullName, &c.Email, &c.Phone)
-	})
+	err := identitycopy.WaitForRow(ctx, r.pool, `SELECT full_name, email, phone_number FROM ambulance_users WHERE id = $1`, []any{userID}, &c.FullName, &c.Email, &c.Phone)
 	if err != nil {
 		return nil, fmt.Errorf("get customer contact error: %w", err)
 	}

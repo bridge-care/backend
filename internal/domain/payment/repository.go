@@ -110,7 +110,9 @@ func (r *Repository) GetPaymentWithOwnerByOrderID(ctx context.Context, orderID s
 	query := `
 		SELECT p.id, p.order_id, p.booking_id, p.consultation_id, p.ambulance_request_id,
 		       p.gross_amount, p.currency, p.payment_type, p.transaction_status::text,
-		       p.payment_token, p.redirect_url, p.settlement_time, p.expiry_time, p.created_at, p.updated_at,
+		       CASE WHEN p.transaction_status = 'PENDING' THEN p.payment_token END,
+		       CASE WHEN p.transaction_status = 'PENDING' THEN p.redirect_url END,
+		       p.settlement_time, p.expiry_time, p.created_at, p.updated_at,
 		       COALESCE(p.patient_id, o.patient_id),
 		       CASE
 		           WHEN p.booking_id IS NOT NULL THEN 'BOOKING'
@@ -164,7 +166,9 @@ func (r *Repository) ListPayments(ctx context.Context, f PaymentListFilter) ([]P
 	query := `
 		SELECT p.id, p.order_id, p.booking_id, p.consultation_id, p.ambulance_request_id,
 		       p.gross_amount, p.currency, p.payment_type, p.transaction_status::text,
-		       p.payment_token, p.redirect_url, p.settlement_time, p.expiry_time, p.created_at, p.updated_at,
+		       CASE WHEN p.transaction_status = 'PENDING' THEN p.payment_token END,
+		       CASE WHEN p.transaction_status = 'PENDING' THEN p.redirect_url END,
+		       p.settlement_time, p.expiry_time, p.created_at, p.updated_at,
 		       COALESCE(p.patient_id, o.patient_id),
 		       CASE
 		           WHEN p.booking_id IS NOT NULL THEN 'BOOKING'

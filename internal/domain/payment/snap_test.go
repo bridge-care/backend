@@ -44,6 +44,7 @@ func (g *countingSnap) CreateTransaction(ctx context.Context, req *payment.Creat
 
 func TestConcurrentSnapUsesCommittedPaymentAndReusesToken(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	amount := decimal.NewFromInt(200000)
@@ -138,6 +139,7 @@ func (tr *snapWaitTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data p
 
 func TestSnapDiscardsGatewayTokenAfterPaymentClosed(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	amount := decimal.NewFromInt(200000)
@@ -189,6 +191,7 @@ func (stoppedSnap) CreateTransaction(context.Context, *payment.CreateSnapTokenRe
 
 func TestSnapTakesOverExpiredReservation(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
+	sagatest.StartRelay(t, env)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	amount := decimal.NewFromInt(200000)
