@@ -1,14 +1,17 @@
 package e2e_test
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/testutil"
@@ -30,28 +33,34 @@ var standaloneSeedCounts = map[string]struct {
 }
 
 type standaloneFixture struct {
-	urls    map[string]string
-	dbs     map[string]*pgxpool.Pool
-	admin   auth.LoginResponse
-	patient auth.LoginResponse
-	doctor  auth.LoginResponse
-	other   auth.LoginResponse
+	urls         map[string]string
+	dbs          map[string]*pgxpool.Pool
+	redis        *redis.Client
+	startPayment func() func()
+	orderReplay  map[string]func(context.Context) ([]byte, error)
+	admin        auth.LoginResponse
+	patient      auth.LoginResponse
+	doctor       auth.LoginResponse
+	other        auth.LoginResponse
 }
 
-func setupStandaloneServices(t *testing.T) standaloneFixture {
+func setupStandaloneServices(t *testing.T, names ...string) standaloneFixture {
 	t.Helper()
 	base := testutil.SetupStandaloneTestEnv(t)
 	nats := testutil.StartNATS(t)
 	dir := t.TempDir()
-	ports := standalonePorts(t, len(standaloneNames)+1)
-	f := standaloneFixture{urls: make(map[string]string), dbs: make(map[string]*pgxpool.Pool)}
-	paymentAddr := net.JoinHostPort("127.0.0.1", ports[len(standaloneNames)])
-	for idx, name := range standaloneNames {
+	ports := standalonePorts(t, len(names)+1)
+	f := standaloneFixture{
+		urls: make(map[string]string), dbs: make(map[string]*pgxpool.Pool), redis: base.RedisClient,
+		orderReplay: make(map[string]func(context.Context) ([]byte, error)),
+	}
+	paymentAddr := net.JoinHostPort("127.0.0.1", ports[len(names)])
+	for idx, name := range names {
 		f.urls[name] = "http://127.0.0.1:" + ports[idx]
 		pool, dsn := testutil.CreateDatabase(t, base, name)
 		f.dbs[name] = pool
 		binary := buildServiceBinary(t, dir, name, "./services/"+name+"/cmd")
-		env := standaloneEnvironment(name, dsn, nats.URL, base.RedisURL, ports[idx], f.urls["identity"], paymentAddr, ports[len(standaloneNames)], dir)
+		env := standaloneEnvironment(name, dsn, nats.URL, base.RedisURL, ports[idx], f.urls["identity"], paymentAddr, ports[len(names)], dir)
 		if seed, ok := standaloneSeedCounts[name]; ok {
 			path := filepath.Join("services", name, "migrations")
 			if err := os.CopyFS(filepath.Join(dir, path), os.DirFS(filepath.Join(testutil.BackendRoot(), path))); err != nil {
@@ -64,6 +73,18 @@ func setupStandaloneServices(t *testing.T) standaloneFixture {
 				t.Fatal(err)
 			}
 		}
+		if name == "payment" {
+			f.startPayment = func() func() { return startServiceProcess(t, binary, dir, f.urls[name], env) }
+			continue
+		}
+		switch name {
+		case "booking", "consultation", "ambulance":
+			f.orderReplay[name] = func(ctx context.Context) ([]byte, error) {
+				cmd := exec.CommandContext(ctx, binary, "republish", "orders")
+				cmd.Dir, cmd.Env = dir, env
+				return cmd.CombinedOutput()
+			}
+		}
 		startServiceProcess(t, binary, dir, f.urls[name], env)
 	}
 	f.admin = f.login(t, "admin@bridgecare.id")
@@ -71,6 +92,10 @@ func setupStandaloneServices(t *testing.T) standaloneFixture {
 	f.other = f.login(t, "sarah.santoso@bridgecare.id")
 	f.patient = f.registerPatient(t)
 	return f
+}
+
+func (f standaloneFixture) orderService(name string) orderServiceFixture {
+	return orderServiceFixture{owner: &testutil.TestEnv{PGPool: f.dbs[name]}, apiURL: f.urls[name], payment: f.dbs["payment"], paymentURL: f.urls["payment"]}
 }
 
 func standaloneEnvironment(name, dsn, nats, redis, httpPort, identityURL, paymentAddr, paymentPort, dir string) []string {
@@ -124,13 +149,26 @@ func (f standaloneFixture) registerPatient(t *testing.T) auth.LoginResponse {
 }
 
 func TestStandaloneServices(t *testing.T) {
-	f := setupStandaloneServices(t)
+	f := setupStandaloneServices(t, standaloneNames...)
+	f.startPayment()
 	t.Run("identity", f.verifyProvider)
+	t.Run("payment_access", f.verifyPaymentAccess)
 	t.Run("booking", f.verifyBooking)
 	t.Run("booking_cancellation", f.verifyCancellationDuringBilling)
 	t.Run("consultation", f.verifyConsultation)
 	t.Run("ambulance", f.verifyAmbulance)
 	t.Run("logout", f.verifyLogout)
+}
+
+func (f standaloneFixture) verifyPaymentAccess(t *testing.T) {
+	t.Helper()
+	url := f.urls["payment"]
+	if f.patient.AccessToken == "" {
+		t.Fatal("login did not return an access token")
+	}
+	expectResponse(t, http.MethodGet, url+"/api/v1/payments", "", "", nil, http.StatusUnauthorized)
+	expectResponse(t, http.MethodGet, url+"/api/v1/payments", f.patient.AccessToken, "", nil, http.StatusOK)
+	expectResponse(t, http.MethodGet, url+"/api/v1/admin/ledger-entries", f.patient.AccessToken, "", nil, http.StatusForbidden)
 }
 
 func (f standaloneFixture) verifyLogout(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -30,7 +31,7 @@ func verifyBookingPaymentOutage(t *testing.T, f bookingServiceFixture) {
 	expectResponse(t, http.MethodGet, f.apiURL+"/api/v1/admin/services", f.admin, "", nil, http.StatusOK)
 	expectResponse(t, http.MethodPost, uri, f.patient, uuid.NewString(), req, http.StatusServiceUnavailable)
 	var cancelled int
-	if err := f.mono.PGPool.QueryRow(t.Context(), `SELECT count(*) FROM home_care_bookings WHERE patient_id=$1 AND status='CANCELLED'`, f.patientID).Scan(&cancelled); err != nil || cancelled != 1 {
+	if err := f.owner.PGPool.QueryRow(t.Context(), `SELECT count(*) FROM home_care_bookings WHERE patient_id=$1 AND status='CANCELLED'`, f.patientID).Scan(&cancelled); err != nil || cancelled != 1 {
 		t.Fatalf("expected one cancelled booking, got %d: %v", cancelled, err)
 	}
 }
@@ -51,7 +52,7 @@ func verifyBookingGatewayRefund(t *testing.T, f bookingServiceFixture) {
 	f.waitOrder(t, ordersaga.Booking, first.BookingID, "REFUNDED")
 	f.waitProjection(t, "BOOKING", first.BookingID, "REFUNDED")
 	f.assertRefundReason(t, first.BookingID, "GATEWAY_REFUND")
-	second := createServiceBooking(t, f.splitPaymentFixture, f.other, req)
+	second := createServiceBooking(t, f.orderServiceFixture, f.other, req)
 	f.settle(t, second.PaymentDetails.OrderID, second.TotalPrice)
 	f.waitOrder(t, ordersaga.Booking, second.BookingID, "CONFIRMED")
 	f.verifyAdminRefund(t, second)
@@ -82,7 +83,7 @@ func (f bookingServiceFixture) verifyAdminRefund(t *testing.T, order booking.Cre
 
 func (f bookingServiceFixture) verifyStartedBooking(t *testing.T) {
 	t.Helper()
-	order := createServiceBooking(t, f.splitPaymentFixture, f.patient, newBookingRequest())
+	order := createServiceBooking(t, f.orderServiceFixture, f.patient, newBookingRequest())
 	f.settle(t, order.PaymentDetails.OrderID, order.TotalPrice)
 	f.waitOrder(t, ordersaga.Booking, order.BookingID, "CONFIRMED")
 	for _, status := range []string{"IN_TRANSIT", "IN_SERVICE"} {
@@ -110,7 +111,7 @@ func (f bookingServiceFixture) gatewayRefund(t *testing.T, order booking.CreateB
 	}
 	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
 		var done bool
-		err := f.mono.PGPool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM inbox WHERE consumer='booking_payment' AND event_id=$1)
+		err := f.owner.PGPool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM inbox WHERE consumer='booking_payment' AND event_id=$1)
 		 AND NOT EXISTS (SELECT 1 FROM dead_events WHERE consumer='booking_payment' AND event_id=$1)`, eventID).Scan(&done)
 		return done, err
 	})
@@ -119,7 +120,22 @@ func (f bookingServiceFixture) gatewayRefund(t *testing.T, order booking.CreateB
 func (f bookingServiceFixture) assertRefundReason(t *testing.T, id uuid.UUID, want string) {
 	t.Helper()
 	var reason string
-	if err := f.mono.PGPool.QueryRow(t.Context(), `SELECT refund_reason FROM home_care_bookings WHERE id=$1`, id).Scan(&reason); err != nil || reason != want {
+	if err := f.owner.PGPool.QueryRow(t.Context(), `SELECT refund_reason FROM home_care_bookings WHERE id=$1`, id).Scan(&reason); err != nil || reason != want {
 		t.Fatalf("refund reason %q, want %q: %v", reason, want, err)
 	}
+}
+
+func newBookingRequest() booking.CreateBookingRequest {
+	start := tomorrowJakartaHour(10)
+	return booking.CreateBookingRequest{HealthcareProviderID: sagaProvider, StartTime: start, EndTime: start.Add(time.Hour), ServiceAddress: "Jakarta", ServiceLatitude: -6.2, ServiceLongitude: 106.8}
+}
+
+func createServiceBooking(t *testing.T, f orderServiceFixture, bearer string, req booking.CreateBookingRequest) booking.CreateBookingResponse {
+	t.Helper()
+	data := expectResponse(t, http.MethodPost, f.apiURL+"/api/v1/bookings", bearer, "", req, http.StatusCreated)
+	order := decodeResponseData[booking.CreateBookingResponse](t, data)
+	if order.PaymentDetails.SnapToken == "" {
+		t.Fatal("booking has no Snap token")
+	}
+	return order
 }

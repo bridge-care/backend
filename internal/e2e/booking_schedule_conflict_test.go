@@ -13,7 +13,7 @@ import (
 
 func verifyBookingScheduleConflict(t *testing.T, f bookingServiceFixture) {
 	t.Helper()
-	pool := f.mono.PGPool
+	pool := f.owner.PGPool
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	provider := uuid.New()

@@ -15,16 +15,16 @@ func TestAmbulanceServiceBillsOnceAfterPaymentOutage(t *testing.T) {
 	f := setupAmbulanceService(t)
 	stop := f.startPayment()
 	stop()
-	arrival := arriveAmbulance(t, f.splitPaymentFixture, f.patient, f.admin)
+	arrival := arriveAmbulance(t, f.orderServiceFixture, f.patient, f.admin)
 	if arrival.PaymentDetails != nil {
 		t.Fatal("arrival returned an invoice while payment was down")
 	}
 	var pending bool
-	if err := f.mono.PGPool.QueryRow(t.Context(), `SELECT billing_status='PENDING' AND billing_next_attempt_at IS NOT NULL FROM ambulance_requests WHERE id=$1`, arrival.RequestID).Scan(&pending); err != nil || !pending {
+	if err := f.owner.PGPool.QueryRow(t.Context(), `SELECT billing_status='PENDING' AND billing_next_attempt_at IS NOT NULL FROM ambulance_requests WHERE id=$1`, arrival.RequestID).Scan(&pending); err != nil || !pending {
 		t.Fatalf("no pending bill after payment outage: %v", err)
 	}
 	f.startPayment()
-	order, amount := waitAmbulanceBill(t, f.splitPaymentFixture, arrival.RequestID)
+	order, amount := waitAmbulanceBill(t, f.orderServiceFixture, arrival.RequestID)
 	if !amount.Equal(arrival.TotalFare) {
 		t.Fatalf("issued amount %s differs from fare %s", amount, arrival.TotalFare)
 	}

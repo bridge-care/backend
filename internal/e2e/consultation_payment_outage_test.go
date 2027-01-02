@@ -13,7 +13,7 @@ func verifyConsultationPaymentOutage(t *testing.T, f consultationServiceFixture)
 	expectResponse(t, http.MethodPost, uri, "", "", f.request, http.StatusUnauthorized)
 	expectResponse(t, http.MethodPost, uri, f.bearer, uuid.NewString(), f.request, http.StatusServiceUnavailable)
 	var cancelled int
-	if err := f.mono.PGPool.QueryRow(t.Context(), `SELECT count(*) FROM consultations WHERE patient_id=$1 AND status='CANCELLED'`, f.patient).Scan(&cancelled); err != nil || cancelled != 1 {
+	if err := f.owner.PGPool.QueryRow(t.Context(), `SELECT count(*) FROM consultations WHERE patient_id=$1 AND status='CANCELLED'`, f.patient).Scan(&cancelled); err != nil || cancelled != 1 {
 		t.Fatalf("expected one cancelled consultation, got %d: %v", cancelled, err)
 	}
 }

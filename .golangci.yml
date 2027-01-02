@@ -39,7 +39,7 @@ linters:
         linters:
           - gosec
         text: "G117"
-      - path: internal/e2e/(service_images|split_payment_fixture)_test\.go$
+      - path: internal/e2e/(service_images|order_service_fixture)_test\.go$
         linters:
           - gosec
         text: "G204"

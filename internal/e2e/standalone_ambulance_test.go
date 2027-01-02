@@ -6,17 +6,16 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/services/ambulance"
 	"github.com/bridge-care/backend/services/payment"
 )
 
 func (f standaloneFixture) verifyAmbulance(t *testing.T) {
-	endpoint := f.urls["ambulance"]
-	legacy := splitPaymentFixture{apiURL: endpoint, payment: f.dbs["payment"], mono: &testutil.TestEnv{PGPool: f.dbs["ambulance"]}}
-	arrived := arriveAmbulance(t, legacy, f.patient.AccessToken, f.admin.AccessToken)
+	owner := f.orderService("ambulance")
+	endpoint := owner.apiURL
+	arrived := arriveAmbulance(t, owner, f.patient.AccessToken, f.admin.AccessToken)
 	id := arrived.RequestID
-	order, fare := waitAmbulanceBill(t, legacy, id)
+	order, fare := waitAmbulanceBill(t, owner, id)
 	f.settleOrder(t, order, fare)
 	f.waitProjection(t, "ambulance", `SELECT EXISTS (SELECT 1 FROM ambulance_requests WHERE id=$1 AND patient_id=$2 AND paid_at IS NOT NULL AND status='COMPLETED')`, id, f.patient.User.ID)
 	f.waitProjection(t, "reporting", `SELECT EXISTS (SELECT 1 FROM reporting_orders WHERE order_ref=$1 AND order_type='AMBULANCE' AND status='COMPLETED')`, id)
