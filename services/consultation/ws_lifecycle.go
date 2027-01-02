@@ -35,12 +35,21 @@ func (h *Hub) checkConnection(ctx context.Context, client *Client) (terminalFram
 	return terminalFrame{}, errors.Join(revocationErr, err)
 }
 
-func messageFailure(err error) []byte {
-	code, message := "RETRY_LATER", "Pesan gagal disimpan. Silakan coba lagi."
-	if errors.Is(err, ErrInvalidSessionState) {
-		code, message = "SESSION_ENDED", "Konsultasi telah berakhir."
+func (h *Hub) sendMessageFailure(client *Client, code, messageID string) {
+	message := "Pesan gagal disimpan. Silakan coba lagi."
+	switch code {
+	case "SESSION_ENDED":
+		message = "Konsultasi telah berakhir."
+	case "MESSAGE_REJECTED":
+		message = "Pesan tidak dapat diterima. Periksa isi atau lampirannya."
 	}
-	return encodeWSEvent("MESSAGE_FAILED", map[string]string{"code": code, "message": message})
+	data := map[string]string{"code": code, "message": message}
+	if messageID != "" {
+		data["message_id"] = messageID
+	}
+	if !client.enqueue(outboundFrame{messageType: websocket.TextMessage, payload: encodeWSEvent("MESSAGE_FAILED", data)}) {
+		h.requestUnregister(client)
+	}
 }
 
 func encodeWSEvent(event string, data map[string]string) []byte {

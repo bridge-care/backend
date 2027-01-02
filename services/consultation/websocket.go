@@ -205,11 +205,11 @@ func (h *Hub) consumeRoomPubSub(consultationID uuid.UUID, pubsub *redis.PubSub) 
 		if err != nil {
 			continue
 		}
-		h.broadcastToRoom(consultationID, envelope.SenderID, envelope.Event == "SESSION_TERMINATED", clientMessage)
+		h.broadcastToRoom(consultationID, envelope.SenderID, envelope.Event, clientMessage)
 	}
 }
 
-func (h *Hub) broadcastToRoom(consultationID, senderID uuid.UUID, isTermination bool, clientMessage []byte) {
+func (h *Hub) broadcastToRoom(consultationID, senderID uuid.UUID, event string, clientMessage []byte) {
 	h.mu.RLock()
 	roomClients := h.rooms[consultationID]
 	targets := make([]*Client, 0, len(roomClients))
@@ -219,7 +219,7 @@ func (h *Hub) broadcastToRoom(consultationID, senderID uuid.UUID, isTermination 
 	h.mu.RUnlock()
 
 	for _, client := range targets {
-		if isTermination {
+		if event == "SESSION_TERMINATED" {
 			client.terminate(terminalFrame{
 				payload: clientMessage,
 				code:    websocket.CloseNormalClosure,
@@ -227,13 +227,14 @@ func (h *Hub) broadcastToRoom(consultationID, senderID uuid.UUID, isTermination 
 			})
 			continue
 		}
-		if senderID == uuid.Nil || client.UserID != senderID {
-			if !client.enqueue(outboundFrame{
-				messageType: websocket.TextMessage,
-				payload:     clientMessage,
-			}) {
-				h.requestUnregister(client)
-			}
+		if event == "WEBRTC_SIGNAL" && senderID != uuid.Nil && client.UserID == senderID {
+			continue
+		}
+		if !client.enqueue(outboundFrame{
+			messageType: websocket.TextMessage,
+			payload:     clientMessage,
+		}) {
+			h.requestUnregister(client)
 		}
 	}
 }
@@ -254,61 +255,7 @@ func (h *Hub) HandleIncomingMessage(ctx context.Context, client *Client, raw []b
 
 	switch wsMsg.Event {
 	case "SEND_MESSAGE":
-		if !client.allowEvent("SEND_MESSAGE", 15, 10*time.Second) {
-			return
-		}
-		dataMap, ok := wsMsg.Data.(map[string]any)
-		if !ok {
-			return
-		}
-		content, _ := dataMap["content"].(string)
-		msgType, _ := dataMap["message_type"].(string)
-		fileURL, _ := dataMap["file_url"].(string)
-		msgType = strings.ToUpper(strings.TrimSpace(msgType))
-		if msgType == "" {
-			msgType = "TEXT"
-		}
-		if msgType != "TEXT" && msgType != "IMAGE" && msgType != "DOCUMENT" {
-			return
-		}
-		fileURL = strings.TrimSpace(fileURL)
-		if strings.TrimSpace(content) == "" && fileURL == "" {
-			return
-		}
-		if fileURL != "" && !h.service.ValidateUploadedAttachment(ctx, client.UserID, fileURL) {
-			logger.Warn("rejected unauthorized consultation file attachment", "user_id", client.UserID.String())
-			return
-		}
-		var payloadData map[string]any
-		if fileURL != "" {
-			payloadData = map[string]any{"file_url": fileURL}
-		}
-		msg := &Message{
-			ID:             uuid.New(),
-			ConsultationID: client.ConsultationID,
-			SenderID:       client.UserID,
-			MessageType:    msgType,
-			Content:        content,
-			Payload:        payloadData,
-			SentAt:         time.Now().UTC(),
-		}
-		if err := h.service.SaveMessage(ctx, msg); err != nil {
-			code := "persist_failed"
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) {
-				code = pgErr.Code
-			} else if errors.Is(err, ErrInvalidSessionState) {
-				code = "session_ended"
-			}
-			logger.Warn("consultation message persist failed", "consultation_id", client.ConsultationID.String(), "code", code)
-			if !client.enqueue(outboundFrame{messageType: websocket.TextMessage, payload: messageFailure(err)}) {
-				h.requestUnregister(client)
-			}
-			return
-		}
-		if h.broker != nil {
-			_ = h.broker.Publish(ctx, channelName, client.UserID, "SEND_MESSAGE", msg)
-		}
+		h.handleSendMessage(ctx, client, channelName, wsMsg.Data)
 	case "WEBRTC_SIGNAL":
 		if !client.allowEvent("WEBRTC_SIGNAL", 60, 10*time.Second) {
 			return
@@ -321,6 +268,113 @@ func (h *Hub) HandleIncomingMessage(ctx context.Context, client *Client, raw []b
 			_ = h.broker.Publish(ctx, channelName, client.UserID, "WEBRTC_SIGNAL", wsMsg.Data)
 		}
 	}
+}
+
+func (h *Hub) handleSendMessage(ctx context.Context, client *Client, channelName string, data any) {
+	allowed := client.allowEvent("SEND_MESSAGE", 15, 10*time.Second)
+	fields, _ := data.(map[string]any)
+	id, rawID, validID := parseClientMessageID(fields)
+	if !validID {
+		h.sendMessageFailure(client, "MESSAGE_REJECTED", "")
+		return
+	}
+	if !allowed {
+		h.sendMessageFailure(client, "RETRY_LATER", rawID)
+		return
+	}
+	msg, err := h.newChatMessage(ctx, client, id, fields)
+	if err != nil {
+		code := "RETRY_LATER"
+		if errors.Is(err, ErrValidation) || errors.Is(err, ErrAttachmentRejected) {
+			code = "MESSAGE_REJECTED"
+		}
+		if !errors.Is(err, ErrValidation) {
+			logger.Warn("consultation attachment verification failed", "consultation_id", client.ConsultationID.String(), "code", code)
+		}
+		h.sendMessageFailure(client, code, rawID)
+		return
+	}
+	if err := h.service.SaveMessage(ctx, msg); err != nil {
+		h.rejectUnstoredMessage(client, rawID, err)
+		return
+	}
+	if h.broker != nil {
+		if err := h.broker.Publish(ctx, channelName, client.UserID, "SEND_MESSAGE", msg); err == nil {
+			return
+		}
+	}
+	logger.Warn("consultation message publish failed", "consultation_id", client.ConsultationID.String(), "message_id", msg.ID.String())
+	h.sendMessageFailure(client, "RETRY_LATER", rawID)
+}
+
+func parseClientMessageID(fields map[string]any) (uuid.UUID, string, bool) {
+	value, exists := fields["message_id"]
+	rawID, ok := value.(string)
+	if !exists || (ok && rawID == "") {
+		return uuid.Nil, "", true
+	}
+	if !ok || uuid.Validate(rawID) != nil {
+		return uuid.Nil, "", false
+	}
+	id, err := uuid.Parse(rawID)
+	return id, rawID, err == nil && id != uuid.Nil
+}
+
+func (h *Hub) newChatMessage(ctx context.Context, client *Client, id uuid.UUID, fields map[string]any) (*Message, error) {
+	content, validContent := fields["content"].(string)
+	messageType, validType := fields["message_type"].(string)
+	fileURL, validFile := fields["file_url"].(string)
+	if (!validContent && fields["content"] != nil) || (!validType && fields["message_type"] != nil) || (!validFile && fields["file_url"] != nil) {
+		return nil, ErrValidation
+	}
+	if strings.ContainsRune(content, 0) {
+		return nil, ErrValidation
+	}
+	messageType = strings.ToUpper(strings.TrimSpace(messageType))
+	if messageType == "" {
+		messageType = "TEXT"
+	}
+	if messageType != "TEXT" && messageType != "IMAGE" && messageType != "DOCUMENT" {
+		return nil, ErrValidation
+	}
+	fileURL = strings.TrimSpace(fileURL)
+	if strings.TrimSpace(content) == "" && fileURL == "" {
+		return nil, ErrValidation
+	}
+	if id == uuid.Nil {
+		id = uuid.New()
+	}
+	var payload map[string]any
+	if fileURL != "" {
+		if err := h.service.ValidateUploadedAttachment(ctx, client.UserID, fileURL); err != nil {
+			return nil, err
+		}
+		payload = map[string]any{"file_url": fileURL}
+	}
+	return &Message{
+		ID:             id,
+		ConsultationID: client.ConsultationID,
+		SenderID:       client.UserID,
+		MessageType:    messageType,
+		Content:        content,
+		Payload:        payload,
+		SentAt:         time.Now().UTC().Truncate(time.Microsecond),
+	}, nil
+}
+
+func (h *Hub) rejectUnstoredMessage(client *Client, messageID string, err error) {
+	code, logCode := "RETRY_LATER", "persist_failed"
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, ErrInvalidSessionState):
+		code, logCode = "SESSION_ENDED", "session_ended"
+	case errors.Is(err, ErrMessageConflict):
+		code, logCode = "MESSAGE_REJECTED", "message_conflict"
+	case errors.As(err, &pgErr):
+		logCode = pgErr.Code
+	}
+	logger.Warn("consultation message persist failed", "consultation_id", client.ConsultationID.String(), "code", logCode)
+	h.sendMessageFailure(client, code, messageID)
 }
 
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {

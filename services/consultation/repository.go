@@ -23,6 +23,7 @@ var (
 	ErrDoctorUnavailable    = errors.New("doctor has no active schedule at requested time")
 	ErrQuotaExceeded        = errors.New("doctor consultation quota exceeded for selected window")
 	ErrInvalidSessionState  = errors.New("consultation is not in a valid state for this operation")
+	ErrMessageConflict      = errors.New("consultation message ID conflict")
 )
 
 type Repository struct {
@@ -435,6 +436,7 @@ func (r *Repository) SaveMessage(ctx context.Context, msg *Message) error {
 	query := `
 		INSERT INTO consultation_messages (id, consultation_id, sender_id, message_type, content, payload, sent_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (id) DO NOTHING
 	`
 	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
 		if err := lockMessageConsultation(ctx, tx, msg.ConsultationID); err != nil {
@@ -443,10 +445,14 @@ func (r *Repository) SaveMessage(ctx context.Context, msg *Message) error {
 		if err := identitycopy.RequireRow(ctx, tx, identityQuery+` FOR KEY SHARE`, msg.SenderID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, query,
+		result, err := tx.Exec(ctx, query,
 			msg.ID, msg.ConsultationID, msg.SenderID, msg.MessageType, msg.Content, payloadBytes, msg.SentAt,
-		); err != nil {
+		)
+		if err != nil {
 			return fmt.Errorf("save message error: %w", err)
+		}
+		if result.RowsAffected() == 0 {
+			return matchSavedMessage(ctx, tx, msg, payloadBytes)
 		}
 		payload, _ := msg.Payload.(map[string]any)
 		fileURL, _ := payload["file_url"].(string)
@@ -455,6 +461,24 @@ func (r *Repository) SaveMessage(ctx context.Context, msg *Message) error {
 		}
 		return appendAttachment(ctx, tx, msg.ConsultationID, fileURL)
 	})
+}
+
+func matchSavedMessage(ctx context.Context, tx pgx.Tx, msg *Message, payload []byte) error {
+	const query = `
+		SELECT sent_at FROM consultation_messages
+		WHERE id = $1 AND consultation_id = $2 AND sender_id = $3 AND message_type = $4
+		  AND content = $5 AND payload IS NOT DISTINCT FROM $6::jsonb
+	`
+	var sentAt time.Time
+	err := tx.QueryRow(ctx, query, msg.ID, msg.ConsultationID, msg.SenderID, msg.MessageType, msg.Content, payload).Scan(&sentAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrMessageConflict
+	}
+	if err != nil {
+		return fmt.Errorf("match saved consultation message: %w", err)
+	}
+	msg.SentAt = sentAt.UTC()
+	return nil
 }
 
 func lockMessageConsultation(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {

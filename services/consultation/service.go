@@ -36,6 +36,7 @@ var (
 	ErrInvalidWSTicket    = errors.New("invalid or expired websocket ticket")
 	ErrValidation         = errors.New("invalid consultation request parameters")
 	ErrProviderUnverified = errors.New("doctor provider is not verified")
+	ErrAttachmentRejected = errors.New("consultation attachment rejected")
 )
 
 type PaymentInitiator = paymentcontract.Initiator
@@ -214,17 +215,23 @@ func (s *Service) GetConsultationStatus(ctx context.Context, id uuid.UUID) (stri
 	return s.repo.GetConsultationStatus(ctx, id)
 }
 
-func (s *Service) ValidateUploadedAttachment(ctx context.Context, userID uuid.UUID, fileURL string) bool {
+func (s *Service) ValidateUploadedAttachment(ctx context.Context, userID uuid.UUID, fileURL string) error {
 	matches := attachmentURLRegex.FindStringSubmatch(strings.TrimSpace(fileURL))
 	if len(matches) != 2 {
-		return false
+		return ErrAttachmentRejected
 	}
 	fileID, err := uuid.Parse(matches[1])
-	if err != nil {
-		return false
+	if err != nil || fileID == uuid.Nil {
+		return ErrAttachmentRejected
 	}
 	owned, err := s.repo.IsOwnedByUser(ctx, fileID, userID)
-	return err == nil && owned
+	if err != nil {
+		return err
+	}
+	if !owned {
+		return ErrAttachmentRejected
+	}
+	return nil
 }
 
 type wsTicket struct {
