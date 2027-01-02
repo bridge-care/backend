@@ -12,19 +12,19 @@ import (
 	"github.com/bridge-care/backend/internal/testutil"
 )
 
-func TestB10BookingImage(t *testing.T) {
-	image := os.Getenv("B10_BOOKING_VERIFY_IMAGE")
+func TestConsultationServiceImage(t *testing.T) {
+	image := os.Getenv("CONSULTATION_VERIFY_IMAGE")
 	if image == "" {
-		t.Skip("set B10_BOOKING_VERIFY_IMAGE to a locally built booking image (Linux Docker host network)")
+		t.Skip("set CONSULTATION_VERIFY_IMAGE to a locally built consultation image (Linux Docker host network)")
 	}
 	base := testutil.SetupIsolatedTestEnv(t)
-	_, dsn := testutil.CreateDatabase(t, base, "booking_image")
+	_, dsn := testutil.CreateDatabase(t, base, "consultation_image")
 	nats := testutil.StartNATS(t)
-	ports := b7Ports(t)
+	ports := reserveServicePorts(t)
 	env := map[string]string{
 		"APP_ENV": "production", "HTTP_HOST": "127.0.0.1", "HTTP_PORT": ports[0], "DATABASE_URL": dsn,
 		"NATS_URL": nats.URL, "REDIS_URL": base.RedisURL, "IDENTITY_JWKS_URL": "http://127.0.0.1:" + ports[1] + "/.well-known/jwks.json",
-		"PAYMENT_GRPC_ADDR": "127.0.0.1:" + ports[2], "PAYMENT_BOOKING_TOKEN": "image-booking",
+		"PAYMENT_GRPC_ADDR": "127.0.0.1:" + ports[2], "PAYMENT_CONSULTATION_TOKEN": "image-consultation",
 	}
 	ctr, err := testcontainers.Run(t.Context(), image,
 		testcontainers.WithHostConfigModifier(func(cfg *container.HostConfig) { cfg.NetworkMode = "host" }),

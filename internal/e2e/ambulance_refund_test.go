@@ -10,11 +10,11 @@ import (
 	"github.com/bridge-care/backend/services/payment"
 )
 
-func TestB8AmbulanceSettledFareMismatchRequiresRefund(t *testing.T) {
-	f := setupB8(t)
+func TestAmbulanceServiceSettledFareMismatchRequiresRefund(t *testing.T) {
+	f := setupAmbulanceService(t)
 	f.startPayment()
-	arrival := arriveB7Ambulance(t, f.b7Fixture, f.patient, f.admin)
-	order, amount := waitB7AmbulanceBill(t, f.b7Fixture, arrival.RequestID)
+	arrival := arriveAmbulance(t, f.splitPaymentFixture, f.patient, f.admin)
+	order, amount := waitAmbulanceBill(t, f.splitPaymentFixture, arrival.RequestID)
 	if _, err := f.mono.PGPool.Exec(t.Context(), `UPDATE ambulance_requests SET total_fare=total_fare+1 WHERE id=$1`, arrival.RequestID); err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +25,7 @@ func TestB8AmbulanceSettledFareMismatchRequiresRefund(t *testing.T) {
 	payload := payment.ProcessRefundRequest{OrderID: order, Reason: "Refund after fare changes"}
 	key := uuid.NewString()
 	for range 2 {
-		expectB7(t, http.MethodPost, uri, f.admin, key, payload, http.StatusOK)
+		expectResponse(t, http.MethodPost, uri, f.admin, key, payload, http.StatusOK)
 	}
 	f.waitOrder(t, ordersaga.Ambulance, arrival.RequestID, "REFUNDED")
 	f.waitProjection(t, ordersaga.AmbulanceType, arrival.RequestID, "REFUNDED")

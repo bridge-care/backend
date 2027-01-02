@@ -19,8 +19,8 @@ import (
 	"github.com/bridge-care/backend/services/consultation"
 )
 
-type b9Fixture struct {
-	b7Fixture
+type consultationServiceFixture struct {
+	splitPaymentFixture
 	consultationURL   string
 	startConsultation func() func()
 	stopConsultation  func()
@@ -31,11 +31,11 @@ type b9Fixture struct {
 	admin             string
 }
 
-func setupB9(t *testing.T) b9Fixture {
+func setupConsultationService(t *testing.T) consultationServiceFixture {
 	t.Helper()
 	base := testutil.SetupIsolatedTestEnv(t)
-	consultationDB, consultationDSN := testutil.CreateDatabase(t, base, "b9_consultation")
-	paymentDB, paymentDSN := testutil.CreateDatabase(t, base, "b9_payment")
+	consultationDB, consultationDSN := testutil.CreateDatabase(t, base, "consultation_flow")
+	paymentDB, paymentDSN := testutil.CreateDatabase(t, base, "consultation_flow_payment")
 	nats := testutil.StartNATS(t)
 	signer := tokentest.NewSigner(t)
 	jwks := httptest.NewServer(token.NewJWKSHandler(signer.PublicKey()))
@@ -47,22 +47,24 @@ func setupB9(t *testing.T) b9Fixture {
 			t.Fatal(err)
 		}
 	}
-	consultationBinary := buildB7(t, dir, "consultation", "./services/consultation/cmd")
-	paymentBinary := buildB7(t, dir, "b9-payment", "./services/payment/cmd")
-	ports := b7Ports(t)
+	consultationBinary := buildServiceBinary(t, dir, "consultation", "./services/consultation/cmd")
+	paymentBinary := buildServiceBinary(t, dir, "payment", "./services/payment/cmd")
+	ports := reserveServicePorts(t)
 	consultationURL, paymentURL := "http://127.0.0.1:"+ports[0], "http://127.0.0.1:"+ports[1]
 	common := []string{"APP_ENV=test", "HTTP_HOST=127.0.0.1", "NATS_URL=" + nats.URL, "REDIS_URL=" + base.RedisURL,
-		"IDENTITY_JWKS_URL=" + jwks.URL + token.JWKSPath, "PAYMENT_CONSULTATION_TOKEN=b9-consultation"}
+		"IDENTITY_JWKS_URL=" + jwks.URL + token.JWKSPath, "PAYMENT_CONSULTATION_TOKEN=consultation-token"}
 	consultationEnv := append(append([]string{}, common...), "DATABASE_URL="+consultationDSN, "HTTP_PORT="+ports[0], "PAYMENT_GRPC_ADDR=127.0.0.1:"+ports[2])
 	paymentEnv := append(append([]string{}, common...), "DATABASE_URL="+paymentDSN, "HTTP_PORT="+ports[1], "PAYMENT_GRPC_PORT="+ports[2],
-		"PAYMENT_BOOKING_TOKEN=b9-booking", "PAYMENT_AMBULANCE_TOKEN=b9-ambulance", "MIDTRANS_SERVER_KEY="+b7WebhookKey)
-	startConsultation := func() func() { return startB7Process(t, consultationBinary, dir, consultationURL, consultationEnv) }
+		"PAYMENT_BOOKING_TOKEN=booking-token", "PAYMENT_AMBULANCE_TOKEN=ambulance-token", "MIDTRANS_SERVER_KEY="+fixtureWebhookKey)
+	startConsultation := func() func() {
+		return startServiceProcess(t, consultationBinary, dir, consultationURL, consultationEnv)
+	}
 	stopConsultation := startConsultation()
 	patient, doctor := uuid.New(), uuid.New()
 	start := tomorrowJakartaHour(11)
-	fixture := b9Fixture{
-		b7Fixture: b7Fixture{mono: &testutil.TestEnv{PGPool: consultationDB}, payment: paymentDB, paymentURL: paymentURL,
-			startPayment: func() func() { return startB7Process(t, paymentBinary, dir, paymentURL, paymentEnv) }},
+	fixture := consultationServiceFixture{
+		splitPaymentFixture: splitPaymentFixture{mono: &testutil.TestEnv{PGPool: consultationDB}, payment: paymentDB, paymentURL: paymentURL,
+			startPayment: func() func() { return startServiceProcess(t, paymentBinary, dir, paymentURL, paymentEnv) }},
 		consultationURL: consultationURL, startConsultation: startConsultation, stopConsultation: stopConsultation, patient: patient,
 		republish: func(ctx context.Context) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, consultationBinary, "republish", "orders")
@@ -77,7 +79,7 @@ func setupB9(t *testing.T) b9Fixture {
 	return fixture
 }
 
-func (f b9Fixture) seedIdentity(t *testing.T) {
+func (f consultationServiceFixture) seedIdentity(t *testing.T) {
 	t.Helper()
 	ctx := t.Context()
 	db := f.mono.PGPool

@@ -18,6 +18,6 @@ func TestReportingBaselineExists(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	var ready bool
 	if err := env.PGPool.QueryRow(t.Context(), `SELECT to_regclass('reporting_orders') IS NOT NULL AND to_regclass('notification_deliveries') IS NOT NULL`).Scan(&ready); err != nil || !ready {
-		t.Fatalf("B4 projections and delivery queue are missing: %v", err)
+		t.Fatalf("Reporting projections and delivery queue are missing: %v", err)
 	}
 }

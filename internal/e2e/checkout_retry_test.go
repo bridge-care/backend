@@ -42,7 +42,7 @@ func TestCheckoutRetriesAfterGatewayFailureWithSameKey(t *testing.T) {
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			gateway.failNext = true
-			const key = "checkout-retry-b6"
+			const key = "checkout-retry"
 			first := s.doRequest(http.MethodPost, tc.path, tc.body, patient, key)
 			if first.Code != http.StatusServiceUnavailable {
 				t.Fatalf("first request: %d %s", first.Code, first.Body)

@@ -17,10 +17,10 @@ import (
 
 func (f standaloneFixture) verifyBooking(t *testing.T) {
 	uri := f.urls["booking"] + "/api/v1/bookings"
-	request := b7BookingRequest()
+	request := newBookingRequest()
 	key := uuid.NewString()
-	data := expectB7(t, http.MethodPost, uri, f.patient.AccessToken, key, request, http.StatusCreated)
-	order := dataB7[booking.CreateBookingResponse](t, data)
+	data := expectResponse(t, http.MethodPost, uri, f.patient.AccessToken, key, request, http.StatusCreated)
+	order := decodeResponseData[booking.CreateBookingResponse](t, data)
 	if order.Status != "PENDING_PAYMENT" || order.PaymentDetails.SnapToken == "" {
 		t.Fatalf("booking lacks pending payment: %+v", order)
 	}
@@ -30,11 +30,11 @@ func (f standaloneFixture) verifyBooking(t *testing.T) {
 	f.checkPaymentOrder(t, order.PaymentDetails.OrderID, order.BookingID, "SETTLEMENT")
 	f.checkNotifications(t, order.BookingID, "CONFIRMED")
 	f.waitForAudit(t, "BOOKING_CREATED", order.BookingID.String())
-	audit := expectB7(t, http.MethodGet, f.urls["reporting"]+"/api/v1/admin/audit-logs?action=BOOKING_CREATED", f.admin.AccessToken, "", nil, http.StatusOK)
+	audit := expectResponse(t, http.MethodGet, f.urls["reporting"]+"/api/v1/admin/audit-logs?action=BOOKING_CREATED", f.admin.AccessToken, "", nil, http.StatusOK)
 	if !bytes.Contains(audit, []byte(order.BookingID.String())) {
 		t.Fatalf("reporting API omitted audit for booking %s", order.BookingID)
 	}
-	cancelled := dataB7[booking.BookingStatusMutationResponse](t, expectB7(t, http.MethodPatch, uri+"/"+order.BookingID.String()+"/status", f.patient.AccessToken, "", booking.UpdateBookingStatusRequest{Status: "CANCELLED"}, http.StatusOK))
+	cancelled := decodeResponseData[booking.BookingStatusMutationResponse](t, expectResponse(t, http.MethodPatch, uri+"/"+order.BookingID.String()+"/status", f.patient.AccessToken, "", booking.UpdateBookingStatusRequest{Status: "CANCELLED"}, http.StatusOK))
 	if cancelled.BookingID != order.BookingID || cancelled.CurrentStatus != "REQUIRES_REFUND" {
 		t.Fatalf("cancellation did not preserve booking identity: %+v", cancelled)
 	}
@@ -48,14 +48,14 @@ func (f standaloneFixture) refundBooking(t *testing.T, order booking.CreateBooki
 	refund := payment.ProcessRefundRequest{OrderID: orderID, Reason: "Cancellation from booking"}
 	key := uuid.NewString()
 	for range 2 {
-		expectB7(t, http.MethodPost, f.urls["payment"]+"/api/v1/admin/refunds", f.admin.AccessToken, key, refund, http.StatusOK)
+		expectResponse(t, http.MethodPost, f.urls["payment"]+"/api/v1/admin/refunds", f.admin.AccessToken, key, refund, http.StatusOK)
 	}
 	f.waitProjection(t, "booking", `SELECT EXISTS (SELECT 1 FROM home_care_bookings WHERE id=$1 AND status='REFUNDED')`, order.BookingID)
 	f.waitProjection(t, "reporting", `SELECT EXISTS (SELECT 1 FROM reporting_orders WHERE order_ref=$1 AND order_type='BOOKING' AND status='REFUNDED')`, order.BookingID)
 	f.waitProjection(t, "payment", `SELECT count(*) FILTER (WHERE entry_type='CREDIT')=1 AND count(*) FILTER (WHERE entry_type='DEBIT')=1 AND sum(CASE WHEN entry_type='CREDIT' THEN amount ELSE -amount END)=0 FROM financial_ledger_entries WHERE order_id=$1`, orderID)
 	f.checkPaymentOrder(t, orderID, order.BookingID, "REFUND")
 	f.checkNotifications(t, order.BookingID, "refunded")
-	metrics := expectB7(t, http.MethodGet, f.urls["reporting"]+"/api/v1/admin/metrics", f.admin.AccessToken, "", nil, http.StatusOK)
+	metrics := expectResponse(t, http.MethodGet, f.urls["reporting"]+"/api/v1/admin/metrics", f.admin.AccessToken, "", nil, http.StatusOK)
 	if !bytes.Contains(metrics, []byte(`"ledger_balance"`)) || !bytes.Contains(metrics, []byte(`"active_bookings"`)) {
 		t.Fatalf("metrics are incomplete: %s", metrics)
 	}
@@ -80,7 +80,7 @@ func (f standaloneFixture) verifyCancellationDuringBilling(t *testing.T) {
 		}
 	})
 	uri := f.urls["booking"] + "/api/v1/bookings"
-	request := b7BookingRequest()
+	request := newBookingRequest()
 	request.StartTime = request.StartTime.Add(2 * time.Hour)
 	request.EndTime = request.EndTime.Add(2 * time.Hour)
 	type createResult struct {
@@ -90,7 +90,7 @@ func (f standaloneFixture) verifyCancellationDuringBilling(t *testing.T) {
 	}
 	result := make(chan createResult, 1)
 	go func() {
-		status, body, err := requestB7(t.Context(), http.MethodPost, uri, f.patient.AccessToken, uuid.NewString(), request)
+		status, body, err := sendServiceRequest(t.Context(), http.MethodPost, uri, f.patient.AccessToken, uuid.NewString(), request)
 		result <- createResult{status, body, err}
 	}()
 	var id uuid.UUID
@@ -108,7 +108,7 @@ func (f standaloneFixture) verifyCancellationDuringBilling(t *testing.T) {
 		t.Fatalf("billing was not still running: %+v", early)
 	default:
 	}
-	expectB7(t, http.MethodPatch, uri+"/"+id.String()+"/status", f.patient.AccessToken, "", booking.UpdateBookingStatusRequest{Status: "CANCELLED"}, http.StatusOK)
+	expectResponse(t, http.MethodPatch, uri+"/"+id.String()+"/status", f.patient.AccessToken, "", booking.UpdateBookingStatusRequest{Status: "CANCELLED"}, http.StatusOK)
 	got := <-result
 	if got.err != nil || got.status != http.StatusServiceUnavailable || bytes.Contains(got.body, []byte("snap_token")) {
 		t.Fatalf("cancelled booking returned a payment token: %d %s %v", got.status, got.body, got.err)
@@ -119,12 +119,12 @@ func (f standaloneFixture) verifyCancellationDuringBilling(t *testing.T) {
 
 func (f standaloneFixture) settleOrder(t *testing.T, id string, amount decimal.Decimal) {
 	t.Helper()
-	b7Fixture{paymentURL: f.urls["payment"]}.settle(t, id, amount)
+	splitPaymentFixture{paymentURL: f.urls["payment"]}.settle(t, id, amount)
 }
 
 func (f standaloneFixture) checkPaymentOrder(t *testing.T, id string, bookingID uuid.UUID, status string) {
 	t.Helper()
-	data := dataB7[payment.Payment](t, expectB7(t, http.MethodGet, f.urls["payment"]+"/api/v1/payments/"+id, f.patient.AccessToken, "", nil, http.StatusOK))
+	data := decodeResponseData[payment.Payment](t, expectResponse(t, http.MethodGet, f.urls["payment"]+"/api/v1/payments/"+id, f.patient.AccessToken, "", nil, http.StatusOK))
 	if data.OrderID != id || data.BookingID == nil || *data.BookingID != bookingID || data.TransactionStatus != status {
 		t.Fatalf("payment API disagrees with booking: %+v", data)
 	}

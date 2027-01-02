@@ -85,7 +85,7 @@ func TestSchemaHasOwnersAndNoCrossDomainForeignKeys(t *testing.T) {
 	}
 }
 
-func TestB5MigrationRoundTripPreservesLegacyAndOrphanRows(t *testing.T) {
+func TestOwnershipMigrationRoundTripPreservesLegacyAndOrphanRows(t *testing.T) {
 	env := testutil.SetupIsolatedTestEnv(t)
 	ctx := t.Context()
 	dir := testutil.MigrationsDir()

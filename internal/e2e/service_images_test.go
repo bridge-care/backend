@@ -20,8 +20,8 @@ import (
 )
 
 func TestStandaloneServiceImages(t *testing.T) {
-	if os.Getenv("B6_IMAGE_SMOKE") != "1" {
-		t.Skip("set B6_IMAGE_SMOKE=1 after building both verification images (Linux Docker host network)")
+	if os.Getenv("SERVICE_IMAGES_VERIFY") != "1" {
+		t.Skip("set SERVICE_IMAGES_VERIFY=1 after building both verification images (Linux Docker host network)")
 	}
 	mono := testutil.SetupIsolatedTestEnv(t)
 	nats := testutil.StartNATS(t)
@@ -40,7 +40,7 @@ func TestStandaloneServiceImages(t *testing.T) {
 				"DATABASE_URL": db.String(), "NATS_URL": nats.URL, "REDIS_URL": mono.RedisURL,
 				"IDENTITY_JWKS_URL": "http://127.0.0.1:28480/.well-known/jwks.json", "SMTP_HOST": "", "FIREBASE_CREDENTIALS_FILE": "", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": ""}
 			verifyServiceFromRoot(t, tc.name, env, mono.DatabaseURL)
-			ctr, err := testcontainers.Run(ctx, "bridgecare-b6-"+tc.name+":verify",
+			ctr, err := testcontainers.Run(ctx, "bridgecare-"+tc.name+":verify",
 				testcontainers.WithHostConfigModifier(func(cfg *container.HostConfig) { cfg.NetworkMode = "host" }),
 				testcontainers.WithConfigModifier(func(cfg *container.Config) { cfg.WorkingDir = "/" }),
 				testcontainers.WithEnv(env),

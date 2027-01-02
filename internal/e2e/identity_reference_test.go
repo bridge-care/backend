@@ -26,7 +26,7 @@ import (
 	"github.com/bridge-care/backend/services/payment"
 )
 
-func TestB5WritesRejectUnknownIdentity(t *testing.T) {
+func TestWritesRejectUnknownIdentity(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	if err := database.SeedAll(t.Context(), env.PGPool); err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestB5WritesRejectUnknownIdentity(t *testing.T) {
 	}
 	bookingID := uuid.New()
 	if _, err := env.PGPool.Exec(t.Context(), `INSERT INTO home_care_bookings(id,booking_code,patient_id,healthcare_provider_id,booking_period,service_address,service_latitude,service_longitude,base_price,total_price,status)
- VALUES ($1,'B5-MISSING-PROVIDER',$2,$3,tstzrange($4,$5,'[)'),'Jakarta',-6.2,106.8,200000,200000,'IN_SERVICE')`, bookingID, patient, missing, start, start.Add(time.Hour)); err != nil {
+ VALUES ($1,'MISSING-PROVIDER',$2,$3,tstzrange($4,$5,'[)'),'Jakarta',-6.2,106.8,200000,200000,'IN_SERVICE')`, bookingID, patient, missing, start, start.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -99,7 +99,7 @@ func TestB5WritesRejectUnknownIdentity(t *testing.T) {
 	}
 }
 
-func TestB5IdentityWaitDoesNotOccupySmallPool(t *testing.T) {
+func TestIdentityWaitDoesNotOccupySmallPool(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	if err := database.SeedAll(t.Context(), env.PGPool); err != nil {
 		t.Fatal(err)

@@ -16,17 +16,17 @@ func (f standaloneFixture) verifyProvider(t *testing.T) {
 	identityURL := f.urls["identity"]
 	request := auth.RegisterProviderRequest{Email: "standalone-provider@example.net", Password: standalonePassword,
 		FullName: "Standalone Nurse", PhoneNumber: "+6281100980002", Role: "NURSE", STRNumber: "STANDALONE-STR", SIPNumber: "STANDALONE-SIP", Specialization: "Home Care", HourlyRate: decimal.NewFromInt(150000)}
-	created := dataB7[auth.RegisterResponse](t, expectB7(t, http.MethodPost, identityURL+"/api/v1/auth/register/provider", "", "", request, http.StatusCreated))
+	created := decodeResponseData[auth.RegisterResponse](t, expectResponse(t, http.MethodPost, identityURL+"/api/v1/auth/register/provider", "", "", request, http.StatusCreated))
 	if created.ProviderID == nil || created.UserID != f.login(t, request.Email).User.ID {
 		t.Fatalf("wrong user or provider after registration: %+v", created)
 	}
 	path := identityURL + "/api/v1/admin/providers/" + created.ProviderID.String() + "/verify"
-	response := expectB7(t, http.MethodPatch, path, f.admin.AccessToken, "", auth.VerifyProviderRequest{Status: "VERIFIED"}, http.StatusOK)
-	rate := dataB7[map[string]json.RawMessage](t, response)["hourly_rate"]
+	response := expectResponse(t, http.MethodPatch, path, f.admin.AccessToken, "", auth.VerifyProviderRequest{Status: "VERIFIED"}, http.StatusOK)
+	rate := decodeResponseData[map[string]json.RawMessage](t, response)["hourly_rate"]
 	if string(rate) != request.HourlyRate.String() {
 		t.Fatalf("hourly_rate = %s, want JSON number %s", rate, request.HourlyRate)
 	}
-	verified := dataB7[auth.ProviderItem](t, response)
+	verified := decodeResponseData[auth.ProviderItem](t, response)
 	if verified.ID != *created.ProviderID || verified.UserID != created.UserID || !verified.IsVerified || !f.login(t, request.Email).User.IsVerified {
 		t.Fatalf("verification did not preserve actor identity: %+v", verified)
 	}

@@ -13,45 +13,45 @@ import (
 	"github.com/bridge-care/backend/services/payment"
 )
 
-func TestB10StandaloneBooking(t *testing.T) {
-	f := setupB10(t)
-	t.Run("payment_unavailable", func(t *testing.T) { verifyB10Outage(t, f) })
+func TestBookingServiceFlow(t *testing.T) {
+	f := setupBookingService(t)
+	t.Run("payment_unavailable", func(t *testing.T) { verifyBookingPaymentOutage(t, f) })
 	f.startPayment()
-	t.Run("gateway_refund_releases_slot", func(t *testing.T) { verifyB10GatewayRefund(t, f) })
-	t.Run("exclusion_constraint", func(t *testing.T) { verifyB10Exclusion(t, f) })
+	t.Run("gateway_refund_releases_slot", func(t *testing.T) { verifyBookingGatewayRefund(t, f) })
+	t.Run("exclusion_constraint", func(t *testing.T) { verifyBookingScheduleConflict(t, f) })
 }
 
-func verifyB10Outage(t *testing.T, f b10Fixture) {
+func verifyBookingPaymentOutage(t *testing.T, f bookingServiceFixture) {
 	t.Helper()
 	uri := f.apiURL + "/api/v1/bookings"
-	req := b7BookingRequest()
-	expectB7(t, http.MethodPost, uri, "", "", req, http.StatusUnauthorized)
-	expectB7(t, http.MethodGet, f.apiURL+"/api/v1/admin/services", f.patient, "", nil, http.StatusForbidden)
-	expectB7(t, http.MethodGet, f.apiURL+"/api/v1/admin/services", f.admin, "", nil, http.StatusOK)
-	expectB7(t, http.MethodPost, uri, f.patient, uuid.NewString(), req, http.StatusServiceUnavailable)
+	req := newBookingRequest()
+	expectResponse(t, http.MethodPost, uri, "", "", req, http.StatusUnauthorized)
+	expectResponse(t, http.MethodGet, f.apiURL+"/api/v1/admin/services", f.patient, "", nil, http.StatusForbidden)
+	expectResponse(t, http.MethodGet, f.apiURL+"/api/v1/admin/services", f.admin, "", nil, http.StatusOK)
+	expectResponse(t, http.MethodPost, uri, f.patient, uuid.NewString(), req, http.StatusServiceUnavailable)
 	var cancelled int
 	if err := f.mono.PGPool.QueryRow(t.Context(), `SELECT count(*) FROM home_care_bookings WHERE patient_id=$1 AND status='CANCELLED'`, f.patientID).Scan(&cancelled); err != nil || cancelled != 1 {
 		t.Fatalf("expected one cancelled booking, got %d: %v", cancelled, err)
 	}
 }
 
-func verifyB10GatewayRefund(t *testing.T, f b10Fixture) {
+func verifyBookingGatewayRefund(t *testing.T, f bookingServiceFixture) {
 	t.Helper()
-	req := b7BookingRequest()
+	req := newBookingRequest()
 	uri, key := f.apiURL+"/api/v1/bookings", uuid.NewString()
-	first := dataB7[booking.CreateBookingResponse](t, expectB7(t, http.MethodPost, uri, f.patient, key, req, http.StatusCreated))
-	replay := dataB7[booking.CreateBookingResponse](t, expectB7(t, http.MethodPost, uri, f.patient, key, req, http.StatusCreated))
+	first := decodeResponseData[booking.CreateBookingResponse](t, expectResponse(t, http.MethodPost, uri, f.patient, key, req, http.StatusCreated))
+	replay := decodeResponseData[booking.CreateBookingResponse](t, expectResponse(t, http.MethodPost, uri, f.patient, key, req, http.StatusCreated))
 	if first.BookingID != replay.BookingID || first.PaymentDetails != replay.PaymentDetails {
 		t.Fatal("idempotent create changed booking or payment")
 	}
 	f.settle(t, first.PaymentDetails.OrderID, first.TotalPrice)
 	f.waitOrder(t, ordersaga.Booking, first.BookingID, "CONFIRMED")
-	expectB7(t, http.MethodPost, uri, f.other, uuid.NewString(), req, http.StatusConflict)
+	expectResponse(t, http.MethodPost, uri, f.other, uuid.NewString(), req, http.StatusConflict)
 	f.gatewayRefund(t, first)
 	f.waitOrder(t, ordersaga.Booking, first.BookingID, "REFUNDED")
 	f.waitProjection(t, "BOOKING", first.BookingID, "REFUNDED")
 	f.assertRefundReason(t, first.BookingID, "GATEWAY_REFUND")
-	second := createB7Booking(t, f.b7Fixture, f.other, req)
+	second := createServiceBooking(t, f.splitPaymentFixture, f.other, req)
 	f.settle(t, second.PaymentDetails.OrderID, second.TotalPrice)
 	f.waitOrder(t, ordersaga.Booking, second.BookingID, "CONFIRMED")
 	f.verifyAdminRefund(t, second)
@@ -65,39 +65,39 @@ func verifyB10GatewayRefund(t *testing.T, f b10Fixture) {
 	f.waitProjection(t, "BOOKING", first.BookingID, "REFUNDED")
 }
 
-func (f b10Fixture) verifyAdminRefund(t *testing.T, order booking.CreateBookingResponse) {
+func (f bookingServiceFixture) verifyAdminRefund(t *testing.T, order booking.CreateBookingResponse) {
 	t.Helper()
-	expectB7(t, http.MethodPatch, f.apiURL+"/api/v1/bookings/"+order.BookingID.String()+"/status", f.other, "",
+	expectResponse(t, http.MethodPatch, f.apiURL+"/api/v1/bookings/"+order.BookingID.String()+"/status", f.other, "",
 		booking.UpdateBookingStatusRequest{Status: "CANCELLED"}, http.StatusOK)
 	f.waitOrder(t, ordersaga.Booking, order.BookingID, "REQUIRES_REFUND")
 	f.waitProjection(t, "BOOKING", order.BookingID, "REQUIRES_REFUND")
 	payload := payment.ProcessRefundRequest{OrderID: order.PaymentDetails.OrderID, Reason: "Patient cancelled paid booking"}
 	key := uuid.NewString()
 	for range 2 {
-		expectB7(t, http.MethodPost, f.paymentURL+"/api/v1/admin/refunds", f.admin, key, payload, http.StatusOK)
+		expectResponse(t, http.MethodPost, f.paymentURL+"/api/v1/admin/refunds", f.admin, key, payload, http.StatusOK)
 	}
 	f.waitOrder(t, ordersaga.Booking, order.BookingID, "REFUNDED")
 	f.assertRefundReason(t, order.BookingID, "ORDER_CANCELLED")
 }
 
-func (f b10Fixture) verifyStartedBooking(t *testing.T) {
+func (f bookingServiceFixture) verifyStartedBooking(t *testing.T) {
 	t.Helper()
-	order := createB7Booking(t, f.b7Fixture, f.patient, b7BookingRequest())
+	order := createServiceBooking(t, f.splitPaymentFixture, f.patient, newBookingRequest())
 	f.settle(t, order.PaymentDetails.OrderID, order.TotalPrice)
 	f.waitOrder(t, ordersaga.Booking, order.BookingID, "CONFIRMED")
 	for _, status := range []string{"IN_TRANSIT", "IN_SERVICE"} {
-		expectB7(t, http.MethodPatch, f.apiURL+"/api/v1/bookings/"+order.BookingID.String()+"/status", f.nurse, "", booking.UpdateBookingStatusRequest{Status: status}, http.StatusOK)
+		expectResponse(t, http.MethodPatch, f.apiURL+"/api/v1/bookings/"+order.BookingID.String()+"/status", f.nurse, "", booking.UpdateBookingStatusRequest{Status: status}, http.StatusOK)
 	}
 	f.gatewayRefund(t, order)
 	f.waitOrder(t, ordersaga.Booking, order.BookingID, "IN_SERVICE")
 }
 
-func (f b10Fixture) gatewayRefund(t *testing.T, order booking.CreateBookingResponse) {
+func (f bookingServiceFixture) gatewayRefund(t *testing.T, order booking.CreateBookingResponse) {
 	t.Helper()
 	orderID := order.PaymentDetails.OrderID
 	uri := f.paymentURL + "/api/v1/payments/webhooks/midtrans"
 	for range 2 {
-		expectB7(t, http.MethodPost, uri, "", "", f.webhook(orderID, order.TotalPrice, "refund"), http.StatusOK)
+		expectResponse(t, http.MethodPost, uri, "", "", f.webhook(orderID, order.TotalPrice, "refund"), http.StatusOK)
 	}
 	var balanced bool
 	var eventID uuid.UUID
@@ -116,7 +116,7 @@ func (f b10Fixture) gatewayRefund(t *testing.T, order booking.CreateBookingRespo
 	})
 }
 
-func (f b10Fixture) assertRefundReason(t *testing.T, id uuid.UUID, want string) {
+func (f bookingServiceFixture) assertRefundReason(t *testing.T, id uuid.UUID, want string) {
 	t.Helper()
 	var reason string
 	if err := f.mono.PGPool.QueryRow(t.Context(), `SELECT refund_reason FROM home_care_bookings WHERE id=$1`, id).Scan(&reason); err != nil || reason != want {

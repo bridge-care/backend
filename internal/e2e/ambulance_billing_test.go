@@ -11,11 +11,11 @@ import (
 	"github.com/bridge-care/backend/services/ambulance"
 )
 
-func TestB8AmbulanceBillsOnceAfterPaymentOutage(t *testing.T) {
-	f := setupB8(t)
+func TestAmbulanceServiceBillsOnceAfterPaymentOutage(t *testing.T) {
+	f := setupAmbulanceService(t)
 	stop := f.startPayment()
 	stop()
-	arrival := arriveB7Ambulance(t, f.b7Fixture, f.patient, f.admin)
+	arrival := arriveAmbulance(t, f.splitPaymentFixture, f.patient, f.admin)
 	if arrival.PaymentDetails != nil {
 		t.Fatal("arrival returned an invoice while payment was down")
 	}
@@ -24,7 +24,7 @@ func TestB8AmbulanceBillsOnceAfterPaymentOutage(t *testing.T) {
 		t.Fatalf("no pending bill after payment outage: %v", err)
 	}
 	f.startPayment()
-	order, amount := waitB7AmbulanceBill(t, f.b7Fixture, arrival.RequestID)
+	order, amount := waitAmbulanceBill(t, f.splitPaymentFixture, arrival.RequestID)
 	if !amount.Equal(arrival.TotalFare) {
 		t.Fatalf("issued amount %s differs from fare %s", amount, arrival.TotalFare)
 	}
@@ -40,20 +40,20 @@ func TestB8AmbulanceBillsOnceAfterPaymentOutage(t *testing.T) {
 	}
 }
 
-func createB8Ambulance(t *testing.T, f b8Fixture) ambulance.CreateAmbulanceResponse {
+func createServiceAmbulance(t *testing.T, f ambulanceServiceFixture) ambulance.CreateAmbulanceResponse {
 	t.Helper()
 	body := ambulance.CreateAmbulanceRequest{PickupAddress: "Jakarta", PickupLatitude: -6.1912, PickupLongitude: 106.8415}
 	uri := f.apiURL + "/api/v1/ambulance/requests"
-	expectB7(t, http.MethodPost, uri, "", "", body, http.StatusUnauthorized)
+	expectResponse(t, http.MethodPost, uri, "", "", body, http.StatusUnauthorized)
 	key := uuid.NewString()
-	first := dataB7[ambulance.CreateAmbulanceResponse](t, expectB7(t, http.MethodPost, uri, f.patient, key, body, http.StatusCreated))
-	second := dataB7[ambulance.CreateAmbulanceResponse](t, expectB7(t, http.MethodPost, uri, f.patient, key, body, http.StatusCreated))
+	first := decodeResponseData[ambulance.CreateAmbulanceResponse](t, expectResponse(t, http.MethodPost, uri, f.patient, key, body, http.StatusCreated))
+	second := decodeResponseData[ambulance.CreateAmbulanceResponse](t, expectResponse(t, http.MethodPost, uri, f.patient, key, body, http.StatusCreated))
 	if first.RequestID != second.RequestID || first.Status != "FLEET_ASSIGNED" {
 		t.Fatalf("idempotent dispatch failed: %+v %+v", first, second)
 	}
 	body.PickupAddress = "Different address"
-	expectB7(t, http.MethodPost, uri, f.patient, key, body, http.StatusUnprocessableEntity)
+	expectResponse(t, http.MethodPost, uri, f.patient, key, body, http.StatusUnprocessableEntity)
 	body.PickupAddress = strings.Repeat("x", 1<<20)
-	expectB7(t, http.MethodPost, uri, f.patient, uuid.NewString(), body, http.StatusRequestEntityTooLarge)
+	expectResponse(t, http.MethodPost, uri, f.patient, uuid.NewString(), body, http.StatusRequestEntityTooLarge)
 	return first
 }

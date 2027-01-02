@@ -11,19 +11,19 @@ import (
 	"github.com/bridge-care/backend/services/payment"
 )
 
-func TestB9StandaloneConsultation(t *testing.T) {
-	f := setupB9(t)
-	t.Run("payment_unavailable", func(t *testing.T) { verifyB9PaymentOutage(t, f) })
-	t.Run("settlement_and_refund", func(t *testing.T) { verifyB9Refund(t, f) })
+func TestConsultationServiceFlow(t *testing.T) {
+	f := setupConsultationService(t)
+	t.Run("payment_unavailable", func(t *testing.T) { verifyConsultationPaymentOutage(t, f) })
+	t.Run("settlement_and_refund", func(t *testing.T) { verifyConsultationRefund(t, f) })
 }
 
-func verifyB9Refund(t *testing.T, f b9Fixture) {
+func verifyConsultationRefund(t *testing.T, f consultationServiceFixture) {
 	t.Helper()
 	f.startPayment()
 	uri := f.consultationURL + "/api/v1/consultations"
 	key := uuid.NewString()
-	first := dataB7[consultation.CreateConsultationResponse](t, expectB7(t, http.MethodPost, uri, f.bearer, key, f.request, http.StatusCreated))
-	second := dataB7[consultation.CreateConsultationResponse](t, expectB7(t, http.MethodPost, uri, f.bearer, key, f.request, http.StatusCreated))
+	first := decodeResponseData[consultation.CreateConsultationResponse](t, expectResponse(t, http.MethodPost, uri, f.bearer, key, f.request, http.StatusCreated))
+	second := decodeResponseData[consultation.CreateConsultationResponse](t, expectResponse(t, http.MethodPost, uri, f.bearer, key, f.request, http.StatusCreated))
 	if first.ConsultationID != second.ConsultationID || first.PaymentDetails.OrderID != second.PaymentDetails.OrderID {
 		t.Fatal("idempotent create returned a different consultation or payment")
 	}
@@ -41,7 +41,7 @@ func verifyB9Refund(t *testing.T, f b9Fixture) {
 	payload := payment.ProcessRefundRequest{OrderID: orderID, Reason: "Refund after waiting room SLA"}
 	key = uuid.NewString()
 	for range 2 {
-		expectB7(t, http.MethodPost, f.paymentURL+"/api/v1/admin/refunds", f.admin, key, payload, http.StatusOK)
+		expectResponse(t, http.MethodPost, f.paymentURL+"/api/v1/admin/refunds", f.admin, key, payload, http.StatusOK)
 	}
 	f.waitOrder(t, ordersaga.Consultation, id, "REFUNDED")
 	f.waitProjection(t, "CONSULTATION", id, "REFUNDED")

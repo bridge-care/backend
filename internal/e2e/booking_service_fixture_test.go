@@ -17,18 +17,18 @@ import (
 	"github.com/bridge-care/backend/internal/testutil"
 )
 
-type b10Fixture struct {
-	b7Fixture
+type bookingServiceFixture struct {
+	splitPaymentFixture
 	patientID                    uuid.UUID
 	patient, other, nurse, admin string
 	republish                    func(context.Context) ([]byte, error)
 }
 
-func setupB10(t *testing.T) b10Fixture {
+func setupBookingService(t *testing.T) bookingServiceFixture {
 	t.Helper()
 	base := testutil.SetupIsolatedTestEnv(t)
-	bookingDB, bookingDSN := testutil.CreateDatabase(t, base, "b10_booking")
-	paymentDB, paymentDSN := testutil.CreateDatabase(t, base, "b10_payment")
+	bookingDB, bookingDSN := testutil.CreateDatabase(t, base, "booking_flow")
+	paymentDB, paymentDSN := testutil.CreateDatabase(t, base, "booking_flow_payment")
 	nats := testutil.StartNATS(t)
 	signer := tokentest.NewSigner(t)
 	jwks := httptest.NewServer(token.NewJWKSHandler(signer.PublicKey()))
@@ -40,21 +40,21 @@ func setupB10(t *testing.T) b10Fixture {
 			t.Fatal(err)
 		}
 	}
-	bookingBinary := buildB7(t, dir, "booking", "./services/booking/cmd")
-	paymentBinary := buildB7(t, dir, "payment", "./services/payment/cmd")
-	ports := b7Ports(t)
+	bookingBinary := buildServiceBinary(t, dir, "booking", "./services/booking/cmd")
+	paymentBinary := buildServiceBinary(t, dir, "payment", "./services/payment/cmd")
+	ports := reserveServicePorts(t)
 	bookingURL, paymentURL := "http://127.0.0.1:"+ports[0], "http://127.0.0.1:"+ports[1]
 	common := []string{"APP_ENV=test", "HTTP_HOST=127.0.0.1", "NATS_URL=" + nats.URL, "REDIS_URL=" + base.RedisURL,
-		"IDENTITY_JWKS_URL=" + jwks.URL + token.JWKSPath, "PAYMENT_BOOKING_TOKEN=b10-booking"}
+		"IDENTITY_JWKS_URL=" + jwks.URL + token.JWKSPath, "PAYMENT_BOOKING_TOKEN=booking-token"}
 	bookingEnv := append(append([]string{}, common...), "DATABASE_URL="+bookingDSN, "HTTP_PORT="+ports[0], "PAYMENT_GRPC_ADDR=127.0.0.1:"+ports[2])
 	paymentEnv := append(append([]string{}, common...), "DATABASE_URL="+paymentDSN, "HTTP_PORT="+ports[1], "PAYMENT_GRPC_PORT="+ports[2],
-		"PAYMENT_AMBULANCE_TOKEN=b10-ambulance", "PAYMENT_CONSULTATION_TOKEN=b10-consultation", "MIDTRANS_SERVER_KEY="+b7WebhookKey)
-	startB7Process(t, bookingBinary, dir, bookingURL, bookingEnv)
+		"PAYMENT_AMBULANCE_TOKEN=ambulance-token", "PAYMENT_CONSULTATION_TOKEN=consultation-token", "MIDTRANS_SERVER_KEY="+fixtureWebhookKey)
+	startServiceProcess(t, bookingBinary, dir, bookingURL, bookingEnv)
 	patient, other, nurse := uuid.New(), uuid.New(), uuid.New()
 	providerID := sagaProvider.String()
-	f := b10Fixture{
-		b7Fixture: b7Fixture{mono: &testutil.TestEnv{PGPool: bookingDB, RedisClient: base.RedisClient}, payment: paymentDB, apiURL: bookingURL, paymentURL: paymentURL,
-			startPayment: func() func() { return startB7Process(t, paymentBinary, dir, paymentURL, paymentEnv) }},
+	f := bookingServiceFixture{
+		splitPaymentFixture: splitPaymentFixture{mono: &testutil.TestEnv{PGPool: bookingDB, RedisClient: base.RedisClient}, payment: paymentDB, apiURL: bookingURL, paymentURL: paymentURL,
+			startPayment: func() func() { return startServiceProcess(t, paymentBinary, dir, paymentURL, paymentEnv) }},
 		patientID: patient,
 		patient:   tokentest.Access(t, signer, token.Claims{UserID: patient.String(), Role: "PATIENT"}),
 		other:     tokentest.Access(t, signer, token.Claims{UserID: other.String(), Role: "PATIENT"}),
@@ -70,7 +70,7 @@ func setupB10(t *testing.T) b10Fixture {
 	return f
 }
 
-func (f b10Fixture) seedIdentity(t *testing.T, other, nurse uuid.UUID) {
+func (f bookingServiceFixture) seedIdentity(t *testing.T, other, nurse uuid.UUID) {
 	t.Helper()
 	ctx := t.Context()
 	db := f.mono.PGPool

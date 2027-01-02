@@ -15,15 +15,15 @@ import (
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
 )
 
-func TestB8AmbulanceImage(t *testing.T) {
-	image := os.Getenv("B8_AMBULANCE_VERIFY_IMAGE")
+func TestAmbulanceServiceImage(t *testing.T) {
+	image := os.Getenv("AMBULANCE_VERIFY_IMAGE")
 	if image == "" {
-		t.Skip("set B8_AMBULANCE_VERIFY_IMAGE to a locally built ambulance image (Linux Docker host network)")
+		t.Skip("set AMBULANCE_VERIFY_IMAGE to a locally built ambulance image (Linux Docker host network)")
 	}
 	infra := testutil.SetupTestEnv(t)
 	pool, dsn := testutil.CreateDatabase(t, infra, "ambulance_image")
 	nats := testutil.StartNATS(t)
-	ports := b7Ports(t)
+	ports := reserveServicePorts(t)
 	env := map[string]string{
 		"APP_ENV": "production", "HTTP_HOST": "127.0.0.1", "HTTP_PORT": ports[0], "DATABASE_URL": dsn,
 		"NATS_URL": nats.URL, "REDIS_URL": infra.RedisURL,

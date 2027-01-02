@@ -16,15 +16,15 @@ import (
 	paymentv1 "github.com/bridge-care/backend/proto/payment/v1"
 )
 
-func TestB7PaymentImage(t *testing.T) {
-	image := os.Getenv("B7_PAYMENT_VERIFY_IMAGE")
+func TestPaymentServiceImage(t *testing.T) {
+	image := os.Getenv("PAYMENT_VERIFY_IMAGE")
 	if image == "" {
-		t.Skip("set B7_PAYMENT_VERIFY_IMAGE to a locally built payment image (Linux Docker host network)")
+		t.Skip("set PAYMENT_VERIFY_IMAGE to a locally built payment image (Linux Docker host network)")
 	}
 	mono := testutil.SetupIsolatedTestEnv(t)
 	_, dsn := testutil.CreateDatabase(t, mono, "payment_image")
 	nats := testutil.StartNATS(t)
-	ports := b7Ports(t)
+	ports := reserveServicePorts(t)
 	env := map[string]string{
 		"APP_ENV": "production", "HTTP_HOST": "127.0.0.1", "HTTP_PORT": ports[0], "DATABASE_URL": dsn,
 		"NATS_URL": nats.URL, "REDIS_URL": mono.RedisURL, "IDENTITY_JWKS_URL": "http://127.0.0.1:" + ports[2] + "/.well-known/jwks.json",
