@@ -90,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [e2e-images, e2e-split-payment, e2e-standalone, e2e-core, heavy, rest]
+        group: [e2e-split-payment, e2e-standalone, e2e-core, heavy, rest]
 
     steps:
       - name: Checkout repository
@@ -108,10 +108,10 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-${{ startsWith(matrix.group, 'e2e-') && 'e2e' || matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
           restore-keys: |
-            go-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-
-            go-${{ matrix.group }}-${{ runner.os }}-
+            go-${{ startsWith(matrix.group, 'e2e-') && 'e2e' || matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-${{ startsWith(matrix.group, 'e2e-') && 'e2e' || matrix.group }}-${{ runner.os }}-
 
       - name: Run test suite with race detector
         env:
@@ -134,13 +134,13 @@ jobs:
           go test -count=1 -race -p 4 -parallel 2 -run "$run_pattern" "${selected[@]}"
 
       - name: Save Go cache
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && matrix.group != 'e2e-core' && matrix.group != 'e2e-split-payment'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-${{ startsWith(matrix.group, 'e2e-') && 'e2e' || matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
 
   verify:
     if: always()

@@ -2,11 +2,10 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
-groups=(images split-payment standalone core)
+groups=(split-payment standalone core)
 
 group_for() {
   case "$1" in
-    *Image|*Images) echo images ;;
     TestSplitPayment*|TestRepublishRebuilds*) echo split-payment ;;
     *Standalone*|TestBookingService*|TestConsultationService*|TestAmbulanceService*) echo standalone ;;
     *) echo core ;;
