@@ -65,9 +65,11 @@ func (f standaloneFixture) shareConsultationFile(t *testing.T, sender, peer *web
 	if err := sender.WriteJSON(consultation.WSMessage{Event: "SEND_MESSAGE", Data: map[string]any{"message_type": "DOCUMENT", "file_url": url}}); err != nil {
 		t.Fatal(err)
 	}
-	_, frame := waitForE2EChatJSON(t, peer)
-	if !bytes.Contains(frame.Data, []byte(url)) {
-		t.Fatalf("wrong uploaded file in chat: %s", frame.Data)
+	for _, conn := range []*websocket.Conn{sender, peer} {
+		_, frame := waitForE2EChatJSON(t, conn)
+		if !bytes.Contains(frame.Data, []byte(url)) {
+			t.Fatalf("wrong uploaded file in chat: %s", frame.Data)
+		}
 	}
 	download := f.urls["identity"] + url
 	body := expectResponse(t, http.MethodGet, download, peerToken, "", nil, want)
