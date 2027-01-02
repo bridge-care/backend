@@ -103,7 +103,7 @@ func (s Store) applySettlement(ctx context.Context, tx pgx.Tx, o Order, event ev
 		if err := s.closeSettledBilling(ctx, tx, o.Ref, event.AggregateID); err != nil {
 			return false, err
 		}
-		return false, s.Append(ctx, tx, o.Ref)
+		return false, s.appendOrder(ctx, tx, o.Ref, true)
 	}
 	var data Settlement
 	if err := event.Decode(&data); err != nil {
@@ -188,6 +188,17 @@ func (s Store) requireRefund(ctx context.Context, tx pgx.Tx, id uuid.UUID, paidA
 }
 
 func (s Store) persist(ctx context.Context, tx pgx.Tx, id uuid.UUID, status string, reason *string, paidAt *time.Time) (bool, error) {
+	before, err := s.Read(ctx, tx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
 	query := "UPDATE " + s.table + " SET status = $2::" + s.enum + ", refund_reason = COALESCE($3, refund_reason), paid_at = COALESCE($4, paid_at), updated_at = CURRENT_TIMESTAMP WHERE id = $1"
-	return s.Exec(ctx, tx, id, query, id, status, reason, paidAt)
+	tag, err := tx.Exec(ctx, query, id, status, reason, paidAt)
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	return true, s.appendOrder(ctx, tx, id, before.Status == status)
 }

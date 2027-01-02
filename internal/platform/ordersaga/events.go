@@ -84,10 +84,15 @@ func (s Store) Read(ctx context.Context, tx pgx.Tx, id uuid.UUID) (Order, error)
 }
 
 func (s Store) Append(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	return s.appendOrder(ctx, tx, id, false)
+}
+
+func (s Store) appendOrder(ctx context.Context, tx pgx.Tx, id uuid.UUID, snapshotOnly bool) error {
 	o, err := s.Read(ctx, tx, id)
 	if err != nil {
 		return err
 	}
+	o.SnapshotOnly = snapshotOnly
 	return events.Append(ctx, tx, s.source, OrderChanged, id.String(), o)
 }
 
@@ -101,11 +106,6 @@ func (s Store) Exec(ctx context.Context, tx pgx.Tx, id uuid.UUID, query string, 
 
 func (s Store) Republish(ctx context.Context, pool *pgxpool.Pool) error {
 	return events.RepublishRows(ctx, pool, s.table, func(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
-		o, err := s.Read(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		o.SnapshotOnly = true
-		return events.Append(ctx, tx, s.source, OrderChanged, id.String(), o)
+		return s.appendOrder(ctx, tx, id, true)
 	})
 }

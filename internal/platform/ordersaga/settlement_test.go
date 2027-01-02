@@ -75,13 +75,15 @@ func assertSettlement(t *testing.T, env *testutil.TestEnv, store Store, insert, 
 		t.Fatal(err)
 	}
 	event := events.Event{AggregateID: "ORDER-test", Name: Settled, Data: body}
-	err = store.Subscription(nil).Handler(ctx, tx, event)
-	if (err != nil) != (want == "error") {
+	handle := store.Subscription(nil).Handler
+	wantError := want == "error"
+	err = handle(ctx, tx, event)
+	if (err != nil) != wantError {
 		t.Fatalf("amount %d, want %s: %v", amount, want, err)
 	}
 	var reason string
 	switch {
-	case want == "error":
+	case wantError:
 		want = initial
 		at = time.Time{}
 	case amount != 100:
@@ -94,6 +96,35 @@ func assertSettlement(t *testing.T, env *testutil.TestEnv, store Store, insert, 
 	o, err := store.Read(ctx, tx, id)
 	if err != nil || o.Status != want || !paidEquals(o.PaidAt, at) || valueOrEmpty(o.RefundReason) != reason {
 		t.Fatalf("amount %d, want status=%s paid_at=%s reason=%q, got %+v: %v", amount, want, at, reason, o, err)
+	}
+	if wantError {
+		return
+	}
+	assertSnapshot := func(wantSnapshot bool) int {
+		var payload []byte
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT payload, count(*) OVER () FROM outbox WHERE source = $1 AND aggregate_id = $2 AND name = $3 ORDER BY seq DESC LIMIT 1`, store.source, id.String(), OrderChanged).Scan(&payload, &count); err != nil {
+			t.Fatal(err)
+		}
+		var order Order
+		if err := json.Unmarshal(payload, &order); err != nil {
+			t.Fatal(err)
+		}
+		if order.SnapshotOnly != wantSnapshot {
+			t.Fatalf("amount %d, want snapshot_only=%t, got %t", amount, wantSnapshot, order.SnapshotOnly)
+		}
+		return count
+	}
+	count := assertSnapshot(o.Status == initial)
+	if err := handle(ctx, tx, event); err != nil {
+		t.Fatal(err)
+	}
+	if got := assertSnapshot(true); got != count+1 {
+		t.Fatalf("want %d order_changed events after replay, got %d", count+1, got)
+	}
+	replayed, err := store.Read(ctx, tx, id)
+	if err != nil || replayed.Status != o.Status {
+		t.Fatalf("want status %s after replay, got %s: %v", o.Status, replayed.Status, err)
 	}
 }
 
