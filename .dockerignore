@@ -4,6 +4,7 @@
 !.env.example
 uploads
 tmp
+internal/testutil/testdata/migrations
 credentials
 coverage*
 *.log

@@ -25,7 +25,6 @@ type Config struct {
 	JWTExpiryMinutes        int
 	RefreshTokenExpiryDays  int
 	MidtransServerKey       string
-	MidtransClientKey       string
 	MidtransIsProduction    bool
 	PaymentGRPCAddr         string
 	PaymentTokens           PaymentTokens
@@ -42,22 +41,6 @@ type Config struct {
 	SMTPFromName            string
 	UploadsDir              string
 	TrustedProxies          []netip.Prefix
-	trustedProxiesErr       error
-}
-
-func Load() *Config {
-	loadDotEnv()
-
-	cfg := &Config{}
-	cfg.TrustedProxies, cfg.trustedProxiesErr = loadTrustedProxies()
-	loadCoreAndNetwork(cfg)
-	loadAuthConfig(cfg)
-	loadExternalConfig(cfg)
-	cfg.PaymentGRPCAddr = strings.TrimSpace(os.Getenv("PAYMENT_GRPC_ADDR"))
-	if cfg.PaymentGRPCAddr != "" {
-		cfg.PaymentTokens = readPaymentTokens()
-	}
-	return cfg
 }
 
 func loadTrustedProxies() ([]netip.Prefix, error) {
@@ -66,21 +49,6 @@ func loadTrustedProxies() ([]netip.Prefix, error) {
 		return nil, fmt.Errorf("TRUSTED_PROXIES: %w", err)
 	}
 	return prefixes, nil
-}
-
-func loadCoreAndNetwork(cfg *Config) {
-	cfg.AppEnv = envOrDefault("APP_ENV", "development")
-	envLower := strings.ToLower(strings.TrimSpace(cfg.AppEnv))
-	cfg.HTTPHost = envOrDefault("HTTP_HOST", "127.0.0.1")
-	cfg.HTTPPort = envOrDefault("HTTP_PORT", "28480")
-	cfg.SwaggerEnabled = swaggerEnabled(cfg.AppEnv)
-	cfg.CookieSecure = envBoolOrDefault("COOKIE_SECURE", envLower != "development" && envLower != "test")
-	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
-	cfg.RedisURL = envOrDefault("REDIS_URL", "redis://127.0.0.1:28483/0")
-	cfg.NATSURL = strings.TrimSpace(os.Getenv("NATS_URL"))
-	cfg.OTLPTracesEndpoint = strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
-	cfg.UploadsDir = envOrDefault("UPLOADS_DIR", "./uploads")
-	loadAllowedOrigins(cfg)
 }
 
 func swaggerEnabled(appEnv string) bool {
@@ -106,14 +74,6 @@ func loadAuthConfig(cfg *Config) {
 	cfg.JWTSigningKey = os.Getenv("JWT_SIGNING_KEY")
 	cfg.JWTExpiryMinutes = envIntOrDefault("JWT_EXPIRY_MINUTES", 15)
 	cfg.RefreshTokenExpiryDays = envIntOrDefault("REFRESH_TOKEN_EXPIRY_DAYS", 7)
-}
-
-func loadExternalConfig(cfg *Config) {
-	cfg.MidtransServerKey = os.Getenv("MIDTRANS_SERVER_KEY")
-	cfg.MidtransClientKey = os.Getenv("MIDTRANS_CLIENT_KEY")
-	cfg.MidtransIsProduction = os.Getenv("MIDTRANS_IS_PRODUCTION") == "true"
-	loadTURNConfig(cfg)
-	loadNotificationConfig(cfg)
 }
 
 func loadTURNConfig(cfg *Config) {

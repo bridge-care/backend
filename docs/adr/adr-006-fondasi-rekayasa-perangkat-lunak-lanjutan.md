@@ -29,4 +29,4 @@ Seluruh domain bisnis memakai mekanisme kontrol akses, korelasi log, audit, noti
 
 ## Status Implementasi
 
-Seluruh modul platform aktif pada `internal/platform/authz/`, `internal/platform/logger/`, `internal/platform/middleware/`, `internal/platform/audit/`, `internal/platform/notification/`, dan `internal/platform/storage/`, serta penyajian Swagger di `cmd/api/main.go` baris 186-192. Catatan konfigurasi email: `internal/platform/config/config.go` baris 69-74 dan `cmd/api/main.go` baris 98-103 memakai parameter `SMTP_HOST` dan `SMTP_PORT` yang generik sehingga dapat mengarah ke server SMTP produksi maupun Mailpit di lingkungan lokal.
+Setelah API monolith dihapus, identity menyajikan Swagger, notification memakai `SMTP_HOST` dan `SMTP_PORT` untuk email, dan reporting menyimpan audit. Utilitas lintas layanan tetap berada di `internal/platform/`.

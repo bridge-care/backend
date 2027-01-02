@@ -48,4 +48,9 @@ func TestIdentitySwaggerRoutes(t *testing.T) {
 			}
 		})
 	}
+	rec := httptest.NewRecorder()
+	disabled.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/swagger/", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("disabled /swagger/ status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
 }

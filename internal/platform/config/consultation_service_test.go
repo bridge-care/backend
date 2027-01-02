@@ -8,7 +8,7 @@ func TestLoadConsultationService(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://consultation")
 	t.Setenv("NATS_URL", "nats://127.0.0.1:28484")
 	t.Setenv("REDIS_URL", "redis://127.0.0.1:28483/0")
-	t.Setenv("IDENTITY_JWKS_URL", "http://127.0.0.1:28480/.well-known/jwks.json")
+	t.Setenv("IDENTITY_JWKS_URL", "http://127.0.0.1:28496/.well-known/jwks.json")
 	t.Setenv("CORS_ALLOWED_ORIGINS", "https://bridge.example")
 	t.Setenv("PAYMENT_GRPC_ADDR", "127.0.0.1:28492")
 	t.Setenv("PAYMENT_CONSULTATION_TOKEN", "consultation-token")

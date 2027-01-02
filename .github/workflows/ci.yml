@@ -59,7 +59,6 @@ jobs:
 
       - name: Build binaries
         run: |
-          go build ./cmd/api ./cmd/worker ./cmd/seed ./cmd/republish
           for service in identity booking consultation ambulance payment notification reporting; do
             go build -o "$RUNNER_TEMP/$service" "./services/$service/cmd"
           done

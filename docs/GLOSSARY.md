@@ -2,7 +2,7 @@
 
 | Istilah | Penjelasan |
 | :--- | :--- |
-| **Modular Monolith** | Pola arsitektur di mana seluruh domain berada dalam satu repositori dan runtime, namun terisolasi secara ketat per direktori package. |
+| **Modular Monolith** | Istilah historis untuk arsitektur awal Bridge Care: paket domain terpisah, tetapi berjalan dalam satu layanan Go. Kini Bridge Care menjalankan tujuh layanan dengan database masing-masing. |
 | **go-chi** | Router HTTP berkecepatan tinggi yang kompatibel penuh dengan `http.HandlerFunc` standar pustaka bawaan Go. |
 | **SKIP LOCKED** | Opsi penguncian baris SQL untuk menghindari hambatan antrian transaksi konkuren. |
 | **Lua Scripting** | Eksekusi logika atomik di sisi server Redis tanpa risiko intervensi race condition antar perintah. |

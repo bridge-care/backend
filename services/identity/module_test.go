@@ -29,7 +29,7 @@ func TestIdentityRoutesWithUnavailableRedis(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, token.JWKSPath, nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("JWKS unavailable: %d", rec.Code)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "public, max-age=300" {
+		t.Fatalf("unexpected public JWKS response: %d %v", rec.Code, rec.Header())
 	}
 }

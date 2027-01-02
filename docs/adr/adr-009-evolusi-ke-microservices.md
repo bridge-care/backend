@@ -53,6 +53,12 @@ Proyek ini ditujukan untuk pembelajaran dan portofolio. Pemisahan layanan dipili
 
 ## Status Implementasi
 
+Monolith telah dihapus, termasuk empat biner lama, migrasi gabungan di root, konfigurasi Air, dan target Docker lama. Tujuh layanan kini berjalan dari `services/` dengan database dan migrasi masing-masing serta NATS JetStream. Skema gabungan di `internal/testutil/testdata/migrations` hanya untuk tes. Lihat [README backend](../../README.md) untuk perintah aktif dan [panduan CLI](../CLI_CHEATSHEET.md#pemindahan-data-dari-skema-lama) untuk mengambil migrasi sumber dari commit `69e7ff5`.
+
+### Riwayat implementasi selama peralihan
+
+Catatan berikut menggambarkan keadaan saat tiap layanan dipisahkan. Perintah dan konfigurasi monolith di bagian ini tidak lagi tersedia.
+
 Rute admin mengikuti domain pemilik data. Reporting menyimpan `reporting_orders`, `reporting_providers`, `reporting_fleets`, dan `reporting_ledger`, dengan versi outbox untuk mengabaikan snapshot lama. Armada menerbitkan snapshot lewat trigger saat status operasional atau `is_active` berubah, termasuk penugasan, pelepasan, dan seed. Trigger memakai advisory lock agregat yang sama dengan `events.Append`; `trace_context` tetap kosong. Saldo diterbitkan di bawah kunci ledger. Audit menyimpan satu baris per ID event dengan waktu kejadian; payload tidak memuat nama, kontak, lokasi, atau data medis. Tagihan ambulans lama yang belum pernah diaudit tidak dibuatkan catatan susulan karena log audit hanya memuat kejadian yang direkam saat terjadi.
 
 API menjalankan pengirim notifikasi terpisah dari relay. Konsumen mencegah duplikasi berdasarkan pesanan, kejadian, dan kanal; snapshot republish tidak membuat antrean baru. Event berumur lebih dari 24 jam dilewati. Pengirim mencoba ulang kegagalan sampai delapan kali. Pengiriman bersifat minimal sekali: pesan dapat terkirim lagi jika proses berhenti atau koneksi putus setelah penyedia menerima pesan tetapi sebelum hasilnya tercatat. Push yang berhasil dicatat per perangkat agar percobaan ulang perangkat lain tidak mengirim ulang pesan tersebut.

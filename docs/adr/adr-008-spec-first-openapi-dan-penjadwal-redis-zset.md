@@ -25,4 +25,4 @@ Kode sumber Go bersih dari komentar anotasi dokumentasi dan tim frontend dapat l
 
 ## Status Implementasi
 
-Saklar `SWAGGER_ENABLED` dan rute OpenAPI 3.1 aktif di `internal/platform/config/config.go` serta `cmd/api/main.go`. Spesifikasi kontrak lengkap berada di `docs/openapi/openapi.yaml`, sedangkan penjadwal ZSET 1 detik dan rekonsiliasi 60 detik berjalan melalui `internal/worker/scheduler.go`, `internal/worker/reconciler.go`, dan `cmd/worker/main.go`.
+Identity menyajikan `docs/openapi/openapi.yaml` ketika `SWAGGER_ENABLED` aktif. Layanan consultation menjalankan penjadwal dan rekonsiliasinya sendiri. Biner API dan worker monolith telah dihapus.

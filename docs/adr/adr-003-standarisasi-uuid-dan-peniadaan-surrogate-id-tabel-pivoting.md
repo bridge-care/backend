@@ -22,4 +22,4 @@ Pengenal entitas pada API terlindungi dari tebakan urutan numerik, sedangkan tab
 
 ## Status Implementasi
 
-Terimplementasi pada berkas migrasi `migrations/000002` sampai `000009` dengan seluruh tabel entitas memakai primary key `UUID` dan tabel pivoting `provider_services` menggunakan `PRIMARY KEY (provider_id, service_id)` (`migrations/000002_create_users_and_auth.up.sql` baris 60). Catatan kondisi skema: migrasi `000002` sampai `000005` dan `000009` menggunakan `uuid_generate_v4()`, sedangkan migrasi `000006` (`audit_logs`) dan `000007` (tabel notifikasi) menggunakan fungsi bawaan PostgreSQL `gen_random_uuid()`.
+Migrasi gabungan lama tersedia pada commit `69e7ff5`. Skema aktif kini mengikuti migrasi per layanan; tabel `provider_services` di booking tetap memakai `PRIMARY KEY (provider_id, service_id)`.

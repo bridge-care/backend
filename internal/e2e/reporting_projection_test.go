@@ -19,7 +19,6 @@ import (
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
-	"github.com/bridge-care/backend/internal/republish"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
 	"github.com/bridge-care/backend/services/ambulance"
@@ -181,9 +180,7 @@ func TestReportingMatchesSourcesAndRebuilds(t *testing.T) {
 	if _, err := env.PGPool.Exec(ctx, `TRUNCATE reporting_orders,reporting_providers,reporting_fleets,reporting_ledger,notification_users,notification_orders,notification_deliveries CASCADE`); err != nil {
 		t.Fatal(err)
 	}
-	if err := republish.Run(ctx, env.PGPool, ""); err != nil {
-		t.Fatal(err)
-	}
+	sagatest.RepublishSources(t, env.PGPool)
 	testutil.WaitIdentity(t, check)
 	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
 		var rebuilt bool
