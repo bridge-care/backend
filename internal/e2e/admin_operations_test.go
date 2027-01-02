@@ -16,6 +16,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/sagatest"
@@ -289,7 +290,7 @@ func TestAdminRefundRejectsPendingPaymentAndRevokesRejectedProvider(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	revoked, err := identity.IsUserTokenRevoked(ctx, "30000000-0000-0000-0000-000000000033", time.Time{})
+	revoked, err := identity.IsSessionRevoked(ctx, sessionstate.Session{UserID: "30000000-0000-0000-0000-000000000033"})
 	if err != nil || !revoked {
 		t.Fatalf("expected rejected provider user tokens revoked: %v", err)
 	}

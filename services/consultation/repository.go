@@ -437,6 +437,9 @@ func (r *Repository) SaveMessage(ctx context.Context, msg *Message) error {
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`
 	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := lockMessageConsultation(ctx, tx, msg.ConsultationID); err != nil {
+			return err
+		}
 		if err := identitycopy.RequireRow(ctx, tx, identityQuery+` FOR KEY SHARE`, msg.SenderID); err != nil {
 			return err
 		}
@@ -452,6 +455,21 @@ func (r *Repository) SaveMessage(ctx context.Context, msg *Message) error {
 		}
 		return appendAttachment(ctx, tx, msg.ConsultationID, fileURL)
 	})
+}
+
+func lockMessageConsultation(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	var status string
+	err := tx.QueryRow(ctx, `SELECT status FROM consultations WHERE id = $1 FOR SHARE`, id).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrInvalidSessionState
+	}
+	if err != nil {
+		return fmt.Errorf("lock consultation for message: %w", err)
+	}
+	if !statusAllowsRoom(status) {
+		return ErrInvalidSessionState
+	}
+	return nil
 }
 
 func (r *Repository) ListMessages(ctx context.Context, consultationID uuid.UUID, limit int) ([]Message, error) {

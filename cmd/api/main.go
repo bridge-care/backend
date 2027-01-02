@@ -13,6 +13,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	paymentcontract "github.com/bridge-care/backend/internal/contracts/payment"
+	"github.com/bridge-care/backend/internal/platform/clientip"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/logger"
@@ -132,6 +133,7 @@ func wireDomains(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.
 
 func buildRouter(cfg *config.Config, pgPool *pgxpool.Pool, redisClient *goredis.Client, h *domainHandlers) *chi.Mux {
 	r := chi.NewRouter()
+	r.Use(clientip.Middleware(cfg.TrustedProxies))
 	r.Use(middleware.RequestID)
 	r.Use(middleware.SecurityHeaders(cfg.CookieSecure))
 	r.Use(middleware.MaxJSONBody(1 << 20))

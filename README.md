@@ -10,8 +10,8 @@ Layanan backend modular monolith berbasis Go untuk platform layanan kesehatan te
 - `services/identity`: Registrasi pasien dan nakes, profil akun, verifikasi nakes, penerbitan JWT dan JWKS, sesi Redis, serta penyimpanan berkas dan izin unduh lampiran konsultasi.
 - `services/booking`: Katalog layanan klinis, penjadwalan slot `home_care_bookings` anti-irisan berbasis PostgreSQL `btree_gist` dan kunci distribusi Redis, alur status layanan, serta ringkasan tindakan medis.
 - `services/payment`: Inisiasi Midtrans Snap, verifikasi webhook SHA-512 dengan mutex Redis, pencatatan ledger di PostgreSQL, dan pengiriman event pembayaran ke pemilik pesanan.
-- `services/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket Lua sekali pakai 30 detik, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
-- `services/ambulance`: Validasi titik jemput dengan poligon PostGIS, pemilihan armada terdekat dengan `FOR UPDATE SKIP LOCKED`, pelacakan dan radar dispatcher lewat Redis, serta tagihan pasca-layanan.
+- `services/consultation`: Jadwal dan kuota sesi dokter, tiket WebSocket sekali pakai yang berlaku 30 detik dan ditukar dengan Redis `GETDEL`, hub WebSocket berkanal tulis tunggal, sinyal WebRTC beserta kredensial TURN HMAC-SHA1, terminasi dini oleh dokter, dan resume medis.
+- `services/ambulance`: Validasi titik jemput dengan poligon PostGIS, pemilihan armada terdekat dengan `FOR UPDATE SKIP LOCKED`, pelacakan dan radar dispatcher lewat Redis dengan tiket WebSocket sekali pakai yang ditukar dengan `GETDEL`, serta tagihan pasca-layanan.
 - Rute `/api/v1/admin` tetap sama. Verifikasi nakes dimiliki identity, katalog dimiliki booking, armada dimiliki ambulance, dan buku besar serta refund dimiliki payment. Domain reporting menyajikan metrik dan audit dari event. Domain notification mengirim email dan push dari antrean pengiriman.
 - `internal/platform/`: Fondasi lintas domain untuk konfigurasi, PostgreSQL, migrasi, Redis, event, audit, otorisasi, dan respons HTTP.
 - `services/notification/` dan `services/reporting/`: Perakit modul yang dipakai `cmd/api` dan binary layanan. Kode layanan berada di `internal/`, binary di `cmd/`, dan migrasi per layanan di `migrations/`.
@@ -42,6 +42,8 @@ Lengkapi variabel sensitif pada berkas `.env` sesuai lingkungan lokal Anda:
 - `MIDTRANS_SERVER_KEY` dan `MIDTRANS_CLIENT_KEY`: Kredensial sandbox atau produksi Midtrans (kosong memicu respons sandbox simulasi atau penolakan fail-closed pada webhook).
 - `SWAGGER_ENABLED`: Berlaku sama untuk monolith dan identity mandiri. `true` menyajikan Swagger UI dan `/swagger/openapi.yaml` dari kontrak yang sama; `false` menonaktifkan keduanya. Jika tidak disetel, Swagger hanya aktif pada `APP_ENV=development`.
 - `TURN_URLS`, `TURN_SECRET`, dan `TURN_TTL_SECONDS`: Konfigurasi server TURN untuk menerbitkan kredensial HMAC-SHA1 sementara pada `GET /api/v1/consultations/ice-servers`.
+
+Isi `TRUSTED_PROXIES` jika monolith atau layanan mandiri menerima trafik dari reverse proxy yang menambahkan alamat klien ke `X-Forwarded-For`. Pisahkan alamat IP atau CIDR dengan koma, misalnya `172.20.0.0/24` untuk subnet Docker khusus proxy. Cantumkan hanya proxy yang Anda kelola. Jika nilainya kosong, server mengabaikan `X-Forwarded-For`.
 
 Kunci publik tersedia di `GET /.well-known/jwks.json`. Setelah perpindahan dari HS256 ke EdDSA, pengguna dengan token lama perlu login ulang.
 

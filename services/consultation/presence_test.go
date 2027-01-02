@@ -15,6 +15,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/services/consultation"
 )
@@ -48,7 +49,7 @@ func TestConsultationPresenceAcrossHubs(t *testing.T) {
 	a, b := server(env.RedisClient), server(secondCache)
 	dial := func(srv *httptest.Server, user uuid.UUID, role string) *websocket.Conn {
 		t.Helper()
-		ticket, err := service.GenerateWSTicket(ctx, authz.Subject{UserID: user, Role: role, ProviderID: &doctor, IsVerified: true}, id)
+		ticket, err := service.GenerateWSTicket(ctx, authz.Subject{UserID: user, Role: role, ProviderID: &doctor, IsVerified: true}, id, sessionstate.Session{})
 		if err != nil {
 			t.Fatal(err)
 		}

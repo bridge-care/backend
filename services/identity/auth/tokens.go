@@ -12,12 +12,8 @@ import (
 	"github.com/google/uuid"
 )
 
-func (s *Service) IsTokenRevoked(ctx context.Context, jti string) (bool, error) {
-	return sessionstate.New(s.redis).IsTokenRevoked(ctx, jti)
-}
-
-func (s *Service) IsUserTokenRevoked(ctx context.Context, userID string, issuedAt time.Time) (bool, error) {
-	return sessionstate.New(s.redis).IsUserTokenRevoked(ctx, userID, issuedAt)
+func (s *Service) IsSessionRevoked(ctx context.Context, session sessionstate.Session) (bool, error) {
+	return sessionstate.New(s.redis).IsSessionRevoked(ctx, session)
 }
 
 func (s *Service) RevokeUserTokensBefore(ctx context.Context, userID string, ttl time.Duration) error {
@@ -64,22 +60,25 @@ func (s *Service) revokeTokenJTI(ctx context.Context, jti string, expiresAt *jwt
 	return nil
 }
 
-func (s *Service) generateAccessToken(user *User) (string, int, error) {
+func (s *Service) refreshTokenTTL() time.Duration {
+	return time.Duration(s.config.RefreshTokenExpiryDays) * 24 * time.Hour
+}
+
+func (s *Service) generateAccessToken(user *User, sessionID string) (string, int, error) {
 	expiresIn := s.config.JWTExpiryMinutes * 60
 	expiresAt := time.Now().Add(time.Duration(s.config.JWTExpiryMinutes) * time.Minute)
-	tokenStr, err := s.signUserJWT(user, token.Access, expiresAt)
+	tokenStr, err := s.signUserJWT(user, token.Access, sessionID, expiresAt)
 	if err != nil {
 		return "", 0, err
 	}
 	return tokenStr, expiresIn, nil
 }
 
-func (s *Service) generateRefreshToken(user *User) (string, error) {
-	expiresAt := time.Now().Add(time.Duration(s.config.RefreshTokenExpiryDays) * 24 * time.Hour)
-	return s.signUserJWT(user, token.Refresh, expiresAt)
+func (s *Service) generateRefreshToken(user *User, sessionID string) (string, error) {
+	return s.signUserJWT(user, token.Refresh, sessionID, time.Now().Add(s.refreshTokenTTL()))
 }
 
-func (s *Service) signUserJWT(user *User, tokenType string, expiresAt time.Time) (string, error) {
+func (s *Service) signUserJWT(user *User, tokenType, sessionID string, expiresAt time.Time) (string, error) {
 	var providerIDStr *string
 	if user.ProviderID != nil {
 		val := user.ProviderID.String()
@@ -94,6 +93,7 @@ func (s *Service) signUserJWT(user *User, tokenType string, expiresAt time.Time)
 		Role:       user.Role,
 		IsVerified: user.IsVerified,
 		TokenType:  tokenType,
+		SessionID:  sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(expiresAt),

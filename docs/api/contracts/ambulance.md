@@ -225,7 +225,7 @@ Query Parameters:
 ---
 
 ## 7. POST /api/v1/ambulance/ws-ticket
-Menerbitkan tiket WebSocket Lua sekali pakai berdurasi 30 detik. `PATIENT` dan `AMBULANCE_DRIVER` wajib menyertakan `request_id` terotorisasi, sedangkan `DISPATCHER` atau `ADMIN` dapat mengosongkannya untuk berlangganan saluran `radar`.
+Menerbitkan tiket WebSocket sekali pakai yang berlaku selama 30 detik. `PATIENT` dan `AMBULANCE_DRIVER` wajib menyertakan `request_id` terotorisasi, sedangkan `DISPATCHER` atau `ADMIN` dapat mengosongkannya untuk berlangganan saluran `radar`.
 
 Request Payload:
 ```json
@@ -250,5 +250,7 @@ Response (200 OK):
 ---
 
 ## 8. Protokol WebSocket: GET /ws/ambulance?ticket={ticket}
-Koneksi waktu nyata yang memvalidasi header `Origin`, melarang token pada query string, dan menyiarkan frame JSON murni untuk `LOCATION_UPDATED`, `DISPATCH_CREATED`, dan `STATUS_UPDATED`.
+Server memvalidasi header `Origin`. Query string membawa tiket, tanpa token akses. Server menukar tiket sekali pakai dengan `GETDEL` di Redis dan mengembalikan `HTTP 401 Unauthorized` jika sesi login telah dicabut.
+
+Jika pengguna logout, server menutup koneksi aktif dengan kode `1008 Policy Violation` dalam sekitar 10 detik. Selama terhubung, server menyiarkan frame JSON untuk `LOCATION_UPDATED`, `DISPATCH_CREATED`, dan `STATUS_UPDATED`.
 

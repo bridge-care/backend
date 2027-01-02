@@ -1,13 +1,13 @@
 package ambulance
 
 import (
-	"context"
 	"encoding/json"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 )
 
 type outboundFrame struct {
@@ -21,14 +21,12 @@ type outboundWSEvent struct {
 }
 
 type Client struct {
-	Hub    *Hub
-	Conn   *websocket.Conn
-	UserID uuid.UUID
-	Role   string
-	Scope  string
-	Send   chan outboundFrame
-	sendMu sync.RWMutex
-	closed bool
+	Conn    *websocket.Conn
+	Session sessionstate.Session
+	Scope   string
+	Send    chan outboundFrame
+	sendMu  sync.RWMutex
+	closed  bool
 }
 
 func (c *Client) closeSend() {
@@ -55,12 +53,7 @@ func (c *Client) enqueue(frame outboundFrame) bool {
 	}
 }
 
-func (c *Client) ReadPump(_ context.Context) {
-	defer func() {
-		c.Hub.requestUnregister(c)
-		_ = c.Conn.Close()
-	}()
-
+func (c *Client) ReadPump() {
 	c.Conn.SetReadLimit(64 * 1024)
 	_ = c.Conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	c.Conn.SetPongHandler(func(string) error {

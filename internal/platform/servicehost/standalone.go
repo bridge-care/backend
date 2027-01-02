@@ -26,6 +26,7 @@ func RunStandalone(migrations fs.FS, name, port string, wire func(*pgxpool.Pool,
 	}
 	err = Run(name, migrations, cfg, func(pool *pgxpool.Pool, cache *goredis.Client, natsCheck func(context.Context) error) (http.Handler, Module) {
 		module := wire(pool, cache, cfg)
+		module.TrustedProxies = cfg.TrustedProxies
 		checks := map[string]func(context.Context) error{"postgres": pool.Ping, "nats": natsCheck}
 		if cache != nil {
 			checks["redis"] = func(ctx context.Context) error { return cache.Ping(ctx).Err() }

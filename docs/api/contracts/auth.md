@@ -1,6 +1,6 @@
 # Kontrak API: Autentikasi & Identitas
 
-Token akses dan refresh ditandatangani dengan kunci Ed25519 yang sama (`alg: EdDSA`). Header `kid` memilih kunci publik. Verifikasi mewajibkan `exp`, `iss: bridgecare-identity`, dan `jti`. Token dengan `token_type: refresh` tidak dapat dipakai sebagai token akses, dan token dengan `token_type: access` tidak dapat dipakai untuk refresh. Token HS256 lama ditolak. Pencabutan sesi tetap memakai Redis.
+Token akses dan refresh ditandatangani dengan kunci Ed25519 yang sama (`alg: EdDSA`). Header `kid` memilih kunci publik. Verifikasi mewajibkan `exp`, `iss: bridgecare-identity`, dan `jti`. Token dengan `token_type: refresh` tidak dapat dipakai sebagai token akses, dan token dengan `token_type: access` tidak dapat dipakai untuk refresh. Token HS256 lama ditolak. Klaim `sid` mengidentifikasi sesi login dan nilainya tetap sama saat refresh. Token EdDSA lama tanpa `sid` tetap diterima dan mendapat `sid` saat refresh. Pencabutan sesi memakai Redis.
 
 ## GET /.well-known/jwks.json
 
@@ -265,7 +265,7 @@ Response Payload (200 OK):
 ---
 
 ## 7. POST /api/v1/auth/logout
-Menghapus cookie refresh token serta mencabut JTI access token dan refresh token aktif pada Redis hingga masa berlakunya berakhir.
+Menghapus cookie refresh token dan mencabut sesi login perangkat ini beserta seluruh token turunannya. Sesi di perangkat lain tetap berlaku.
 
 Request Headers:
 ```text

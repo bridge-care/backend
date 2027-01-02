@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"sync"
@@ -24,11 +25,12 @@ import (
 )
 
 type Module struct {
-	Routes        func(chi.Router)
-	Subscriptions []events.Subscription
-	Jobs          []func(context.Context)
-	Start         func() (func(), error)
-	Checks        map[string]func(context.Context) error
+	TrustedProxies []netip.Prefix
+	Routes         func(chi.Router)
+	Subscriptions  []events.Subscription
+	Jobs           []func(context.Context)
+	Start          func() (func(), error)
+	Checks         map[string]func(context.Context) error
 }
 
 type Assemble func(*pgxpool.Pool, *goredis.Client, func(context.Context) error) (http.Handler, Module)

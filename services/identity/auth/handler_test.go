@@ -18,6 +18,7 @@ import (
 
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
 	"github.com/bridge-care/backend/internal/testutil/identitytest"
@@ -384,8 +385,8 @@ func TestAuthHandlerMalformedBodiesAndMissingUser(t *testing.T) {
 	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, nil, signer)
 	h := auth.NewHandler(svc, false, 7)
 
-	if rev, err := svc.IsTokenRevoked(t.Context(), ""); err != nil || rev {
-		t.Fatalf("expected false for empty jti, rev=%v err=%v", rev, err)
+	if rev, err := svc.IsSessionRevoked(t.Context(), sessionstate.Session{TokenID: "jti", SessionID: "sid"}); err != nil || rev {
+		t.Fatalf("expected false without Redis, rev=%v err=%v", rev, err)
 	}
 	if _, err := svc.GetMe(t.Context(), [16]byte{1}); err == nil {
 		t.Fatalf("expected ErrUserNotFound for unknown user")

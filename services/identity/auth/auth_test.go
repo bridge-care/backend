@@ -3,14 +3,19 @@ package auth_test
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 	"github.com/bridge-care/backend/internal/testutil"
@@ -125,10 +130,63 @@ func TestRegisterProviderAtomicAndClaims(t *testing.T) {
 	}
 }
 
+func TestLegacyTokensGainSessionOnRefresh(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	signer, verifier := tokentest.New(t)
+	cfg := &config.Config{JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
+	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, signer)
+	ctx := t.Context()
+	user, err := svc.RegisterPatient(ctx, &auth.RegisterPatientRequest{
+		Email: "legacy.session@bridgecare.id", Password: "Password123!", FullName: "Legacy User", PhoneNumber: "+628123450002",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := token.Claims{UserID: user.UserID.String()}
+	checkSessionAccess(t, svc, verifier, tokentest.Access(t, signer, claims), http.StatusNoContent)
+	claims.TokenType = token.Refresh
+	claims.ID = uuid.NewString()
+	claims.IssuedAt = jwt.NewNumericDate(time.Now())
+	claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Hour))
+	resp, refresh, err := svc.RefreshToken(ctx, tokentest.Sign(t, signer, claims))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sid := testSessionID(t, resp.AccessToken); sid == "" || sid != testSessionID(t, refresh) {
+		t.Fatal("legacy refresh must assign the same nonempty sid to both tokens")
+	}
+}
+
+func checkSessionAccess(t *testing.T, svc *auth.Service, verifier token.Verifier, raw string, want int) {
+	t.Helper()
+	handler := middleware.Authenticate(verifier, svc)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set("Authorization", "Bearer "+raw)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != want {
+		t.Errorf("access status = %d, want %d", rec.Code, want)
+	}
+}
+
+func testSessionID(t *testing.T, raw string) string {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(raw, claims); err != nil {
+		t.Fatal(err)
+	}
+	sid, _ := claims["sid"].(string)
+	return sid
+}
+
 func TestRefreshRotationAndLogoutRevocation(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
-	svc, verifier := newTestAuthService(t, env)
-	ctx := context.Background()
+	signer, verifier := tokentest.New(t)
+	cfg := &config.Config{JWTExpiryMinutes: 15, RefreshTokenExpiryDays: 7}
+	svc := auth.NewService(auth.NewRepository(env.PGPool), cfg, env.RedisClient, signer)
+	ctx := t.Context()
 
 	_, err := svc.RegisterPatient(ctx, &auth.RegisterPatientRequest{
 		Email: "token.user@bridgecare.id", Password: "Password123!", FullName: "Token User", PhoneNumber: "+628123450002",
@@ -141,6 +199,10 @@ func TestRefreshRotationAndLogoutRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("login error: %v", err)
 	}
+	otherDevice, otherRefresh, err := svc.Login(ctx, &auth.LoginRequest{Email: "token.user@bridgecare.id", Password: "Password123!"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := svc.RefreshToken(ctx, loginResp.AccessToken); err == nil {
 		t.Fatalf("expected refresh to reject access token")
 	}
@@ -152,15 +214,45 @@ func TestRefreshRotationAndLogoutRevocation(t *testing.T) {
 	if _, _, err := svc.RefreshToken(ctx, refresh1); err == nil {
 		t.Fatalf("expected old refresh token rejected")
 	}
-	if err := svc.Logout(ctx, loginResp.AccessToken, refresh2); err != nil {
+	sid := testSessionID(t, loginResp.AccessToken)
+	if sid == "" || sid == testSessionID(t, otherDevice.AccessToken) {
+		t.Error("each login must assign a distinct nonempty sid")
+	}
+	for _, raw := range []string{refresh1, refreshResp.AccessToken, refresh2} {
+		if testSessionID(t, raw) != sid {
+			t.Error("refresh changed the sid")
+		}
+	}
+	for _, raw := range []string{loginResp.AccessToken, refreshResp.AccessToken, otherDevice.AccessToken} {
+		checkSessionAccess(t, svc, verifier, raw, http.StatusNoContent)
+	}
+	if err := svc.Logout(ctx, loginResp.AccessToken, ""); err != nil {
 		t.Fatalf("logout error: %v", err)
 	}
-
-	claims := parseClaimsForTest(t, loginResp.AccessToken, verifier)
-	if revoked, err := svc.IsTokenRevoked(ctx, claims.ID); err != nil || !revoked {
-		t.Fatalf("expected access JTI revoked, revoked=%v err=%v", revoked, err)
+	checkSessionAccess(t, svc, verifier, loginResp.AccessToken, http.StatusUnauthorized)
+	checkSessionAccess(t, svc, verifier, refreshResp.AccessToken, http.StatusUnauthorized)
+	checkSessionAccess(t, svc, verifier, otherDevice.AccessToken, http.StatusNoContent)
+	jti := parseClaimsForTest(t, loginResp.AccessToken, verifier).ID
+	if exists, err := env.RedisClient.Exists(ctx, sessionstate.RevokedJTIPrefix+jti).Result(); err != nil || exists != 1 {
+		t.Errorf("expected access JTI revoked, exists=%d err=%v", exists, err)
 	}
-	if _, _, err := svc.RefreshToken(ctx, refresh2); err == nil {
-		t.Fatalf("expected logged out refresh token rejected")
+	if ttl, err := env.RedisClient.PTTL(ctx, "revoked:session:"+sid).Result(); err != nil || ttl <= 6*24*time.Hour || ttl > 7*24*time.Hour {
+		t.Errorf("unexpected session revocation TTL %v: %v", ttl, err)
 	}
+	if _, _, err := svc.RefreshToken(ctx, refresh2); !errors.Is(err, auth.ErrInvalidToken) {
+		t.Errorf("refresh in logged out session: %v", err)
+	}
+	otherRotated, _, err := svc.RefreshToken(ctx, otherRefresh)
+	if err != nil {
+		t.Fatalf("refresh in other session: %v", err)
+	}
+	otherClaims, err := verifier.Verify(ctx, otherRefresh, token.Refresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherClaims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Minute))
+	if err := svc.Logout(ctx, otherDevice.AccessToken, tokentest.Sign(t, signer, *otherClaims)); err != nil {
+		t.Fatalf("logout with expired refresh: %v", err)
+	}
+	checkSessionAccess(t, svc, verifier, otherRotated.AccessToken, http.StatusUnauthorized)
 }

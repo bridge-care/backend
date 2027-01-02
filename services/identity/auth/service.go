@@ -16,6 +16,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/audit"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/middleware"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/platform/token"
 )
 
@@ -159,11 +160,12 @@ func (s *Service) Login(ctx context.Context, req *LoginRequest) (*LoginResponse,
 		return nil, "", ErrInvalidCredentials
 	}
 
-	accessToken, expiresIn, err := s.generateAccessToken(user)
+	sessionID := uuid.NewString()
+	accessToken, expiresIn, err := s.generateAccessToken(user, sessionID)
 	if err != nil {
 		return nil, "", err
 	}
-	refreshToken, err := s.generateRefreshToken(user)
+	refreshToken, err := s.generateRefreshToken(user, sessionID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -189,15 +191,12 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*Refre
 	if err != nil {
 		return nil, "", ErrInvalidToken
 	}
-	consumed, err := s.ConsumeRefreshJTI(ctx, claims.ID, claims.ExpiresAt)
-	if err != nil || !consumed {
+	session := sessionstate.FromClaims(claims)
+	if revoked, checkErr := s.IsSessionRevoked(ctx, session); checkErr != nil || revoked {
 		return nil, "", ErrInvalidToken
 	}
-	var issuedAt time.Time
-	if claims.IssuedAt != nil {
-		issuedAt = claims.IssuedAt.Time
-	}
-	if userRevoked, revErr := s.IsUserTokenRevoked(ctx, claims.UserID, issuedAt); revErr != nil || userRevoked {
+	consumed, err := s.ConsumeRefreshJTI(ctx, claims.ID, claims.ExpiresAt)
+	if err != nil || !consumed {
 		return nil, "", ErrInvalidToken
 	}
 
@@ -210,30 +209,42 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*Refre
 		return nil, "", ErrInvalidToken
 	}
 
-	accessToken, expiresIn, err := s.generateAccessToken(user)
+	accessToken, expiresIn, err := s.generateAccessToken(user, session.SessionID)
 	if err != nil {
 		return nil, "", err
 	}
-	newRefreshToken, err := s.generateRefreshToken(user)
+	newRefreshToken, err := s.generateRefreshToken(user, session.SessionID)
 	if err != nil {
 		return nil, "", err
+	}
+	session.TokenID = ""
+	if revoked, checkErr := s.IsSessionRevoked(ctx, session); checkErr != nil || revoked {
+		return nil, "", ErrInvalidToken
 	}
 	return &RefreshResponse{AccessToken: accessToken, TokenType: "Bearer", ExpiresIn: expiresIn}, newRefreshToken, nil
 }
 
 func (s *Service) Logout(ctx context.Context, accessToken string, refreshToken string) error {
-	if accessToken != "" {
-		if claims, err := s.verifier.Verify(ctx, accessToken, token.Access); err == nil {
-			if err := s.revokeTokenJTI(ctx, claims.ID, claims.ExpiresAt); err != nil {
-				return err
-			}
-		}
+	access, _ := s.verifier.Verify(ctx, accessToken, token.Access)
+	refresh, _ := s.verifier.Verify(ctx, refreshToken, token.Refresh)
+	if access != nil && refresh != nil && (access.UserID != refresh.UserID || (access.SessionID != "" && access.SessionID != refresh.SessionID)) {
+		refresh = nil
 	}
-	if refreshToken != "" {
-		if claims, err := s.verifier.Verify(ctx, refreshToken, token.Refresh); err == nil {
-			if err := s.revokeTokenJTI(ctx, claims.ID, claims.ExpiresAt); err != nil {
+	checker := sessionstate.New(s.redis)
+	var revokedSessionID string
+	for _, claims := range []*token.Claims{access, refresh} {
+		if claims == nil {
+			continue
+		}
+		sessionID := sessionstate.FromClaims(claims).SessionID
+		if sessionID != revokedSessionID {
+			if err := checker.RevokeSession(ctx, sessionID, s.refreshTokenTTL()); err != nil {
 				return err
 			}
+			revokedSessionID = sessionID
+		}
+		if err := s.revokeTokenJTI(ctx, claims.ID, claims.ExpiresAt); err != nil {
+			return err
 		}
 	}
 	return nil

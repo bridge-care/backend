@@ -15,6 +15,9 @@ func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("config cannot be nil")
 	}
+	if c.trustedProxiesErr != nil {
+		return c.trustedProxiesErr
+	}
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return errors.New("DATABASE_URL must be configured")
 	}

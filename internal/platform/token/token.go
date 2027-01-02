@@ -32,6 +32,7 @@ type Claims struct {
 	Role       string  `json:"role"`
 	IsVerified bool    `json:"is_verified"`
 	TokenType  string  `json:"token_type,omitempty"`
+	SessionID  string  `json:"sid,omitempty"`
 	jwt.RegisteredClaims
 }
 
