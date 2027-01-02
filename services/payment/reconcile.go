@@ -80,7 +80,7 @@ func (r *Repository) ReannounceSettlements(ctx context.Context) error {
 			var p Payment
 			var at time.Time
 			err := row.Scan(&p.OrderID, &p.BookingID, &p.ConsultationID, &p.AmbulanceRequestID, &p.GrossAmount, &at)
-			return ordersaga.Settlement{Target: p.target(), Amount: p.GrossAmount, At: at}, err
+			return ordersaga.Settlement{Target: p.target(), Amount: p.GrossAmount, At: at, Reannounced: true}, err
 		})
 		if err != nil {
 			return err

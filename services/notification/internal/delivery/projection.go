@@ -65,14 +65,18 @@ func orderProjection(kind string) events.Handler {
 func projectPayment(ctx context.Context, tx pgx.Tx, e events.Event) error {
 	var target struct {
 		ordersaga.Target
-		SettledAt  time.Time `json:"settled_at"`
-		RefundedAt time.Time `json:"refunded_at"`
+		SettledAt   time.Time `json:"settled_at"`
+		RefundedAt  time.Time `json:"refunded_at"`
+		Reannounced bool      `json:"reannounced"`
 	}
 	if err := e.Decode(&target); err != nil {
 		return err
 	}
 	if orderMessages[target.Type] == nil || target.Ref == uuid.Nil || target.OrderID == "" || target.OrderID != e.AggregateID {
 		return events.ErrInvalidEvent
+	}
+	if e.Name == ordersaga.Settled && target.Reannounced {
+		return nil
 	}
 	at := target.SettledAt
 	if e.Name == ordersaga.Refunded {
