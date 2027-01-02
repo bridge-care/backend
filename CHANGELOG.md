@@ -4,6 +4,40 @@ Seluruh perubahan relevan pada repositori Backend Bridge Care didokumentasikan d
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-02
+
+Backend kini terdiri dari tujuh layanan terpisah: identity, booking, consultation, ambulance, payment, notification, dan reporting. Alamat API tidak berubah.
+
+### Perlu disiapkan dari v0.1.0
+- API dan worker gabungan sudah dihapus. Jalankan sistem dengan Compose atau Kubernetes lokal dari workspace v0.2.0.
+- Tiap layanan memakai database sendiri. Pindahkan data lama dengan panduan di workspace.
+- `JWT_SIGNING_KEY` menggantikan `JWT_SECRET` dan `JWT_REFRESH_SECRET`. Semua pengguna harus login ulang.
+- Isi `TRUSTED_PROXIES` bila memakai proxy sendiri.
+
+### Ditambahkan
+- Email untuk pembayaran, konfirmasi pesanan, layanan berjalan, dan refund.
+- Refund perjalanan ambulans oleh admin.
+- Pencatatan refund penuh dan pembatalan bank dari Midtrans.
+
+### Diubah
+- Pesanan terkonfirmasi sesaat setelah pembayaran lunas.
+- Tagihan ambulans berlaku 24 jam.
+- Tarif baru harus rupiah bulat.
+- Pemeriksaan kesehatan menampilkan PostgreSQL, Redis, dan NATS.
+
+### Diperbaiki
+- Pesan konsultasi langsung tampil di sisi pengirim dan tidak tersimpan ganda.
+- Email lama tidak terkirim ulang setelah pemindahan data.
+
+### Keamanan
+- Logout memutus obrolan dan pelacakan ambulans di perangkat itu dalam sekitar 10 detik.
+- Hanya identity yang memegang kunci login.
+
+### Keterbatasan
+- Midtrans sandbox, notifikasi perangkat, SMTP asli, dan TURN belum diuji.
+- Notifikasi perangkat belum sampai ke pasien karena pendaftaran perangkat belum tersedia.
+- Refund sebagian belum dicatat otomatis.
+
 ## [0.1.0] - 2026-12-31
 
 Rilis pertama backend Bridge Care dengan arsitektur modular monolith.
