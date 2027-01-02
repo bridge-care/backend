@@ -66,7 +66,7 @@ go run ./cmd/republish -only=orders,fleets,ledger
 
 Tanpa `-only`, perintah menerbitkan seluruh jenis snapshot. Ini tidak menghapus data sumber atau memutar ulang event lama.
 
-Hentikan API dan worker versi lama sebelum menerapkan migrasi `000014`. Setelah dinyalakan kembali, API menjalankan relay untuk saga, audit, dan proyeksi; menjalankan pengirim notifikasi; serta mencoba ulang tagihan ambulans yang tertunda. API juga menangani penjadwal sesi, SLA ruang tunggu, serta kedaluwarsa booking dan konsultasi. `cmd/worker` tetap berjalan untuk Compose lama tanpa menjalankan pekerjaan latar. Payment menangani kedaluwarsa tagihan dan pengumuman ulang settlement di proses pemiliknya.
+Hentikan API dan worker versi lama sebelum menerapkan migrasi `000014`. Setelah dinyalakan kembali, API menjalankan relay untuk saga, audit, dan proyeksi; menjalankan pengirim notifikasi; serta mencoba ulang tagihan ambulans yang tertunda. API juga menangani penjadwal sesi, SLA ruang tunggu, serta kedaluwarsa booking dan konsultasi. `cmd/worker` tetap berjalan untuk Compose lama tanpa menjalankan pekerjaan latar. Payment menangani kedaluwarsa tagihan dan pengumuman ulang settlement di proses pemiliknya. Jika settlement tidak mengubah status pesanan, balasan `order_changed` memakai `snapshot_only=true` agar proyeksi tetap diperbarui tanpa mengantrekan notifikasi.
 
 Periksa kesehatan server API pada `127.0.0.1:28480`:
 

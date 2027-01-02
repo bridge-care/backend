@@ -198,6 +198,11 @@ func assertOrderPayloadFields(t *testing.T, env *testutil.TestEnv, ref uuid.UUID
 		}
 		delete(data, field)
 	}
+	var snapshotOnly bool
+	if err := json.Unmarshal(data["snapshot_only"], &snapshotOnly); err != nil || !snapshotOnly {
+		t.Errorf("want replay payload snapshot_only=true, got %s: %v", data["snapshot_only"], err)
+	}
+	delete(data, "snapshot_only")
 	if len(data) != 0 {
 		t.Errorf("unexpected fields in snapshot: %v", data)
 	}
