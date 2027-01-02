@@ -198,29 +198,40 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
 Sec-WebSocket-Version: 13
 ```
 
-Event: SEND_MESSAGE (Client ke Server):
-Nilai `message_type` dibatasi ke `TEXT`, `IMAGE`, atau `DOCUMENT`. Kolom `file_url` (opsional) wajib merujuk ke `/api/v1/uploads/{id}` milik pengirim. Siaran dibatalkan apabila penyimpanan pesan ke basis data gagal.
+Event: SEND_MESSAGE (klien ke server, lalu server ke seluruh koneksi ruang):
+
+- `message_id` opsional. Jika kosong atau tidak dikirim, server membuat UUID. Jika dikirim, nilainya harus berupa UUID non-nol dan dipakai sebagai `id` pesan. Server mengambil `consultation_id` dan `sender_id` dari koneksi WebSocket.
+- `message_type` menerima `TEXT`, `IMAGE`, atau `DOCUMENT` (bawaan `TEXT`). Pesan wajib berisi teks atau `file_url` yang merujuk ke `/api/v1/uploads/{id}` milik pengirim.
+- Setelah pesan tersimpan, server menyiarkan `SEND_MESSAGE` ke seluruh koneksi ruang, termasuk pengirim. Data siaran memuat `id`, `consultation_id`, `sender_id`, `message_type`, `content`, `sent_at`, dan `payload` untuk lampiran.
+- Untuk mencoba lagi, kirim `message_id` yang sama dengan tipe, isi, dan lampiran yang sama dari pengirim dan konsultasi yang sama. Server menyiarkan ulang pesan dengan `sent_at` yang sudah tersimpan tanpa menambah baris. Penggunaan ID yang sama untuk pesan berbeda ditolak.
 
 ```json
 {
   "event": "SEND_MESSAGE",
   "data": {
-    "consultation_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
+    "message_id": "d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44",
     "content": "Halo dokter, gejala pusing sudah berlangsung 2 hari.",
     "message_type": "TEXT"
   }
 }
 ```
 
-Event: MESSAGE_FAILED (Server ke pengirim saja):
+Event: MESSAGE_FAILED (server ke pengirim saja):
+
 ```json
-{"event":"MESSAGE_FAILED","data":{"code":"SESSION_ENDED","message":"Konsultasi telah berakhir."}}
+{"event":"MESSAGE_FAILED","data":{"code":"SESSION_ENDED","message":"Konsultasi telah berakhir.","message_id":"d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a44"}}
 ```
 
-Jika pesan gagal disimpan karena sebab lain, server mengirim kode `RETRY_LATER` dengan pesan berikut: `Pesan gagal disimpan. Silakan coba lagi.`
+`message_id` disalin dari kiriman jika berisi UUID non-nol yang valid. Jika tidak, kolom tersebut dihilangkan. Server mengabaikan JSON yang rusak.
 
-Event: WEBRTC_SIGNAL (Pertukaran Sinyal SDP/ICE):
-Sinyal hanya diteruskan apabila sesi konsultasi berstatus `ACTIVE`.
+| Kode | Penyebab | Pesan |
+| --- | --- | --- |
+| `SESSION_ENDED` | Konsultasi telah berakhir. | Konsultasi telah berakhir. |
+| `RETRY_LATER` | Batas 15 kiriman per 10 detik terlampaui, kepemilikan lampiran belum dapat diperiksa, atau penyimpanan atau siaran gagal. Jika siaran gagal, pesan mungkin sudah tersimpan. | Pesan gagal disimpan. Silakan coba lagi. |
+| `MESSAGE_REJECTED` | ID atau tipe tidak sah, isi kosong tanpa lampiran, URL lampiran tidak sah, lampiran milik pengguna lain, atau ID sudah dipakai untuk pesan berbeda. | Pesan tidak dapat diterima. Periksa isi atau lampirannya. |
+
+Event: WEBRTC_SIGNAL (pertukaran sinyal SDP/ICE):
+Sinyal hanya diteruskan apabila sesi konsultasi berstatus `ACTIVE` dan tidak dikirim ke koneksi milik pengirim.
 
 ```json
 {

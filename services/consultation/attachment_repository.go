@@ -2,8 +2,6 @@ package consultation
 
 import (
 	"context"
-	"errors"
-	"fmt"
 
 	"github.com/google/uuid"
 
@@ -13,11 +11,8 @@ import (
 func (r *Repository) IsOwnedByUser(ctx context.Context, fileID, userID uuid.UUID) (bool, error) {
 	var uploader uuid.UUID
 	err := identitycopy.WaitForRow(ctx, r.pool, `SELECT uploader_id FROM consultation_files WHERE id = $1`, []any{fileID}, &uploader)
-	if errors.Is(err, identitycopy.ErrNotReady) {
-		return false, nil
-	}
 	if err != nil {
-		return false, fmt.Errorf("read consultation file ownership: %w", err)
+		return false, err
 	}
 	return uploader == userID, nil
 }
