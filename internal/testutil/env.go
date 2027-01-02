@@ -48,7 +48,7 @@ func BackendRoot() string {
 }
 
 func MigrationsDir() string {
-	return filepath.Join(BackendRoot(), "migrations")
+	return filepath.Join(BackendRoot(), "internal", "testutil", "testdata", "migrations")
 }
 
 var (

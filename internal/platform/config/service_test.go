@@ -35,6 +35,21 @@ func TestStandaloneServiceConfiguration(t *testing.T) {
 	}
 }
 
+func TestDevelopmentServiceDefaultsToIdentityJWKS(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("DATABASE_URL", "postgres://service.invalid/bridgecare")
+	t.Setenv("NATS_URL", "nats://broker.invalid:4222")
+	t.Setenv("REDIS_URL", "")
+	t.Setenv("IDENTITY_JWKS_URL", "")
+	cfg, err := LoadService("reporting", "28490")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IdentityJWKSURL != "http://127.0.0.1:28496/.well-known/jwks.json" {
+		t.Fatalf("unexpected default JWKS URL: %s", cfg.IdentityJWKSURL)
+	}
+}
+
 func TestStandaloneSMTPValidation(t *testing.T) {
 	t.Setenv("APP_ENV", "test")
 	t.Setenv("DATABASE_URL", "postgres://service.invalid/bridgecare")

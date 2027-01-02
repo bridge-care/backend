@@ -22,4 +22,4 @@ Kontainer server API dan pekerja latar belakang dapat dijalankan, dipantau, dan 
 
 ## Status Implementasi
 
-Terimplementasi pada `cmd/api/main.go` dan `cmd/worker/main.go` dengan target kompilasi terpisah pada `Dockerfile` baris 29-30. Catatan perkembangan terkini: repositori kini juga menyertakan binary CLI ketiga pada `cmd/seed/` (`Dockerfile` baris 31) khusus pengisian data awal transaksional, sementara proses runtime layanan tetap terpisah antara `api` dan `worker`.
+Biner API, worker, dan seeder monolith telah dihapus. Setiap layanan menjalankan rute dan pekerjaan latar miliknya. Pengisian data awal tersedia pada CLI identity, booking, consultation, dan ambulance.

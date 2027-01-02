@@ -15,14 +15,14 @@ import (
 
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/database"
-	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/servicehost"
 	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/platform/token"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
-	"github.com/bridge-care/backend/internal/republish"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/eventtest"
+	"github.com/bridge-care/backend/internal/testutil/sagatest"
 	"github.com/bridge-care/backend/services/identity/auth"
 	"github.com/bridge-care/backend/services/notification"
 	"github.com/bridge-care/backend/services/reporting"
@@ -43,9 +43,7 @@ func TestRepublishToStandaloneServices(t *testing.T) {
  VALUES ($1,'REPLAY-ORDER',$2,'31000000-0000-0000-0000-000000000003',tstzrange(now(),now()+interval '1 hour','[)'),'Jakarta',-6.2,106.8,100000,100000,'CONFIRMED')`, order, patient); err != nil {
 		t.Fatal(err)
 	}
-	if err := republish.Run(ctx, mono.PGPool, ""); err != nil {
-		t.Fatal(err)
-	}
+	sagatest.RepublishSources(t, mono.PGPool)
 
 	signer, verifier := tokentest.New(t)
 	bearer := tokentest.Access(t, signer, token.Claims{UserID: uuid.NewString(), Role: "ADMIN"})
@@ -53,11 +51,11 @@ func TestRepublishToStandaloneServices(t *testing.T) {
 	sink := &replaySender{}
 	deliveries := notification.New(notificationDB, nil, sink)
 	for _, start := range []func() (func(), error){
-		func() (func(), error) { return events.Start(ctx, reportDB, nats.URL, reports.Subscriptions...) },
+		func() (func(), error) { return eventtest.Start(ctx, reportDB, nats.URL, reports.Subscriptions...) },
 		func() (func(), error) {
-			return events.Start(ctx, notificationDB, nats.URL, deliveries.Subscriptions...)
+			return eventtest.Start(ctx, notificationDB, nats.URL, deliveries.Subscriptions...)
 		},
-		func() (func(), error) { return events.Start(ctx, mono.PGPool, nats.URL) },
+		func() (func(), error) { return eventtest.Start(ctx, mono.PGPool, nats.URL) },
 	} {
 		stop, err := start()
 		if err != nil {

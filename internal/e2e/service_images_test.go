@@ -38,7 +38,7 @@ func TestStandaloneServiceImages(t *testing.T) {
 			db.Path = "/smoke_" + tc.name
 			env := map[string]string{"APP_ENV": "production", "HTTP_HOST": "127.0.0.1", "HTTP_PORT": tc.port,
 				"DATABASE_URL": db.String(), "NATS_URL": nats.URL, "REDIS_URL": mono.RedisURL,
-				"IDENTITY_JWKS_URL": "http://127.0.0.1:28480/.well-known/jwks.json", "SMTP_HOST": "", "FIREBASE_CREDENTIALS_FILE": "", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": ""}
+				"IDENTITY_JWKS_URL": "http://127.0.0.1:28496/.well-known/jwks.json", "SMTP_HOST": "", "FIREBASE_CREDENTIALS_FILE": "", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": ""}
 			verifyServiceFromRoot(t, tc.name, env, mono.DatabaseURL)
 			ctr, err := testcontainers.Run(ctx, "bridgecare-"+tc.name+":verify",
 				testcontainers.WithHostConfigModifier(func(cfg *container.HostConfig) { cfg.NetworkMode = "host" }),

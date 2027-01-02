@@ -87,7 +87,7 @@ func loadReportingConfig(cfg *Config) error {
 			cfg.RedisURL = "redis://127.0.0.1:28483/0"
 		}
 		if cfg.IdentityJWKSURL == "" {
-			cfg.IdentityJWKSURL = "http://127.0.0.1:28480/.well-known/jwks.json"
+			cfg.IdentityJWKSURL = "http://127.0.0.1:28496/.well-known/jwks.json"
 		}
 	}
 	if cfg.RedisURL == "" {

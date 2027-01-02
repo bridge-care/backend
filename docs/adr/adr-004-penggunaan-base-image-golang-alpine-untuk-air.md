@@ -22,4 +22,4 @@ Kompilasi live reload pada kontainer pengembangan berjalan sesuai toolchain Go t
 
 ## Status Implementasi
 
-Terimplementasi pada `Dockerfile` baris 1-46 (`FROM golang:alpine AS dev`, `ENV GOPROXY=https://proxy.golang.org,direct`, `RUN go install github.com/air-verse/air@latest`, `FROM golang:alpine AS builder`, dan `FROM alpine:3.20 AS production`).
+Konfigurasi Air dan target Docker yang dicatat dalam keputusan ini telah dihapus. Image backend kini dibangun dari target `service` di `Dockerfile`.

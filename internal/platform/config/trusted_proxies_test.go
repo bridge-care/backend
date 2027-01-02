@@ -20,28 +20,23 @@ func TestTrustedProxies(t *testing.T) {
 	for _, value := range []string{"", "10.0.0.1,2001:db8::/32", "invalid", "0.0.0.0/0", "::/0"} {
 		t.Run(value, func(t *testing.T) {
 			t.Setenv("TRUSTED_PROXIES", value)
-			monolith := Load()
-			standalone, err := LoadService("notification", "28489")
+			cfg, err := LoadService("notification", "28489")
 			var want []netip.Prefix
 			switch value {
 			case "10.0.0.1,2001:db8::/32":
 				want = []netip.Prefix{netip.MustParsePrefix("10.0.0.1/32"), netip.MustParsePrefix("2001:db8::/32")}
 			case "":
 			default:
-				for _, got := range []error{monolith.Validate(), err} {
-					if got == nil || !strings.Contains(got.Error(), "TRUSTED_PROXIES") {
-						t.Errorf("expected TRUSTED_PROXIES error, got %v", got)
-					}
+				if err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXIES") {
+					t.Errorf("expected TRUSTED_PROXIES error, got %v", err)
 				}
 				return
 			}
-			if err != nil || monolith.Validate() != nil {
-				t.Fatalf("valid config rejected: monolith=%v, standalone=%v", monolith.Validate(), err)
+			if err != nil {
+				t.Fatalf("valid config rejected: %v", err)
 			}
-			for _, cfg := range []*Config{monolith, standalone} {
-				if !slices.Equal(cfg.TrustedProxies, want) {
-					t.Errorf("TrustedProxies = %v, want %v", cfg.TrustedProxies, want)
-				}
+			if !slices.Equal(cfg.TrustedProxies, want) {
+				t.Errorf("TrustedProxies = %v, want %v", cfg.TrustedProxies, want)
 			}
 		})
 	}

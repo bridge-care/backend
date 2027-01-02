@@ -8,10 +8,10 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/bridge-care/backend/internal/platform/config"
-	"github.com/bridge-care/backend/internal/platform/events"
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/internal/testutil"
+	"github.com/bridge-care/backend/internal/testutil/eventtest"
 	"github.com/bridge-care/backend/services/ambulance"
 	"github.com/bridge-care/backend/services/booking"
 	"github.com/bridge-care/backend/services/consultation"
@@ -26,7 +26,7 @@ func Start(ctx context.Context, env *testutil.TestEnv) (func(), error) {
 	subs = append(subs, booking.PaymentSubscription(env.RedisClient), consultation.PaymentSubscription(), ambulance.PaymentSubscription(), storage.AttachmentSubscription())
 	subs = append(subs, reporting.New(env.PGPool, nil).Subscriptions...)
 	subs = append(subs, notification.New(env.PGPool, nil, nil).Subscriptions...)
-	return events.Start(ctx, env.PGPool, "", subs...)
+	return eventtest.Start(ctx, env.PGPool, "", subs...)
 }
 
 func StartRelay(t *testing.T, env *testutil.TestEnv) {

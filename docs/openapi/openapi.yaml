@@ -9,8 +9,6 @@ info:
     name: Proprietary
     identifier: LicenseRef-Proprietary
 servers:
-  - url: http://127.0.0.1:28480
-    description: Server pengembangan lokal
   - url: http://127.0.0.1:28488
     description: Reverse proxy Caddy lokal
 tags:
@@ -246,7 +244,7 @@ components:
           $ref: '#/components/schemas/CursorMeta'
     HealthData:
       type: object
-      required: [postgres, redis, version]
+      required: [postgres, redis, nats]
       properties:
         postgres:
           type: string
@@ -254,8 +252,9 @@ components:
         redis:
           type: string
           enum: [up, down]
-        version:
+        nats:
           type: string
+          enum: [up, down]
     UploadedFile:
       type: object
       required: [id, filename, mime_type, size_bytes, url]
@@ -1420,7 +1419,7 @@ paths:
     get:
       tags: [System]
       operationId: getHealth
-      summary: Memeriksa kesehatan koneksi PostgreSQL dan Redis
+      summary: Memeriksa koneksi PostgreSQL, Redis, dan NATS
       security: []
       responses:
         '200':
