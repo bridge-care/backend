@@ -92,6 +92,26 @@ func expectCounts(t *testing.T, env *testutil.TestEnv, id uuid.UUID, status, cha
 	}
 }
 
+func TestNotificationIgnoresReannouncedSettlement(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	order := uuid.New()
+	at := time.Now()
+	payload := map[string]any{
+		"order_id": order.String(), "order_type": ordersaga.BookingType, "order_ref": order,
+		"gross_amount": "200000", "settled_at": at, "reannounced": true,
+	}
+	emit(t, env, "payment", ordersaga.Settled, order.String(), at, payload)
+	var count int
+	if err := env.PGPool.QueryRow(t.Context(), `SELECT count(*) FROM notification_deliveries WHERE order_ref=$1`, order).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("reannounced settlement: got %d deliveries, want 0: %v", count, err)
+	}
+
+	delete(payload, "reannounced")
+	emit(t, env, "payment", ordersaga.Settled, order.String(), at, payload)
+	expectCounts(t, env, order, "PENDING", "EMAIL", 1, 0)
+	expectCounts(t, env, order, "PENDING", "FCM", 1, 0)
+}
+
 func TestNotificationDedupRetriesAndEscapes(t *testing.T) {
 	env := testutil.SetupTestEnv(t)
 	order, _ := fixture(t, env, 0, true)

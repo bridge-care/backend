@@ -44,8 +44,9 @@ type Target struct {
 
 type Settlement struct {
 	Target
-	Amount decimal.Decimal `json:"gross_amount"`
-	At     time.Time       `json:"settled_at"`
+	Amount      decimal.Decimal `json:"gross_amount"`
+	At          time.Time       `json:"settled_at"`
+	Reannounced bool            `json:"reannounced,omitempty"`
 }
 
 type Closure struct {

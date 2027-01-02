@@ -69,9 +69,12 @@ func TestSagaResumesAfterWebhookCommitAndRestoresLostReply(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var sent int
-	if err := s.env.PGPool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE aggregate_id = $1 AND name = 'settled'`, orderID).Scan(&sent); err != nil || sent != 2 {
-		t.Fatalf("expected original settlement and exactly one distinct retry event, got %d: %v", sent, err)
+	var sent, reannounced int
+	if err := s.env.PGPool.QueryRow(ctx, `
+		SELECT count(*), count(*) FILTER (WHERE payload @> '{"reannounced":true}')
+		FROM outbox WHERE aggregate_id = $1 AND name = 'settled'
+	`, orderID).Scan(&sent, &reannounced); err != nil || sent != 2 || reannounced != 1 {
+		t.Fatalf("expected 2 settlement events with 1 reannounced, got %d with %d reannounced: %v", sent, reannounced, err)
 	}
 	sagatest.StartRelay(t, s.env)
 	testutil.WaitIdentity(t, func(ctx context.Context) (bool, error) {
