@@ -14,6 +14,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/response"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 )
 
 type Handler struct {
@@ -181,7 +182,8 @@ func (h *Handler) GenerateWSTicket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	res, err := h.service.GenerateWSTicket(r.Context(), sub, &req)
+	claims, _ := middleware.GetUserClaims(r.Context())
+	res, err := h.service.GenerateWSTicket(r.Context(), sub, sessionstate.FromClaims(claims), &req)
 	if err != nil {
 		handleAmbulanceError(w, err)
 		return

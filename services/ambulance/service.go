@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -20,6 +21,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 )
 
 const maxTelemetrySpeedKMPH = 180.0
@@ -209,9 +211,9 @@ func (s *Service) broadcastTelemetry(ctx context.Context, fleet *Fleet, activeRe
 		}
 		eta := EstimateETAMinutes(distKM)
 		broadcast.EstimatedArrivalMinutes = &eta
-		_ = s.broker.Publish(ctx, "ambulance:channel:request:"+activeReq.ID.String(), uuid.Nil, "LOCATION_UPDATED", broadcast)
+		s.publishWSEvent(ctx, "ambulance:channel:request:"+activeReq.ID.String(), "LOCATION_UPDATED", broadcast)
 	}
-	_ = s.broker.Publish(ctx, "ambulance:channel:radar", uuid.Nil, "LOCATION_UPDATED", broadcast)
+	s.publishWSEvent(ctx, "ambulance:channel:radar", "LOCATION_UPDATED", broadcast)
 }
 
 func (s *Service) UpdateStatus(ctx context.Context, sub authz.Subject, id uuid.UUID, rawNextStatus string) (*UpdateStatusResponse, error) {
@@ -289,18 +291,30 @@ func (s *Service) publishStatusUpdate(ctx context.Context, res *TransitionResult
 		"total_fare":      res.TotalFare,
 		"payment_details": pay,
 	}
-	_ = s.broker.Publish(ctx, "ambulance:channel:request:"+res.RequestID.String(), uuid.Nil, "STATUS_UPDATED", payload)
-	_ = s.broker.Publish(ctx, "ambulance:channel:radar", uuid.Nil, "STATUS_UPDATED", payload)
+	s.publishWSEvent(ctx, "ambulance:channel:request:"+res.RequestID.String(), "STATUS_UPDATED", payload)
+	s.publishWSEvent(ctx, "ambulance:channel:radar", "STATUS_UPDATED", payload)
 }
 
 func (s *Service) publishRadarEvent(ctx context.Context, event string, payload any) {
 	if s.broker == nil {
 		return
 	}
-	_ = s.broker.Publish(ctx, "ambulance:channel:radar", uuid.Nil, event, payload)
+	s.publishWSEvent(ctx, "ambulance:channel:radar", event, payload)
 }
 
-func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, req *AmbulanceWSTicketRequest) (*AmbulanceWSTicketResponse, error) {
+func (s *Service) publishWSEvent(ctx context.Context, channel, event string, payload any) {
+	if err := s.broker.Publish(ctx, channel, uuid.Nil, event, payload); err != nil {
+		logger.Warn("ambulance_websocket_publish_failed", "event", event, "channel", channel)
+	}
+}
+
+type wsTicket struct {
+	Session sessionstate.Session `json:"session"`
+	Role    string               `json:"role"`
+	Scope   string               `json:"scope"`
+}
+
+func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, session sessionstate.Session, req *AmbulanceWSTicketRequest) (*AmbulanceWSTicketResponse, error) {
 	scope, err := s.resolveWSScope(ctx, sub, req)
 	if err != nil {
 		return nil, err
@@ -311,7 +325,10 @@ func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, req *
 	}
 	ticketToken := hex.EncodeToString(randomBytes)
 	key := "ticket:ws:ambulance:" + ticketToken
-	val := fmt.Sprintf("%s|%s|%s", sub.UserID.String(), sub.Role, scope)
+	val, err := json.Marshal(wsTicket{Session: session, Role: sub.Role, Scope: scope})
+	if err != nil {
+		return nil, fmt.Errorf("encode ambulance ws ticket error: %w", err)
+	}
 
 	if err := s.redis.Set(ctx, key, val, 30*time.Second).Err(); err != nil {
 		return nil, fmt.Errorf("store ambulance ws ticket error: %w", err)
@@ -355,37 +372,27 @@ func (s *Service) resolveWSScope(ctx context.Context, sub authz.Subject, req *Am
 	}
 }
 
-func (s *Service) ValidateAndConsumeWSTicket(ctx context.Context, token string) (uuid.UUID, string, string, error) {
-	if !wsTicketHexRegex.MatchString(token) {
-		return uuid.Nil, "", "", ErrInvalidWSTicket
+func (s *Service) ValidateAndConsumeWSTicket(ctx context.Context, token string) (wsTicket, error) {
+	if s.redis == nil || !wsTicketHexRegex.MatchString(token) {
+		return wsTicket{}, ErrInvalidWSTicket
 	}
 	key := "ticket:ws:ambulance:" + token
-	luaScript := `
-		local val = redis.call('GET', KEYS[1])
-		if val then
-			redis.call('DEL', KEYS[1])
-			return val
-		else
-			return nil
-		end
-	`
-	res, err := s.redis.Eval(ctx, luaScript, []string{key}).Result()
-	if err != nil || res == nil {
-		return uuid.Nil, "", "", ErrInvalidWSTicket
+	val, err := s.redis.GetDel(ctx, key).Bytes()
+	if err != nil {
+		return wsTicket{}, ErrInvalidWSTicket
 	}
-	valStr, ok := res.(string)
-	if !ok || valStr == "" {
-		return uuid.Nil, "", "", ErrInvalidWSTicket
+	var ticket wsTicket
+	if err := json.Unmarshal(val, &ticket); err != nil || ticket.Role == "" || ticket.Scope == "" {
+		return wsTicket{}, ErrInvalidWSTicket
 	}
-	parts := strings.SplitN(valStr, "|", 3)
-	if len(parts) != 3 {
-		return uuid.Nil, "", "", ErrInvalidWSTicket
+	if _, err := uuid.Parse(ticket.Session.UserID); err != nil {
+		return wsTicket{}, ErrInvalidWSTicket
 	}
-	userUUID, err := uuid.Parse(parts[0])
-	if err != nil || parts[1] == "" || parts[2] == "" {
-		return uuid.Nil, "", "", ErrInvalidWSTicket
+	revoked, err := sessionstate.New(s.redis).IsSessionRevoked(ctx, ticket.Session)
+	if err != nil || revoked {
+		return wsTicket{}, ErrInvalidWSTicket
 	}
-	return userUUID, parts[1], parts[2], nil
+	return ticket, nil
 }
 
 func isValidCoordinate(lat, lon float64) bool {

@@ -2378,6 +2378,7 @@ paths:
           description: Spesifikasi pengalihan protokol WebSocket
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+          description: Tiket tidak valid, sesi login telah dicabut, atau status konsultasi tidak mengizinkan koneksi.
         '403':
           $ref: '#/components/responses/ForbiddenError'
   /api/v1/ambulance/requests:
@@ -2591,6 +2592,7 @@ paths:
           description: Spesifikasi pengalihan protokol WebSocket
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+          description: Tiket tidak valid atau sesi login telah dicabut.
         '403':
           $ref: '#/components/responses/ForbiddenError'
   /api/v1/admin/providers:

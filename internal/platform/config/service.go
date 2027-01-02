@@ -11,7 +11,12 @@ import (
 )
 
 func LoadService(name, defaultPort string) (*Config, error) {
+	trustedProxies, err := loadTrustedProxies()
+	if err != nil {
+		return nil, err
+	}
 	cfg := &Config{
+		TrustedProxies:     trustedProxies,
 		AppEnv:             envOrDefault("APP_ENV", "development"),
 		HTTPHost:           envOrDefault("HTTP_HOST", "127.0.0.1"),
 		HTTPPort:           envOrDefault("HTTP_PORT", defaultPort),

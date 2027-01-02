@@ -14,6 +14,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/identitycopy"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/response"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 )
 
 type Handler struct {
@@ -226,7 +227,8 @@ func (h *Handler) GenerateWSTicket(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid consultation ID", nil)
 		return
 	}
-	res, err := h.service.GenerateWSTicket(r.Context(), sub, consultationID)
+	claims, _ := middleware.GetUserClaims(r.Context())
+	res, err := h.service.GenerateWSTicket(r.Context(), sub, consultationID, sessionstate.FromClaims(claims))
 	if err != nil {
 		handleConsultationError(w, err)
 		return

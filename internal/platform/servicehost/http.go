@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bridge-care/backend/internal/platform/clientip"
 	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/middleware"
 	"github.com/bridge-care/backend/internal/platform/response"
@@ -25,6 +26,7 @@ func Router(module Module, secure bool, checks map[string]func(context.Context) 
 		checks = combined
 	}
 	r := chi.NewRouter()
+	r.Use(clientip.Middleware(module.TrustedProxies))
 	r.Use(middleware.RequestID, middleware.SecurityHeaders(secure), middleware.MaxJSONBody(1<<20), middleware.Logger, chimiddleware.Recoverer)
 	r.Use(extra...)
 	r.Get(HealthPath, func(w http.ResponseWriter, req *http.Request) {

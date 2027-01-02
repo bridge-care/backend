@@ -20,6 +20,7 @@ import (
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
 	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 )
 
 const (
@@ -226,7 +227,18 @@ func (s *Service) ValidateUploadedAttachment(ctx context.Context, userID uuid.UU
 	return err == nil && owned
 }
 
-func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, consultationID uuid.UUID) (*WSTicketResponse, error) {
+type wsTicket struct {
+	Session        sessionstate.Session `json:"session"`
+	ConsultationID uuid.UUID            `json:"consultation_id"`
+	Role           string               `json:"role"`
+	UserID         uuid.UUID            `json:"-"`
+}
+
+func statusAllowsRoom(status string) bool {
+	return status == "PAID_WAITING_DOCTOR" || status == "ACTIVE"
+}
+
+func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, consultationID uuid.UUID, session sessionstate.Session) (*WSTicketResponse, error) {
 	c, err := s.repo.GetConsultationByID(ctx, consultationID)
 	if err != nil {
 		return nil, err
@@ -237,19 +249,21 @@ func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, consu
 	if sub.Role == "DOCTOR" && !sub.IsVerified {
 		return nil, authz.ErrUnverifiedProvider
 	}
-	if c.Status != "PAID_WAITING_DOCTOR" && c.Status != "ACTIVE" {
+	if !statusAllowsRoom(c.Status) {
 		return nil, fmt.Errorf("%w: session status %s cannot enter room", ErrInvalidSessionState, c.Status)
 	}
 
+	session.UserID = sub.UserID.String()
+	val, err := json.Marshal(wsTicket{Session: session, ConsultationID: consultationID, Role: sub.Role})
+	if err != nil {
+		return nil, fmt.Errorf("encode ws ticket: %w", err)
+	}
 	randomBytes := make([]byte, 20)
 	if _, err := rand.Read(randomBytes); err != nil {
 		return nil, fmt.Errorf("generate random ticket error: %w", err)
 	}
 	ticketToken := hex.EncodeToString(randomBytes)
-	key := wsTicketPrefix + ticketToken
-	val := fmt.Sprintf("%s:%s:%s", sub.UserID.String(), consultationID.String(), sub.Role)
-
-	if err := s.redis.Set(ctx, key, val, 30*time.Second).Err(); err != nil {
+	if err := s.redis.Set(ctx, wsTicketPrefix+ticketToken, val, 30*time.Second).Err(); err != nil {
 		return nil, fmt.Errorf("store ws ticket error: %w", err)
 	}
 	return &WSTicketResponse{
@@ -259,38 +273,28 @@ func (s *Service) GenerateWSTicket(ctx context.Context, sub authz.Subject, consu
 	}, nil
 }
 
-func (s *Service) ValidateAndConsumeWSTicket(ctx context.Context, token string) (uuid.UUID, uuid.UUID, string, error) {
+func (s *Service) ValidateAndConsumeWSTicket(ctx context.Context, token string) (*wsTicket, error) {
 	if !wsTicketHexRegex.MatchString(token) {
-		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
+		return nil, ErrInvalidWSTicket
 	}
-	key := wsTicketPrefix + token
-	luaScript := `
-		local val = redis.call('GET', KEYS[1])
-		if val then
-			redis.call('DEL', KEYS[1])
-			return val
-		else
-			return nil
-		end
-	`
-	res, err := s.redis.Eval(ctx, luaScript, []string{key}).Result()
-	if err != nil || res == nil {
-		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
+	raw, err := s.redis.GetDel(ctx, wsTicketPrefix+token).Bytes()
+	var ticket wsTicket
+	if err != nil || json.Unmarshal(raw, &ticket) != nil || ticket.ConsultationID == uuid.Nil || ticket.Role == "" {
+		return nil, ErrInvalidWSTicket
 	}
-	valStr, ok := res.(string)
-	if !ok || valStr == "" {
-		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
+	ticket.UserID, err = uuid.Parse(ticket.Session.UserID)
+	if err != nil || ticket.UserID == uuid.Nil {
+		return nil, ErrInvalidWSTicket
 	}
-	parts := strings.Split(valStr, ":")
-	if len(parts) < 3 {
-		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
+	revoked, err := sessionstate.New(s.redis).IsSessionRevoked(ctx, ticket.Session)
+	if err != nil || revoked {
+		return nil, ErrInvalidWSTicket
 	}
-	userUUID, err1 := uuid.Parse(parts[0])
-	consultationUUID, err2 := uuid.Parse(parts[1])
-	if err1 != nil || err2 != nil || parts[2] == "" {
-		return uuid.Nil, uuid.Nil, "", ErrInvalidWSTicket
+	status, err := s.GetConsultationStatus(ctx, ticket.ConsultationID)
+	if err != nil || !statusAllowsRoom(status) {
+		return nil, ErrInvalidWSTicket
 	}
-	return userUUID, consultationUUID, parts[2], nil
+	return &ticket, nil
 }
 
 func (s *Service) EngageSession(ctx context.Context, id uuid.UUID) error {
@@ -401,9 +405,13 @@ func (s *Service) publishTermination(ctx context.Context, id uuid.UUID, reason, 
 		return
 	}
 	channelName := fmt.Sprintf("consultation:channel:%s", id.String())
-	_ = s.broker.Publish(ctx, channelName, uuid.Nil, "SESSION_TERMINATED", map[string]any{
+	_ = s.broker.Publish(ctx, channelName, uuid.Nil, "SESSION_TERMINATED", terminationData(id, reason, message))
+}
+
+func terminationData(id uuid.UUID, reason, message string) map[string]string {
+	return map[string]string{
 		"consultation_id": id.String(),
 		"reason":          reason,
 		"message":         message,
-	})
+	}
 }

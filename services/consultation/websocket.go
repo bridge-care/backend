@@ -3,6 +3,7 @@ package consultation
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/bridge-care/backend/internal/platform/logger"
@@ -33,6 +35,7 @@ type Hub struct {
 	workers           sync.WaitGroup
 	presenceHeartbeat time.Duration
 	presenceTTL       time.Duration
+	connectionCheck   time.Duration
 	service           *Service
 	broker            realtime.Broker
 	allowedOrigins    []string
@@ -50,6 +53,7 @@ func NewHub(service *Service, broker realtime.Broker, allowedOrigins []string) *
 		cancel:            cancel,
 		presenceHeartbeat: presenceHeartbeat,
 		presenceTTL:       presenceTTL,
+		connectionCheck:   realtime.ConnectionCheckInterval,
 		service:           service,
 		broker:            broker,
 		allowedOrigins:    allowedOrigins,
@@ -115,6 +119,7 @@ func (h *Hub) startClient(reg hubRegistration) {
 		h.requestUnregister(reg.client)
 	})
 	h.workers.Go(func() { h.trackPresence(ctx, reg.client) })
+	h.workers.Go(func() { h.watchConnection(ctx, reg.client) })
 }
 
 func (h *Hub) shutdownRooms() {
@@ -215,13 +220,11 @@ func (h *Hub) broadcastToRoom(consultationID, senderID uuid.UUID, isTermination 
 
 	for _, client := range targets {
 		if isTermination {
-			if !client.enqueue(outboundFrame{
-				messageType: websocket.TextMessage,
-				payload:     clientMessage,
-				closeAfter:  true,
-			}) {
-				h.requestUnregister(client)
-			}
+			client.terminate(terminalFrame{
+				payload: clientMessage,
+				code:    websocket.CloseNormalClosure,
+				reason:  "Session ended",
+			})
 			continue
 		}
 		if senderID == uuid.Nil || client.UserID != senderID {
@@ -290,7 +293,17 @@ func (h *Hub) HandleIncomingMessage(ctx context.Context, client *Client, raw []b
 			SentAt:         time.Now().UTC(),
 		}
 		if err := h.service.SaveMessage(ctx, msg); err != nil {
-			logger.Warn("consultation message persist failed", "consultation_id", client.ConsultationID.String())
+			code := "persist_failed"
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) {
+				code = pgErr.Code
+			} else if errors.Is(err, ErrInvalidSessionState) {
+				code = "session_ended"
+			}
+			logger.Warn("consultation message persist failed", "consultation_id", client.ConsultationID.String(), "code", code)
+			if !client.enqueue(outboundFrame{messageType: websocket.TextMessage, payload: messageFailure(err)}) {
+				h.requestUnregister(client)
+			}
 			return
 		}
 		if h.broker != nil {
@@ -321,7 +334,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userID, consultationID, role, err := h.service.ValidateAndConsumeWSTicket(r.Context(), ticket)
+	authorized, err := h.service.ValidateAndConsumeWSTicket(r.Context(), ticket)
 	if err != nil {
 		http.Error(w, "Unauthorized: invalid or expired ticket", http.StatusUnauthorized)
 		return
@@ -336,10 +349,12 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	client := &Client{
 		Hub:            h,
 		Conn:           conn,
-		UserID:         userID,
-		Role:           role,
-		ConsultationID: consultationID,
+		UserID:         authorized.UserID,
+		Role:           authorized.Role,
+		ConsultationID: authorized.ConsultationID,
+		session:        authorized.Session,
 		Send:           make(chan outboundFrame, 256),
+		terminal:       make(chan terminalFrame, 1),
 	}
 
 	select {

@@ -19,7 +19,7 @@ func TestSaveAttachmentWaitsForDoctorCopy(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO consultation_users(id,role,is_active,full_name,email,phone_number) VALUES ($1,'PATIENT',TRUE,'Patient','patient@example.net','0811')`, patient); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO consultations(id,consultation_code,patient_id,doctor_id,price) VALUES ($1,'TEST-ATTACHMENT',$2,$3,10000)`, session, patient, provider); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO consultations(id,consultation_code,patient_id,doctor_id,price,status) VALUES ($1,'TEST-ATTACHMENT',$2,$3,10000,'PAID_WAITING_DOCTOR')`, session, patient, provider); err != nil {
 		t.Fatal(err)
 	}
 	repo := consultation.NewRepository(pool)

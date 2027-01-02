@@ -29,16 +29,17 @@ func TestConsultationAttachmentAccess(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	patient, doctor, provider, session := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	patient, doctor, provider := uuid.New(), uuid.New(), uuid.New()
 	execAttachmentSQL(t, accounts, `INSERT INTO users(id,email,password_hash,full_name,phone_number,role) VALUES ($1,'patient@example.net','test','Patient','0811','PATIENT'),($2,'doctor@example.net','test','Doctor','0812','DOCTOR')`, patient, doctor)
 	execAttachmentSQL(t, accounts, `INSERT INTO healthcare_providers(id,user_id,str_number,specialization,hourly_rate) VALUES ($1,$2,'STR-1','General',10000)`, provider, doctor)
 	execAttachmentSQL(t, cons, `INSERT INTO consultation_users(id,role,is_active,full_name,email,phone_number) VALUES ($1,'PATIENT',TRUE,'Patient','patient@example.net','0811')`, patient)
 	execAttachmentSQL(t, cons, `INSERT INTO consultation_providers(id,user_id,is_verified,hourly_rate) VALUES ($1,$2,TRUE,10000)`, provider, doctor)
-	execAttachmentSQL(t, cons, `INSERT INTO consultations(id,consultation_code,patient_id,doctor_id,price,status) VALUES ($1,'TEST-ATTACHMENT',$2,$3,10000,'SUMMARY_FILED')`, session, patient, provider)
 	files := storage.NewRepository(accounts)
 	peer := authz.Subject{UserID: doctor, ProviderID: &provider, Role: "DOCTOR"}
 	for _, purpose := range []string{"CONSULTATION_ATTACHMENT", "STR", "SIP"} {
 		t.Run(purpose, func(t *testing.T) {
+			session := uuid.New()
+			execAttachmentSQL(t, cons, `INSERT INTO consultations(id,consultation_code,patient_id,doctor_id,price,status) VALUES ($1,$2,$3,$4,10000,'ACTIVE')`, session, "TEST-"+purpose, patient, provider)
 			verifyAttachmentAccess(t, cons, accounts, files, patient, session, peer, purpose)
 		})
 	}
@@ -64,6 +65,7 @@ func verifyAttachmentAccess(t *testing.T, cons, accounts *pgxpool.Pool, files *s
 	if err := json.Unmarshal(event.Data, &payload); err != nil || len(payload) != 4 || payload["patient_user_id"] == nil || payload["doctor_user_id"] == nil || payload["consultation_id"] == nil {
 		t.Fatalf("unexpected attachment payload: %s, %v", event.Data, err)
 	}
+	execAttachmentSQL(t, cons, `UPDATE consultations SET status='SUMMARY_FILED' WHERE id=$1`, session)
 	deliverAttachmentAndCheck(t, accounts, files, fileID, peer, purpose, event)
 	if purpose == "CONSULTATION_ATTACHMENT" {
 		checkReplayedAttachment(t, cons, accounts, files, fileID, peer, event.Version)

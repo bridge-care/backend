@@ -5,9 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/bridge-care/backend/internal/platform/response"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/platform/token"
 )
 
@@ -16,8 +16,7 @@ type contextKey string
 const UserContextKey contextKey = "auth_user_claims"
 
 type TokenRevocationChecker interface {
-	IsTokenRevoked(ctx context.Context, jti string) (bool, error)
-	IsUserTokenRevoked(ctx context.Context, userID string, issuedAt time.Time) (bool, error)
+	IsSessionRevoked(ctx context.Context, session sessionstate.Session) (bool, error)
 }
 
 type UserClaims = token.Claims
@@ -71,16 +70,8 @@ func validateAccessToken(ctx context.Context, tokenStr string, verifier token.Ve
 		return nil, "INVALID_TOKEN", "Token is invalid or expired"
 	}
 	if revoker != nil {
-		revoked, checkErr := revoker.IsTokenRevoked(ctx, claims.ID)
+		revoked, checkErr := revoker.IsSessionRevoked(ctx, sessionstate.FromClaims(claims))
 		if checkErr != nil || revoked {
-			return nil, "TOKEN_REVOKED", "Token has been revoked"
-		}
-		var issuedAt time.Time
-		if claims.IssuedAt != nil {
-			issuedAt = claims.IssuedAt.Time
-		}
-		userRevoked, userErr := revoker.IsUserTokenRevoked(ctx, claims.UserID, issuedAt)
-		if userErr != nil || userRevoked {
 			return nil, "TOKEN_REVOKED", "Session has been revoked"
 		}
 	}

@@ -8,12 +8,19 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 )
 
 type outboundFrame struct {
 	messageType int
 	payload     []byte
-	closeAfter  bool
+}
+
+type terminalFrame struct {
+	payload []byte
+	code    int
+	reason  string
 }
 
 type outboundWSEvent struct {
@@ -27,7 +34,10 @@ type Client struct {
 	UserID         uuid.UUID
 	Role           string
 	ConsultationID uuid.UUID
+	session        sessionstate.Session
 	Send           chan outboundFrame
+	terminal       chan terminalFrame
+	terminateOnce  sync.Once
 	sendMu         sync.RWMutex
 	closed         bool
 	rateMu         sync.Mutex
@@ -81,6 +91,10 @@ func (c *Client) enqueue(frame outboundFrame) bool {
 	}
 }
 
+func (c *Client) terminate(frame terminalFrame) {
+	c.terminateOnce.Do(func() { c.terminal <- frame })
+}
+
 func (c *Client) ReadPump(ctx context.Context) {
 	defer func() { _ = c.Conn.Close() }()
 
@@ -100,6 +114,14 @@ func (c *Client) ReadPump(ctx context.Context) {
 	}
 }
 
+func (c *Client) writeTerminal(frame terminalFrame) {
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if len(frame.payload) != 0 && c.Conn.WriteMessage(websocket.TextMessage, frame.payload) != nil {
+		return
+	}
+	_ = c.Conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(frame.code, frame.reason))
+}
+
 func (c *Client) WritePump() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer func() {
@@ -109,6 +131,9 @@ func (c *Client) WritePump() {
 
 	for {
 		select {
+		case frame := <-c.terminal:
+			c.writeTerminal(frame)
+			return
 		case frame, ok := <-c.Send:
 			_ = c.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if !ok {
@@ -116,10 +141,6 @@ func (c *Client) WritePump() {
 				return
 			}
 			if err := c.Conn.WriteMessage(frame.messageType, frame.payload); err != nil {
-				return
-			}
-			if frame.closeAfter {
-				_ = c.Conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "Session ended"))
 				return
 			}
 		case <-ticker.C:

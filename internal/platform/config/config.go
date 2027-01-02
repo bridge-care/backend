@@ -1,9 +1,13 @@
 package config
 
 import (
+	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/bridge-care/backend/internal/platform/clientip"
 )
 
 type Config struct {
@@ -37,12 +41,15 @@ type Config struct {
 	SMTPFromEmail           string
 	SMTPFromName            string
 	UploadsDir              string
+	TrustedProxies          []netip.Prefix
+	trustedProxiesErr       error
 }
 
 func Load() *Config {
 	loadDotEnv()
 
 	cfg := &Config{}
+	cfg.TrustedProxies, cfg.trustedProxiesErr = loadTrustedProxies()
 	loadCoreAndNetwork(cfg)
 	loadAuthConfig(cfg)
 	loadExternalConfig(cfg)
@@ -51,6 +58,14 @@ func Load() *Config {
 		cfg.PaymentTokens = readPaymentTokens()
 	}
 	return cfg
+}
+
+func loadTrustedProxies() ([]netip.Prefix, error) {
+	prefixes, err := clientip.Parse(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		return nil, fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
+	return prefixes, nil
 }
 
 func loadCoreAndNetwork(cfg *Config) {

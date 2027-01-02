@@ -10,21 +10,17 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/platform/token/tokentest"
 )
 
 type stubRevocationChecker struct {
-	revoked     bool
-	userRevoked bool
-	err         error
+	revoked bool
+	err     error
 }
 
-func (s *stubRevocationChecker) IsTokenRevoked(_ context.Context, _ string) (bool, error) {
+func (s *stubRevocationChecker) IsSessionRevoked(_ context.Context, _ sessionstate.Session) (bool, error) {
 	return s.revoked, s.err
-}
-
-func (s *stubRevocationChecker) IsUserTokenRevoked(_ context.Context, _ string, _ time.Time) (bool, error) {
-	return s.userRevoked, s.err
 }
 
 func TestAuthMiddlewareValidToken(t *testing.T) {
@@ -105,7 +101,7 @@ func TestAuthMiddlewareRejectsRefreshTokenType(t *testing.T) {
 	}
 }
 
-func TestAuthMiddlewareRejectsRevokedOrFailedJTI(t *testing.T) {
+func TestAuthMiddlewareRejectsRevokedSessionOrCheckerError(t *testing.T) {
 	signer, verifier := tokentest.New(t)
 	claims := UserClaims{
 		UserID:    "user-123",
@@ -184,7 +180,7 @@ func TestRequireRoleForbiddenAndRequestMiddlewares(t *testing.T) {
 	}
 }
 
-func TestAuthMiddlewareRejectsMissingTypeJTIAndUserRevoked(t *testing.T) {
+func TestAuthMiddlewareRejectsMissingTypeOrJTI(t *testing.T) {
 	signer, verifier := tokentest.New(t)
 	missingType := tokentest.Sign(t, signer, UserClaims{
 		UserID:           "u-1",
@@ -197,16 +193,6 @@ func TestAuthMiddlewareRejectsMissingTypeJTIAndUserRevoked(t *testing.T) {
 		TokenType:        "access",
 		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))},
 	})
-	validTok := tokentest.Sign(t, signer, UserClaims{
-		UserID:    "u-1",
-		Role:      "PATIENT",
-		TokenType: "access",
-		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        "jti-ok",
-			IssuedAt:  jwt.NewNumericDate(time.Now().Add(-time.Minute)),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute)),
-		},
-	})
 	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	for _, tok := range []string{missingType, missingJTI} {
 		req := httptest.NewRequest(http.MethodGet, "/test", nil)
@@ -218,11 +204,4 @@ func TestAuthMiddlewareRejectsMissingTypeJTIAndUserRevoked(t *testing.T) {
 		}
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	req.Header.Set("Authorization", "Bearer "+validTok)
-	rec := httptest.NewRecorder()
-	Authenticate(verifier, &stubRevocationChecker{userRevoked: true})(okHandler).ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 when user token revoked timestamp active, got %d", rec.Code)
-	}
 }

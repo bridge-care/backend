@@ -13,6 +13,7 @@ import (
 
 	"github.com/bridge-care/backend/internal/platform/logger"
 	"github.com/bridge-care/backend/internal/platform/realtime"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 )
 
 type hubRegistration struct {
@@ -30,6 +31,7 @@ type Hub struct {
 	cancel         context.CancelFunc
 	runOnce        sync.Once
 	workers        sync.WaitGroup
+	checkInterval  time.Duration
 	service        *Service
 	broker         realtime.Broker
 	allowedOrigins []string
@@ -45,6 +47,7 @@ func NewHub(service *Service, broker realtime.Broker, allowedOrigins []string) *
 		unregister:     make(chan *Client, 64),
 		ctx:            ctx,
 		cancel:         cancel,
+		checkInterval:  realtime.ConnectionCheckInterval,
 		service:        service,
 		broker:         broker,
 		allowedOrigins: allowedOrigins,
@@ -97,14 +100,27 @@ func (h *Hub) run() {
 }
 
 func (h *Hub) startClient(reg hubRegistration) {
+	ctx, cancel := context.WithCancel(reg.ctx)
+	stop := context.AfterFunc(h.ctx, cancel)
 	h.workers.Go(reg.client.WritePump)
 	h.workers.Go(func() {
-		ctx, cancel := context.WithCancel(reg.ctx)
-		defer cancel()
-		stop := context.AfterFunc(h.ctx, cancel)
+		defer h.requestUnregister(reg.client)
+		defer func() { _ = reg.client.Conn.Close() }()
 		defer stop()
-		reg.client.ReadPump(ctx)
+		defer cancel()
+		reg.client.ReadPump()
 	})
+	h.workers.Go(func() { h.watchSession(ctx, reg.client) })
+}
+
+func (h *Hub) watchSession(ctx context.Context, client *Client) {
+	checker := sessionstate.New(h.service.redis)
+	if realtime.WaitUntilEnded(ctx, h.checkInterval, func(ctx context.Context) (bool, error) {
+		return checker.IsSessionRevoked(ctx, client.Session)
+	}) {
+		_ = client.Conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, ""), time.Now().Add(time.Second))
+		_ = client.Conn.Close()
+	}
 }
 
 func (h *Hub) shutdownScopes() {
@@ -237,13 +253,13 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden: JWT in query parameter is prohibited", http.StatusForbidden)
 		return
 	}
-	ticket := r.URL.Query().Get("ticket")
-	if ticket == "" {
+	token := r.URL.Query().Get("ticket")
+	if token == "" {
 		http.Error(w, "Unauthorized: missing websocket ticket", http.StatusUnauthorized)
 		return
 	}
 
-	userID, role, scope, err := h.service.ValidateAndConsumeWSTicket(r.Context(), ticket)
+	ticket, err := h.service.ValidateAndConsumeWSTicket(r.Context(), token)
 	if err != nil {
 		http.Error(w, "Unauthorized: invalid or expired ticket", http.StatusUnauthorized)
 		return
@@ -256,12 +272,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &Client{
-		Hub:    h,
-		Conn:   conn,
-		UserID: userID,
-		Role:   role,
-		Scope:  scope,
-		Send:   make(chan outboundFrame, 256),
+		Conn:    conn,
+		Session: ticket.Session,
+		Scope:   ticket.Scope,
+		Send:    make(chan outboundFrame, 256),
 	}
 
 	select {

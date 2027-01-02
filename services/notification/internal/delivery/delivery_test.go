@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/bridge-care/backend/internal/platform/events"
+	"github.com/bridge-care/backend/internal/platform/ordersaga"
 	"github.com/bridge-care/backend/internal/testutil"
 	transport "github.com/bridge-care/backend/services/notification/internal/transport"
 )
@@ -201,6 +202,74 @@ func TestNotificationSkipsOldInactiveAndUnconfiguredChannels(t *testing.T) {
 	}
 	expectCounts(t, env, pending, "SKIPPED", "EMAIL", 1, 2)
 	expectCounts(t, env, inactive, "SKIPPED", "EMAIL", 1, 1)
+}
+
+func TestNotificationSkipsStaleEventsAfterRefund(t *testing.T) {
+	env := testutil.SetupTestEnv(t)
+	user := uuid.New()
+	at := time.Now()
+	emit(t, env, "identity", "user_changed", user.String(), at, map[string]any{"id": user, "email": "patient@example.test", "is_active": true})
+	refunded := uuid.New()
+	fake := &fakeSender{}
+	w := NewWorker(env.PGPool, fake)
+	for _, tc := range []struct {
+		name, source, kind string
+		ref                uuid.UUID
+		first, second      string
+		wantFirst          string
+		wantSecond         string
+	}{
+		{"konfirmasi masih tertunda", "booking", ordersaga.BookingType, refunded, "CONFIRMED", ordersaga.Refunded, "SKIPPED", "SENT"},
+		{"konfirmasi tiba setelah refund", "booking", ordersaga.BookingType, uuid.New(), ordersaga.Refunded, "CONFIRMED", "SENT", "SKIPPED"},
+		{"pembayaran tiba setelah refund", "booking", ordersaga.BookingType, uuid.New(), ordersaga.Refunded, ordersaga.Settled, "SENT", "SKIPPED"},
+		{"menunggu dokter setelah refund", "consultation", ordersaga.ConsultationType, uuid.New(), ordersaga.Refunded, "PAID_WAITING_DOCTOR", "SENT", "SKIPPED"},
+		{"status layanan setelah refund", "ambulance", ordersaga.AmbulanceType, uuid.New(), ordersaga.Refunded, "ARRIVED_HOSPITAL", "SENT", "SENT"},
+		{"referensi pesanan berbeda", "booking", ordersaga.BookingType, uuid.New(), "CONFIRMED", "", "SENT", ""},
+		{"jenis pesanan berbeda", "consultation", ordersaga.ConsultationType, refunded, "PAID_WAITING_DOCTOR", "", "SENT", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			order := ordersaga.Order{Ref: tc.ref, Type: tc.kind, PatientID: user, Code: "ORDER", SnapshotOnly: true}
+			emit(t, env, tc.source, ordersaga.OrderChanged, tc.ref.String(), at, order)
+			calls := fake.calls.Load()
+			for _, name := range []string{tc.first, tc.second} {
+				switch name {
+				case "":
+				case ordersaga.Refunded, ordersaga.Settled:
+					emit(t, env, "payment", name, tc.ref.String(), at, ordersaga.Target{OrderID: tc.ref.String(), Ref: tc.ref, Type: tc.kind})
+				default:
+					order.Status, order.SnapshotOnly = name, false
+					emit(t, env, tc.source, ordersaga.OrderChanged, tc.ref.String(), at, order)
+				}
+			}
+			for {
+				worked, err := w.DeliverNext(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !worked {
+					break
+				}
+			}
+			var wantCalls int32
+			for _, notification := range [][2]string{{tc.first, tc.wantFirst}, {tc.second, tc.wantSecond}} {
+				name, want := notification[0], notification[1]
+				if name == "" {
+					continue
+				}
+				if want == "SENT" {
+					wantCalls++
+				}
+				var status string
+				err := env.PGPool.QueryRow(t.Context(), `SELECT status FROM notification_deliveries WHERE order_type=$1 AND order_ref=$2 AND event_name=$3 AND channel='EMAIL'`, tc.kind, tc.ref, name).Scan(&status)
+				if err != nil || status != want {
+					t.Errorf("%s: got %q, want %q: %v", name, status, want, err)
+				}
+			}
+			if got := fake.calls.Load() - calls; got != wantCalls {
+				t.Errorf("email calls: got %d, want %d", got, wantCalls)
+			}
+		})
+	}
 }
 
 func TestNotificationStopsAfterEightFailures(t *testing.T) {

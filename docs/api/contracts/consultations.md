@@ -159,7 +159,7 @@ Response (200 OK):
 ---
 
 ## 5. POST /api/v1/consultations/{id}/ws-ticket
-Menerbitkan tiket sekali pakai berumur pendek (30 detik) untuk handshake WebSocket. Mengembalikan `HTTP 409 Conflict` bila sesi masih berstatus `PENDING_PAYMENT`.
+Menerbitkan tiket WebSocket sekali pakai yang berlaku selama 30 detik. Mengembalikan `HTTP 409 Conflict` bila konsultasi masih berstatus `PENDING_PAYMENT`. Saat tiket ditukar, server mengembalikan `HTTP 401 Unauthorized` jika sesi login telah dicabut atau status konsultasi bukan `PAID_WAITING_DOCTOR` maupun `ACTIVE`.
 
 Request Headers:
 ```text
@@ -186,6 +186,8 @@ Response (200 OK):
 
 ## 6. Protokol WebSocket: /ws/consultations?ticket={ticket_token}
 
+Handshake menukar tiket sesuai ketentuan pada bagian 5. Setelah terhubung, server memeriksa sesi login dan status konsultasi setiap 10 detik.
+
 Handshake:
 ```text
 GET /ws/consultations?ticket=9f8e7d6c5b4a3a2b1c0d9e8f7a6b5c4d3e2f1a0b HTTP/1.1
@@ -209,6 +211,13 @@ Nilai `message_type` dibatasi ke `TEXT`, `IMAGE`, atau `DOCUMENT`. Kolom `file_u
   }
 }
 ```
+
+Event: MESSAGE_FAILED (Server ke pengirim saja):
+```json
+{"event":"MESSAGE_FAILED","data":{"code":"SESSION_ENDED","message":"Konsultasi telah berakhir."}}
+```
+
+Jika pesan gagal disimpan karena sebab lain, server mengirim kode `RETRY_LATER` dengan pesan berikut: `Pesan gagal disimpan. Silakan coba lagi.`
 
 Event: WEBRTC_SIGNAL (Pertukaran Sinyal SDP/ICE):
 Sinyal hanya diteruskan apabila sesi konsultasi berstatus `ACTIVE`.
@@ -259,7 +268,7 @@ Event: SESSION_TERMINATED (Server ke Client):
   }
 }
 ```
-Penutupan frame oleh server menggunakan kode RFC 6455: `1000 Normal Closure`.
+Jika sesi login dicabut, server menutup koneksi dengan kode `1008 Policy Violation`. Jika pemeriksaan mendeteksi konsultasi telah berakhir, server mengirim `SESSION_TERMINATED` dengan `reason: SESSION_ENDED`, lalu menutup koneksi dengan kode `1000 Normal Closure`.
 
 ---
 

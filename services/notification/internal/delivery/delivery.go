@@ -90,10 +90,18 @@ func (w *Worker) send(ctx context.Context, d delivery) error {
 	var code string
 	var email *string
 	var active *bool
-	err := w.pool.QueryRow(ctx, `SELECT o.patient_id,o.order_code,u.email,u.is_active FROM notification_orders o
- LEFT JOIN notification_users u ON u.id=o.patient_id WHERE o.order_type=$1 AND o.order_ref=$2`, d.kind, d.ref).Scan(&user, &code, &email, &active)
+	var superseded bool
+	checkRefund := d.name == ordersaga.Settled || d.name == "CONFIRMED" || d.name == "PAID_WAITING_DOCTOR"
+	err := w.pool.QueryRow(ctx, `SELECT o.patient_id,o.order_code,u.email,u.is_active,
+ CASE WHEN $3::boolean THEN EXISTS (
+  SELECT 1 FROM notification_deliveries r WHERE r.order_type=o.order_type AND r.order_ref=o.order_ref AND r.event_name=$4
+ ) ELSE false END FROM notification_orders o
+ LEFT JOIN notification_users u ON u.id=o.patient_id WHERE o.order_type=$1 AND o.order_ref=$2`, d.kind, d.ref, checkRefund, ordersaga.Refunded).Scan(&user, &code, &email, &active, &superseded)
 	if err != nil {
 		return err
+	}
+	if superseded {
+		return notification.ErrSkipped
 	}
 	if active == nil {
 		return errContactNotReady

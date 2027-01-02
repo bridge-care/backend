@@ -14,6 +14,7 @@ import (
 
 	"github.com/bridge-care/backend/internal/platform/authz"
 	"github.com/bridge-care/backend/internal/platform/config"
+	"github.com/bridge-care/backend/internal/platform/sessionstate"
 	"github.com/bridge-care/backend/internal/testutil"
 )
 
@@ -109,7 +110,7 @@ func startPresenceServer(t *testing.T, hub *Hub) *httptest.Server {
 
 func presenceURL(t *testing.T, hub *Hub, server *httptest.Server, id, user, doctor uuid.UUID, role string) string {
 	t.Helper()
-	ticket, err := hub.service.GenerateWSTicket(t.Context(), authz.Subject{UserID: user, Role: role, ProviderID: &doctor, IsVerified: true}, id)
+	ticket, err := hub.service.GenerateWSTicket(t.Context(), authz.Subject{UserID: user, Role: role, ProviderID: &doctor, IsVerified: true}, id, sessionstate.Session{})
 	if err != nil {
 		t.Fatal(err)
 	}
