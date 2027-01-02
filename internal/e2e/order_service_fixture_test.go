@@ -16,60 +16,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/bridge-care/backend/internal/platform/database"
 	"github.com/bridge-care/backend/internal/testutil"
-	"github.com/bridge-care/backend/services/identity/auth"
 )
 
-const fixturePassword = "E2ETestPass123!"
 const fixtureWebhookKey = "test-webhook-key"
-const fixturePatientEmail = "sarah.santoso@bridgecare.id"
-const fixtureAdminEmail = "admin@bridgecare.id"
 
 var fixtureHTTPClient = &http.Client{Timeout: 25 * time.Second}
 
-type splitPaymentFixture struct {
-	mono         *testutil.TestEnv
+type orderServiceFixture struct {
+	owner        *testutil.TestEnv
 	payment      *pgxpool.Pool
 	apiURL       string
 	paymentURL   string
 	startPayment func() func()
-}
-
-func setupSplitPayment(t *testing.T) splitPaymentFixture {
-	t.Helper()
-	t.Setenv("USER_DEFAULT_PASSWORD", fixturePassword)
-	mono := testutil.SetupTestEnv(t)
-	if err := database.SeedAll(t.Context(), mono.PGPool); err != nil {
-		t.Fatal(err)
-	}
-	testutil.CopyIdentityFixtures(t, mono)
-	paymentDB, dsn := testutil.CreateDatabase(t, mono, "p_"+uuid.New().String()[:8])
-	nats := testutil.StartNATS(t)
-	dir := t.TempDir()
-	root := testutil.BackendRoot()
-	for _, path := range []string{"migrations", "services/payment/migrations"} {
-		if err := os.CopyFS(filepath.Join(dir, path), os.DirFS(filepath.Join(root, path))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	apiBinary := buildServiceBinary(t, dir, "api", "./cmd/api")
-	paymentBinary := buildServiceBinary(t, dir, "payment", "./services/payment/cmd")
-	ports := reserveServicePorts(t)
-	apiURL, paymentURL := "http://127.0.0.1:"+ports[0], "http://127.0.0.1:"+ports[1]
-	common := []string{"APP_ENV=test", "HTTP_HOST=127.0.0.1", "NATS_URL=" + nats.URL, "REDIS_URL=" + mono.RedisURL,
-		"PAYMENT_BOOKING_TOKEN=booking-token", "PAYMENT_CONSULTATION_TOKEN=consultation-token", "PAYMENT_AMBULANCE_TOKEN=ambulance-token"}
-	apiEnv := append(append([]string{}, common...), "DATABASE_URL="+mono.DatabaseURL, "HTTP_PORT="+ports[0], "PAYMENT_GRPC_ADDR=127.0.0.1:"+ports[2])
-	paymentEnv := append(append([]string{}, common...), "DATABASE_URL="+dsn, "HTTP_PORT="+ports[1], "PAYMENT_GRPC_PORT="+ports[2],
-		"IDENTITY_JWKS_URL="+apiURL+"/.well-known/jwks.json", "MIDTRANS_SERVER_KEY="+fixtureWebhookKey)
-	startServiceProcess(t, apiBinary, dir, apiURL, apiEnv)
-	return splitPaymentFixture{mono: mono, payment: paymentDB, apiURL: apiURL, paymentURL: paymentURL, startPayment: func() func() {
-		t.Helper()
-		return startServiceProcess(t, paymentBinary, dir, paymentURL, paymentEnv)
-	}}
 }
 
 func buildServiceBinary(t *testing.T, dir, name, pkg string) string {
@@ -195,14 +156,4 @@ func decodeResponseData[T any](t *testing.T, data []byte) T {
 		t.Fatal(err)
 	}
 	return response.Data
-}
-
-func (f splitPaymentFixture) login(t *testing.T, email string) string {
-	t.Helper()
-	data := expectResponse(t, http.MethodPost, f.apiURL+"/api/v1/auth/login", "", "", auth.LoginRequest{Email: email, Password: fixturePassword}, http.StatusOK)
-	access := decodeResponseData[auth.LoginResponse](t, data).AccessToken
-	if access == "" {
-		t.Fatal("login did not return an access token")
-	}
-	return access
 }

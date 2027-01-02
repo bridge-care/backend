@@ -20,7 +20,7 @@ import (
 )
 
 type consultationServiceFixture struct {
-	splitPaymentFixture
+	orderServiceFixture
 	consultationURL   string
 	startConsultation func() func()
 	stopConsultation  func()
@@ -63,7 +63,7 @@ func setupConsultationService(t *testing.T) consultationServiceFixture {
 	patient, doctor := uuid.New(), uuid.New()
 	start := tomorrowJakartaHour(11)
 	fixture := consultationServiceFixture{
-		splitPaymentFixture: splitPaymentFixture{mono: &testutil.TestEnv{PGPool: consultationDB}, payment: paymentDB, paymentURL: paymentURL,
+		orderServiceFixture: orderServiceFixture{owner: &testutil.TestEnv{PGPool: consultationDB}, payment: paymentDB, paymentURL: paymentURL,
 			startPayment: func() func() { return startServiceProcess(t, paymentBinary, dir, paymentURL, paymentEnv) }},
 		consultationURL: consultationURL, startConsultation: startConsultation, stopConsultation: stopConsultation, patient: patient,
 		republish: func(ctx context.Context) ([]byte, error) {
@@ -82,7 +82,7 @@ func setupConsultationService(t *testing.T) consultationServiceFixture {
 func (f consultationServiceFixture) seedIdentity(t *testing.T) {
 	t.Helper()
 	ctx := t.Context()
-	db := f.mono.PGPool
+	db := f.owner.PGPool
 	doctor, doctorUser, file := f.request.DoctorID, uuid.New(), uuid.New()
 	if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		for id, role := range map[uuid.UUID]string{f.patient: "PATIENT", doctorUser: "DOCTOR"} {

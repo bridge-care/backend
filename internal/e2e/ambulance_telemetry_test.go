@@ -20,7 +20,7 @@ func TestAmbulanceServiceTelemetryCrossesReplicas(t *testing.T) {
 		t.Fatalf("closest PostGIS fleet not assigned: %+v", order.AssignedFleet)
 	}
 	var snapshots int
-	if err := f.mono.PGPool.QueryRow(t.Context(), `SELECT count(*) FROM outbox WHERE source='ambulance' AND name='fleet_changed' AND aggregate_id=$1`, order.AssignedFleet.FleetID.String()).Scan(&snapshots); err != nil || snapshots != 2 {
+	if err := f.owner.PGPool.QueryRow(t.Context(), `SELECT count(*) FROM outbox WHERE source='ambulance' AND name='fleet_changed' AND aggregate_id=$1`, order.AssignedFleet.FleetID.String()).Scan(&snapshots); err != nil || snapshots != 2 {
 		t.Fatalf("expected fleet snapshots on insert and dispatch, got %d: %v", snapshots, err)
 	}
 	replicaURL := f.startReplica()
@@ -65,7 +65,7 @@ func TestAmbulanceServiceTelemetryCrossesReplicas(t *testing.T) {
 		t.Fatalf("unexpected telemetry event: %+v", message)
 	}
 	var saved bool
-	if err := f.mono.PGPool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM ambulance_telemetry_locations WHERE fleet_id=$1 AND ST_SRID(location)=4326)`, message.Data.FleetID).Scan(&saved); err != nil || !saved {
+	if err := f.owner.PGPool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM ambulance_telemetry_locations WHERE fleet_id=$1 AND ST_SRID(location)=4326)`, message.Data.FleetID).Scan(&saved); err != nil || !saved {
 		t.Fatalf("telemetry was not saved to the service database: %v", err)
 	}
 }

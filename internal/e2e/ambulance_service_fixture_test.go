@@ -20,7 +20,7 @@ import (
 const fixtureOrigin = "https://app.bridgecare.test"
 
 type ambulanceServiceFixture struct {
-	splitPaymentFixture
+	orderServiceFixture
 	cache        *testutil.TestEnv
 	patient      string
 	admin        string
@@ -57,7 +57,7 @@ func setupAmbulanceService(t *testing.T) ambulanceServiceFixture {
 		return uri
 	}
 	apiURL := startAmbulance(ports[0])
-	fixture := splitPaymentFixture{mono: &testutil.TestEnv{PGPool: ambulance}, payment: payment, apiURL: apiURL, paymentURL: paymentURL, startPayment: func() func() {
+	fixture := orderServiceFixture{owner: &testutil.TestEnv{PGPool: ambulance}, payment: payment, apiURL: apiURL, paymentURL: paymentURL, startPayment: func() func() {
 		env := append(append([]string{}, common...), "DATABASE_URL="+paymentDSN, "HTTP_PORT="+ports[1],
 			"PAYMENT_GRPC_PORT="+ports[2], "MIDTRANS_SERVER_KEY="+fixtureWebhookKey)
 		return startServiceProcess(t, paymentBinary, dir, paymentURL, env)
@@ -66,9 +66,9 @@ func setupAmbulanceService(t *testing.T) ambulanceServiceFixture {
 		return tokentest.Access(t, signer, token.Claims{UserID: id.String(), Role: role, Email: "fixture@bridgecare.test"})
 	}
 	patientID, driverID, distantDriverID := uuid.New(), uuid.New(), uuid.New()
-	projectAmbulanceUsers(t, nats.URL, fixture.mono, map[uuid.UUID]string{patientID: "PATIENT", driverID: "AMBULANCE_DRIVER", distantDriverID: "AMBULANCE_DRIVER"})
-	seedAmbulanceFleet(t, fixture.mono, driverID, distantDriverID)
-	return ambulanceServiceFixture{splitPaymentFixture: fixture, cache: infra, patient: auth(patientID, "PATIENT"), admin: auth(uuid.New(), "ADMIN"),
+	projectAmbulanceUsers(t, nats.URL, fixture.owner, map[uuid.UUID]string{patientID: "PATIENT", driverID: "AMBULANCE_DRIVER", distantDriverID: "AMBULANCE_DRIVER"})
+	seedAmbulanceFleet(t, fixture.owner, driverID, distantDriverID)
+	return ambulanceServiceFixture{orderServiceFixture: fixture, cache: infra, patient: auth(patientID, "PATIENT"), admin: auth(uuid.New(), "ADMIN"),
 		driver: auth(driverID, "AMBULANCE_DRIVER"), startReplica: func() string { return startAmbulance(reserveServicePorts(t)[0]) }}
 }
 

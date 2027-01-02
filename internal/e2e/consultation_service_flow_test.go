@@ -32,7 +32,7 @@ func verifyConsultationRefund(t *testing.T, f consultationServiceFixture) {
 	f.settle(t, orderID, first.Price)
 	f.waitOrder(t, ordersaga.Consultation, id, "PAID_WAITING_DOCTOR")
 	f.stopConsultation()
-	if _, err := f.mono.PGPool.Exec(t.Context(), `UPDATE consultations SET scheduled_start=now()-interval '12 minutes',paid_at=now()-interval '11 minutes' WHERE id=$1`, id); err != nil {
+	if _, err := f.owner.PGPool.Exec(t.Context(), `UPDATE consultations SET scheduled_start=now()-interval '12 minutes',paid_at=now()-interval '11 minutes' WHERE id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
 	f.startConsultation()

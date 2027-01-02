@@ -119,7 +119,7 @@ func (f standaloneFixture) verifyCancellationDuringBilling(t *testing.T) {
 
 func (f standaloneFixture) settleOrder(t *testing.T, id string, amount decimal.Decimal) {
 	t.Helper()
-	splitPaymentFixture{paymentURL: f.urls["payment"]}.settle(t, id, amount)
+	orderServiceFixture{paymentURL: f.urls["payment"]}.settle(t, id, amount)
 }
 
 func (f standaloneFixture) checkPaymentOrder(t *testing.T, id string, bookingID uuid.UUID, status string) {

@@ -18,7 +18,7 @@ import (
 )
 
 type bookingServiceFixture struct {
-	splitPaymentFixture
+	orderServiceFixture
 	patientID                    uuid.UUID
 	patient, other, nurse, admin string
 	republish                    func(context.Context) ([]byte, error)
@@ -53,7 +53,7 @@ func setupBookingService(t *testing.T) bookingServiceFixture {
 	patient, other, nurse := uuid.New(), uuid.New(), uuid.New()
 	providerID := sagaProvider.String()
 	f := bookingServiceFixture{
-		splitPaymentFixture: splitPaymentFixture{mono: &testutil.TestEnv{PGPool: bookingDB, RedisClient: base.RedisClient}, payment: paymentDB, apiURL: bookingURL, paymentURL: paymentURL,
+		orderServiceFixture: orderServiceFixture{owner: &testutil.TestEnv{PGPool: bookingDB, RedisClient: base.RedisClient}, payment: paymentDB, apiURL: bookingURL, paymentURL: paymentURL,
 			startPayment: func() func() { return startServiceProcess(t, paymentBinary, dir, paymentURL, paymentEnv) }},
 		patientID: patient,
 		patient:   tokentest.Access(t, signer, token.Claims{UserID: patient.String(), Role: "PATIENT"}),
@@ -73,7 +73,7 @@ func setupBookingService(t *testing.T) bookingServiceFixture {
 func (f bookingServiceFixture) seedIdentity(t *testing.T, other, nurse uuid.UUID) {
 	t.Helper()
 	ctx := t.Context()
-	db := f.mono.PGPool
+	db := f.owner.PGPool
 	if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		for id, role := range map[uuid.UUID]string{f.patientID: "PATIENT", other: "PATIENT", nurse: "NURSE"} {
 			if err := events.Append(ctx, tx, "identity", "user_changed", id.String(), map[string]any{
