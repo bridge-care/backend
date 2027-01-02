@@ -42,6 +42,12 @@ jobs:
       - name: Verify formatting
         run: test -z "$(gofmt -s -l .)"
 
+      - name: Verify domain names
+        run: scripts/ci/domain-names.sh
+
+      - name: Verify e2e test groups
+        run: scripts/ci/e2e-tests.sh check
+
       - name: Verify generated payment protobuf
         run: |
           sh proto/generate.sh
@@ -84,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [e2e, heavy, rest]
+        group: [e2e-split-payment, e2e-standalone, e2e-core, heavy, rest]
 
     steps:
       - name: Checkout repository
@@ -102,10 +108,10 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-${{ startsWith(matrix.group, 'e2e-') && 'e2e' || matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
           restore-keys: |
-            go-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-
-            go-${{ matrix.group }}-${{ runner.os }}-
+            go-${{ startsWith(matrix.group, 'e2e-') && 'e2e' || matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-${{ startsWith(matrix.group, 'e2e-') && 'e2e' || matrix.group }}-${{ runner.os }}-
 
       - name: Run test suite with race detector
         env:
@@ -115,22 +121,26 @@ jobs:
           all=$(go list ./...)
           e2e='/internal/e2e(/|$)'
           heavy='/(internal/platform/database|services/(identity|payment|ambulance|consultation|booking))(/|$)'
+          run_pattern=.
           case "$GROUP" in
-            e2e) packages=$(grep -E "$e2e" <<< "$all") ;;
+            e2e-*)
+              packages=$(grep -E "$e2e" <<< "$all")
+              run_pattern=$(scripts/ci/e2e-tests.sh "${GROUP#e2e-}")
+              ;;
             heavy) packages=$(grep -E "$heavy" <<< "$all") ;;
             rest) packages=$(grep -vE "$e2e|$heavy" <<< "$all") ;;
           esac
           mapfile -t selected <<< "$packages"
-          go test -count=1 -race -p 4 -parallel 2 "${selected[@]}"
+          go test -count=1 -race -p 4 -parallel 2 -run "$run_pattern" "${selected[@]}"
 
       - name: Save Go cache
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && matrix.group != 'e2e-core' && matrix.group != 'e2e-split-payment'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-${{ startsWith(matrix.group, 'e2e-') && 'e2e' || matrix.group }}-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
 
   verify:
     if: always()
